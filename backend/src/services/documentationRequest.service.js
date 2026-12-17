@@ -1,128 +1,131 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { DocumentationRequest } from '../models/DocumentationRequest.js';
 import { DocumentationService } from '../models/DocumentationService.js';
 import { Document } from '../models/Document.js';
+import { Payment } from '../models/Payment.js';
 import { ApiError } from '../utils/apiError.js';
 import { validateName } from '../utils/nameValidator.js';
 import { validateEmail } from '../utils/emailValidator.js';
-import { validatePhone } from '../utils/phoneValidator.js';
+import { validatePhone, canonicalizeVerifiedPhone } from '../utils/phoneValidator.js';
 import { auditService } from './audit.service.js';
-import { AUDIT_ACTIONS, AUDIT_ENTITIES } from '../constants/statuses.js';
-import { logger } from '../utils/logger.js';
+import { pricingService } from './pricing.service.js';
+import { verificationService } from './verification.service.js';
+import { documentService, resolveUploadSessionToken } from './document.service.js';
+import {
+  AUDIT_ACTIONS,
+  AUDIT_ENTITIES,
+  DOCUMENTATION_STATUS,
+  PAYMENT_STATUS,
+  PAYMENT_STAGE,
+  PAYMENT_RESOURCE_TYPE,
+  DOCUMENT_CATEGORY,
+  canTransitionDocumentationStatus
+} from '../constants/statuses.js';
+import { assertPaymentSatisfiedWithRecord } from '../constants/paymentPolicy.js';
+import { ROLES } from '../constants/roles.js';
+import { escapeRegex } from '../utils/sanitize.js';
 
 class DocumentationRequestService {
-  /**
-   * Submit a new Documentation service application/request
-   */
-  async createRequest(data, user = null, req = null) {
-    // 1. Validate applicant details
-    const applicant = data.applicant || {};
-    const nameCheck = validateName(applicant.name);
-    if (!nameCheck.isValid) {
-      throw ApiError.badRequest(nameCheck.error || 'Please provide a valid applicant name');
-    }
-
-    const emailCheck = validateEmail(applicant.email);
-    if (!emailCheck.isValid) {
-      throw ApiError.badRequest(emailCheck.error || 'Please provide a valid applicant email');
-    }
-
-    const phoneCheck = validatePhone(applicant.phone);
-    if (!phoneCheck.isValid) {
-      throw ApiError.badRequest(phoneCheck.error || 'Please provide a valid 10-digit mobile number');
-    }
-
-    // 2. Resolve documentation service
-    const serviceIdentifier = data.serviceId || data.serviceSlug || data.slug;
+  async _resolveActiveService(serviceIdentifier) {
     let service = null;
     if (serviceIdentifier) {
       if (mongoose.Types.ObjectId.isValid(serviceIdentifier)) {
-        service = await DocumentationService.findById(serviceIdentifier);
+        service = await DocumentationService.findOne({ _id: serviceIdentifier, isDeleted: false });
       }
       if (!service) {
-        service = await DocumentationService.findOne({ slug: String(serviceIdentifier).toLowerCase() });
+        service = await DocumentationService.findOne({ slug: String(serviceIdentifier).trim().toLowerCase(), isDeleted: false });
       }
     }
-
-    const serviceTitle = service?.title || data.serviceTitle || 'Documentation Service';
-    const serviceSlug = service?.slug || data.serviceSlug || 'documentation';
-    const price = service?.serviceFee || service?.totalFee || Number(data.price) || 999;
-
-    // 3. Auto-generate unique Request ID: DOC-YYYY-XXXXX
-    const year = new Date().getFullYear();
-    let requestId = `DOC-${year}-${Math.floor(10000 + Math.random() * 90000)}`;
-    while (await DocumentationRequest.findOne({ requestId })) {
-      requestId = `DOC-${year}-${Math.floor(10000 + Math.random() * 90000)}`;
+    if (!service || service.isDeleted) {
+      throw ApiError.notFound('Documentation service not found.');
     }
+    if (!service.isActive) {
+      throw ApiError.badRequest(`'${service.title}' is currently unavailable for ordering.`);
+    }
+    return service;
+  }
 
-    // 4. Normalize documents
-    const documents = Array.isArray(data.documents)
-      ? data.documents.map((d) => ({
-          documentType: d.documentType || d.title || 'Required Document',
-          name: d.name || d.originalFilename || 'Document',
-          originalFilename: d.originalFilename || d.name || 'document.pdf',
-          storageKey: d.storageKey,
-          mimeType: d.mimeType || 'application/pdf',
-          fileSize: Number(d.fileSize) || 0,
-          status: 'PENDING'
-        }))
-      : [];
+  async quoteRequest({ serviceId, serviceSlug, slug, quantity = 1 }) {
+    const service = await this._resolveActiveService(serviceId || serviceSlug || slug);
+    const quote = pricingService.calculateServiceQuote({
+      serviceType: 'DOCUMENTATION_SERVICE',
+      serviceRecord: service,
+      quantity
+    });
+    return {
+      serviceId: service._id,
+      serviceSlug: service.slug,
+      serviceTitle: service.title,
+      processingTime: service.processingTime,
+      quote
+    };
+  }
 
-    // 5. Server-side validation against service configuration requirements
-    const details = data.details || {};
+  _normalizeDetailValue(val) {
+    if (Array.isArray(val)) {
+      return val.map((v) => String(v || '').trim()).filter(Boolean).join(', ');
+    }
+    if (typeof val === 'boolean') return val ? 'Yes' : '';
+    if (val === undefined || val === null) return '';
+    return String(val).trim();
+  }
+
+  _evaluateRequirementsAndDocs({ service, details = {}, documents = [] }) {
     const missingFields = [];
     const missingDocs = [];
-
     const activeRequirements = Array.isArray(service?.requirements) && service.requirements.length > 0
-      ? service.requirements.filter((r) => r.isActive !== false)
+      ? service.requirements.filter((r) => r && r.isActive !== false)
       : [];
 
     for (const reqItem of activeRequirements) {
-      // Evaluate conditional visibility/applicability
       if (reqItem.conditionField && reqItem.conditionValue) {
-        const fieldVal = String(
-          details[reqItem.conditionField] ||
-          details[reqItem.conditionField.toLowerCase()] ||
-          ''
-        ).trim().toLowerCase();
-
-        const targets = reqItem.conditionValue.split(',').map((v) => v.trim().toLowerCase());
-        const matchesCondition = targets.some((target) => fieldVal.includes(target) || target.includes(fieldVal));
+        const cfKey = String(reqItem.conditionField);
+        const cfLower = cfKey.toLowerCase();
+        const rawFieldVal = Object.prototype.hasOwnProperty.call(details, cfKey)
+          ? details[cfKey]
+          : (Object.prototype.hasOwnProperty.call(details, cfLower) ? details[cfLower] : '');
+        const fieldVal = this._normalizeDetailValue(rawFieldVal).toLowerCase();
+        const targets = String(reqItem.conditionValue)
+          .split(',')
+          .map((v) => v.trim().toLowerCase())
+          .filter(Boolean);
+        const matchesCondition = fieldVal && targets.some((target) => fieldVal === target || fieldVal.includes(target));
         if (!matchesCondition) {
-          // Condition does not apply to this applicant; skip requirement check
           continue;
         }
       }
 
       const isRequired = reqItem.required !== false && reqItem.isRequired !== false;
-      if (!isRequired) {
-        // Optional field or optional document: never block submission
-        continue;
-      }
+      if (!isRequired) continue;
 
-      if (reqItem.inputType === 'file' || !reqItem.inputType) {
-        const reqTitleLower = reqItem.title.toLowerCase().trim();
+      const inputType = String(reqItem.inputType || 'file').trim().toLowerCase();
+      if (inputType === 'file') {
+        const reqTitleLower = String(reqItem.title || '').toLowerCase().trim();
+        const reqIdStr = reqItem._id ? reqItem._id.toString() : String(reqItem.id || '').trim();
         const hasUploaded = documents.some((doc) => {
-          if (!doc.storageKey) return false;
-          const docTypeLower = (doc.documentType || doc.name || '').toLowerCase().trim();
-          return (
-            docTypeLower === reqTitleLower ||
-            docTypeLower.includes(reqTitleLower) ||
-            reqTitleLower.includes(docTypeLower)
+          if (!doc || (!doc.storageKey && !doc.documentId)) return false;
+          if (reqIdStr && doc.requirementKey && String(doc.requirementKey) === reqIdStr) return true;
+          const docTypeLower = String(doc.documentType || doc.title || doc.name || '').toLowerCase().trim();
+          return Boolean(
+            docTypeLower &&
+            reqTitleLower &&
+            (docTypeLower === reqTitleLower || docTypeLower.includes(reqTitleLower) || reqTitleLower.includes(docTypeLower))
           );
         });
-
         if (!hasUploaded) {
           missingDocs.push(reqItem.title);
         }
       } else {
         const idKey = reqItem._id ? reqItem._id.toString() : (reqItem.id || reqItem.title);
         const titleKey = reqItem.title;
-        const slugKey = reqItem.title.toLowerCase().replace(/[^a-z0-9]/g, '_');
-
-        const val = details[idKey] ?? details[titleKey] ?? details[slugKey];
-        const valStr = typeof val === 'string' ? val.trim() : (val !== undefined && val !== null ? String(val).trim() : '');
-
+        const slugKey = String(reqItem.title || '').toLowerCase().replace(/[^a-z0-9]/g, '_');
+        const val = Object.prototype.hasOwnProperty.call(details, idKey)
+          ? details[idKey]
+          : (Object.prototype.hasOwnProperty.call(details, titleKey)
+              ? details[titleKey]
+              : (Object.prototype.hasOwnProperty.call(details, slugKey) ? details[slugKey] : undefined));
+        const valStr = this._normalizeDetailValue(val);
         if (!valStr) {
           missingFields.push(reqItem.title);
         }
@@ -131,160 +134,597 @@ class DocumentationRequestService {
 
     if (missingFields.length > 0 || missingDocs.length > 0) {
       const errorParts = [];
-      if (missingFields.length > 0) {
-        errorParts.push(`Required fields missing: ${missingFields.join(', ')}`);
-      }
-      if (missingDocs.length > 0) {
-        errorParts.push(`Required documents missing: ${missingDocs.join(', ')}`);
-      }
-      throw ApiError.badRequest(`Cannot submit documentation application: ${errorParts.join('; ')}`);
+      if (missingFields.length > 0) errorParts.push(`Required fields missing: ${missingFields.join(', ')}`);
+      if (missingDocs.length > 0) errorParts.push(`Required documents missing: ${missingDocs.join(', ')}`);
+      throw ApiError.badRequest(`Cannot submit documentation order: ${errorParts.join('; ')}`);
     }
 
-    // 6. Snapshot requirements at the time of submission
-    const requirementsSnapshot = activeRequirements.map((r) =>
-      typeof r.toObject === 'function' ? r.toObject() : { ...r }
-    );
+    return activeRequirements;
+  }
 
-    // 7. Create DocumentationRequest in MongoDB
-    const request = await DocumentationRequest.create({
-      requestId,
-      user: user?._id || user?.id || null,
-      service: service?._id || null,
-      serviceTitle,
-      serviceSlug,
-      applicant: {
-        name: nameCheck.normalized,
-        email: emailCheck.normalized,
-        phone: phoneCheck.normalized || applicant.phone.trim()
-      },
-      details,
-      documents,
-      requirementsSnapshot,
-      price,
-      currency: 'INR',
-      status: 'PENDING'
+  /**
+   * Submit a new Documentation service order with OTP proof, authoritative pricing snapshot,
+   * mid-checkout price verification, idempotent checkoutSessionId, and isolated R2 staging claim.
+   */
+  async createRequest(data, user = null, req = null) {
+    if (!user) {
+      throw ApiError.unauthorized('Customer verification via mobile OTP is required before submitting your order.');
+    }
+    if (user.role === ROLES.ADMIN || user.role === ROLES.SUPER_ADMIN) {
+      throw ApiError.forbidden('Administrative accounts cannot submit customer service orders.');
+    }
+
+    const checkoutSessionId = String(data.checkoutSessionId || req?.headers?.['x-checkout-session-id'] || '').trim();
+    if (!checkoutSessionId) {
+      throw ApiError.badRequest('Checkout session context is required.');
+    }
+
+    // 1. Idempotent retry return if this checkoutSessionId already committed for this customer
+    const existingCommitted = await DocumentationRequest.findOne({
+      customer: user._id,
+      checkoutSessionId,
+      isDeleted: false
+    });
+    if (existingCommitted) {
+      return existingCommitted;
+    }
+
+    // 2. Validate applicant details
+    const applicant = data.applicant || {};
+    const nameCheck = validateName(applicant.name);
+    if (!nameCheck.isValid) {
+      throw ApiError.badRequest(nameCheck.error || 'Please provide a valid applicant name');
+    }
+
+    let normalizedEmail = '';
+    if (applicant.email && String(applicant.email).trim()) {
+      const emailCheck = validateEmail(applicant.email);
+      if (!emailCheck.isValid) {
+        throw ApiError.badRequest(emailCheck.error || 'Please provide a valid applicant email');
+      }
+      normalizedEmail = emailCheck.normalized;
+    }
+
+    const phoneCheck = validatePhone(applicant.phone);
+    if (!phoneCheck.isValid) {
+      throw ApiError.badRequest(phoneCheck.error || 'Please provide a valid 10-digit mobile number');
+    }
+    const canonicalPhone = canonicalizeVerifiedPhone(phoneCheck.normalized || applicant.phone);
+
+    // 3. Resolve active documentation service and calculate authoritative quote
+    const service = await this._resolveActiveService(data.serviceId || data.serviceSlug || data.slug);
+    const quote = pricingService.calculateServiceQuote({
+      serviceType: 'DOCUMENTATION_SERVICE',
+      serviceRecord: service,
+      quantity: 1
     });
 
-    // 6. Persist Document records in MongoDB tied to Cloudflare R2 storageKeys
-    for (const doc of documents) {
-      if (doc.storageKey) {
-        try {
-          await Document.findOneAndUpdate(
-            { storageKey: doc.storageKey },
-            {
-              serviceType: 'DOCUMENTATION',
-              serviceId: service?._id || null,
-              customer: user?._id || null,
-              documentType: doc.documentType,
-              name: doc.name,
-              originalFilename: doc.originalFilename,
-              storageKey: doc.storageKey,
-              mimeType: doc.mimeType,
-              fileSize: doc.fileSize,
-              status: 'PENDING'
-            },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
-          );
-        } catch (linkErr) {
-          logger.warn('Documentation Document persistence notice:', linkErr?.message);
-        }
+    pricingService.assertQuoteMatchesClientReview({
+      quote,
+      expectedTotalAmount: data.expectedTotalAmount,
+      expectedPricingUpdatedAt: data.expectedPricingUpdatedAt
+    });
+
+    // 4. Evaluate dynamic fields & required documents
+    const details = data.details || {};
+    const incomingDocuments = Array.isArray(data.documents)
+      ? data.documents.map((d) => ({
+          documentId: d.documentId || d._id || d.id || '',
+          requirementKey: d.requirementKey || '',
+          documentType: d.documentType || d.title || 'Supporting Document',
+          name: d.name || d.originalFilename || 'Document',
+          originalFilename: d.originalFilename || d.name || 'document.pdf',
+          storageKey: d.storageKey || '',
+          mimeType: d.mimeType || 'application/pdf',
+          fileSize: Number(d.fileSize) || 0,
+          status: 'PENDING'
+        }))
+      : [];
+
+    const activeRequirements = this._evaluateRequirementsAndDocs({
+      service,
+      details,
+      documents: incomingDocuments
+    });
+
+    // 5. Verify & lock CHECKOUT_OTP bound to DOCUMENTATION service & checkoutSessionId
+    let verificationToken = String(data.verificationToken || '').trim();
+    const otpCode = String(data.otpCode || '').trim();
+
+    if (otpCode) {
+      const verifyRes = await verificationService.verifyOtp({
+        target: canonicalPhone,
+        type: 'PHONE',
+        code: otpCode,
+        purpose: 'CHECKOUT_OTP',
+        checkoutSessionId,
+        serviceType: 'DOCUMENTATION',
+        applicantName: nameCheck.normalized,
+        contactName: nameCheck.normalized,
+        applicantEmail: normalizedEmail,
+        currentUser: user,
+        req
+      });
+      if (!verifyRes?.isVerified || !verifyRes?.verificationToken) {
+        throw ApiError.badRequest('Invalid or expired mobile verification code.');
       }
+      verificationToken = verifyRes.verificationToken;
     }
 
-    // 7. Audit Log
+    const otpLockRecord = await verificationService.acquireVerificationTokenLock({
+      target: canonicalPhone,
+      type: 'PHONE',
+      verificationToken,
+      purpose: 'CHECKOUT_OTP',
+      checkoutSessionId,
+      serviceType: 'DOCUMENTATION'
+    });
+    if (!otpLockRecord) {
+      throw ApiError.badRequest('Mobile verification is invalid, expired, or bound to a different service/checkout session.');
+    }
+
+    const uploadSessionToken = String(data.uploadSessionToken || resolveUploadSessionToken(req) || '').trim();
+    const isZeroFee = quote.totalAmount === 0;
+    const initialPaymentStatus = isZeroFee ? PAYMENT_STATUS.NO_PAYMENT_REQUIRED : PAYMENT_STATUS.PENDING;
+    const initialStatus = isZeroFee ? DOCUMENTATION_STATUS.IN_REVIEW : DOCUMENTATION_STATUS.PENDING_PAYMENT;
+
+    let createdRequest = null;
+    try {
+      await verificationService.assertLockOwnership(otpLockRecord);
+
+      const year = new Date().getFullYear();
+      let requestId = `DOC-${year}-${crypto.randomInt(10000, 99999)}`;
+      while (await DocumentationRequest.findOne({ requestId })) {
+        requestId = `DOC-${year}-${crypto.randomInt(10000, 99999)}`;
+      }
+
+      const requirementsSnapshot = activeRequirements.map((r) =>
+        typeof r.toObject === 'function' ? r.toObject() : { ...r }
+      );
+
+      createdRequest = await DocumentationRequest.create({
+        requestId,
+        referenceNumber: requestId,
+        customer: user._id,
+        user: user._id,
+        checkoutSessionId,
+        service: service._id,
+        serviceTitle: service.title,
+        serviceSlug: service.slug,
+        applicant: {
+          name: nameCheck.normalized,
+          email: normalizedEmail,
+          phone: canonicalPhone
+        },
+        details,
+        documents: incomingDocuments,
+        requirementsSnapshot,
+        governmentFee: quote.governmentFee,
+        serviceFee: quote.serviceFee,
+        totalAmount: quote.totalAmount,
+        price: quote.totalAmount,
+        pricingSnapshot: quote,
+        currency: quote.currency,
+        paymentStatus: initialPaymentStatus,
+        status: initialStatus,
+        adminMessage: isZeroFee
+          ? 'Order submitted with zero fee due. Queued for review.'
+          : 'Order received. Complete payment to begin documentation preparation.',
+        timeline: [
+          {
+            status: initialStatus,
+            note: isZeroFee ? 'Submitted (no fee due)' : 'Order created, awaiting payment',
+            updatedAt: new Date(),
+            updatedBy: nameCheck.normalized
+          }
+        ]
+      });
+
+      if (incomingDocuments.length > 0) {
+        await verificationService.assertLockOwnership(otpLockRecord);
+        const claimedDocs = await documentService.claimStagedDocumentsForResource({
+          resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
+          resourceDoc: createdRequest,
+          customerUser: user,
+          uploadSessionToken,
+          checkoutSessionId,
+          items: incomingDocuments
+        });
+
+        // Strip raw storageKey before mirroring summary inside order document array if needed; retain documentId
+        createdRequest.documents = claimedDocs.map((doc) => ({
+          documentId: doc._id,
+          documentType: doc.documentType,
+          name: doc.name,
+          originalFilename: doc.originalFilename,
+          storageKey: doc.storageKey,
+          mimeType: doc.mimeType,
+          fileSize: doc.fileSize,
+          status: doc.status
+        }));
+        await createdRequest.save();
+      }
+
+      await verificationService.assertLockOwnership(otpLockRecord);
+      const committed = await verificationService.commitVerificationTokenLock({ lockRecord: otpLockRecord });
+      if (!committed) {
+        throw ApiError.conflict('Verification lock could not be finalized; please retry cleanly.');
+      }
+    } catch (err) {
+      if (createdRequest?._id) {
+        await Document.updateMany(
+          { documentationRequest: createdRequest._id, isDeleted: false },
+          { $set: { documentationRequest: null, customer: null } }
+        ).catch(() => {});
+        await DocumentationRequest.findByIdAndUpdate(createdRequest._id, { $set: { isDeleted: true } }).catch(() => {});
+      }
+      await verificationService.releaseVerificationTokenLock(otpLockRecord).catch(() => {});
+      if (err?.code === 11000) {
+        await verificationService.assertLockOwnership(
+          otpLockRecord,
+          'Checkout verification lock ownership was superseded by another submission.'
+        );
+        const raced = await DocumentationRequest.findOne({
+          customer: user._id,
+          checkoutSessionId,
+          isDeleted: false
+        });
+        if (raced) return raced;
+      }
+      throw err;
+    }
+
     try {
       await auditService.log({
         action: AUDIT_ACTIONS.CREATE,
-        entity: AUDIT_ENTITIES.DOCUMENTATION_SERVICE || 'DOCUMENTATION_REQUEST',
-        entityId: request._id,
-        newValues: { requestId, serviceSlug, applicantEmail: emailCheck.normalized, docCount: documents.length },
+        entity: AUDIT_ENTITIES.DOCUMENTATION_REQUEST || 'DOCUMENTATION_REQUEST',
+        entityId: createdRequest._id,
+        newValues: {
+          requestId: createdRequest.requestId,
+          serviceSlug: service.slug,
+          totalAmount: quote.totalAmount,
+          docCount: incomingDocuments.length
+        },
         req
       });
     } catch {
       // non-blocking
     }
 
-    return request;
+    return createdRequest;
   }
 
   /**
-   * Fetch customer's own documentation requests
+   * Fetch authenticated customer's own documentation requests (strictly owner-scoped, never trusts query email)
    */
-  async getMyRequests(userId, email = null) {
-    const query = {};
-    if (userId) {
-      query.$or = [{ user: userId }];
-      if (email) {
-        query.$or.push({ 'applicant.email': String(email).toLowerCase() });
-      }
-    } else if (email) {
-      query['applicant.email'] = String(email).toLowerCase();
-    } else {
-      return [];
+  async getMyRequests(userId, { status = '', page = 1, limit = 25 } = {}) {
+    if (!userId) {
+      throw ApiError.unauthorized('Authentication required');
+    }
+    const filter = {
+      $or: [{ customer: userId }, { user: userId }],
+      isDeleted: false
+    };
+    if (status) {
+      filter.status = status;
     }
 
-    return DocumentationRequest.find(query).sort({ createdAt: -1 });
-  }
+    const cleanPage = Math.max(1, Number(page) || 1);
+    const cleanLimit = Math.min(100, Math.max(1, Number(limit) || 25));
+    const skip = (cleanPage - 1) * cleanLimit;
 
-  /**
-   * Fetch single request by ID or requestId
-   */
-  async getRequestById(idOrRef) {
-    let request = null;
-    if (mongoose.Types.ObjectId.isValid(idOrRef)) {
-      request = await DocumentationRequest.findById(idOrRef).populate('service');
-    }
-    if (!request) {
-      request = await DocumentationRequest.findOne({ requestId: String(idOrRef).toUpperCase() }).populate('service');
-    }
-    return request;
-  }
-
-  /**
-   * Fetch all requests for Admin portal
-   */
-  async getAllRequests({ status, query, page = 1, limit = 50 } = {}) {
-    const filter = {};
-    if (status) filter.status = status;
-    if (query) {
-      filter.$or = [
-        { requestId: { $regex: query, $options: 'i' } },
-        { serviceTitle: { $regex: query, $options: 'i' } },
-        { 'applicant.name': { $regex: query, $options: 'i' } },
-        { 'applicant.email': { $regex: query, $options: 'i' } },
-        { 'applicant.phone': { $regex: query, $options: 'i' } }
-      ];
-    }
-
-    const skip = (page - 1) * limit;
     const [items, total] = await Promise.all([
-      DocumentationRequest.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit),
+      DocumentationRequest.find(filter).sort({ createdAt: -1 }).skip(skip).limit(cleanLimit),
       DocumentationRequest.countDocuments(filter)
     ]);
 
     return {
       items,
       pagination: {
-        page,
-        limit,
+        page: cleanPage,
+        limit: cleanLimit,
         total,
-        totalPages: Math.ceil(total / limit)
+        totalPages: Math.ceil(total / cleanLimit) || 1
       }
     };
   }
 
   /**
-   * Update request status & admin notes (Admin only)
+   * Fetch single request by ID, requestId, or referenceNumber
    */
-  async updateRequestStatus(id, { status, adminNotes }) {
-    const request = await this.getRequestById(id);
-    if (!request) throw ApiError.notFound(`Documentation request '${id}' not found`);
+  async getRequestById(idOrRef) {
+    if (!idOrRef) return null;
+    let request = null;
+    if (mongoose.Types.ObjectId.isValid(idOrRef)) {
+      request = await DocumentationRequest.findOne({ _id: idOrRef, isDeleted: false }).populate('service');
+    }
+    if (!request) {
+      const refUpper = String(idOrRef).trim().toUpperCase();
+      request = await DocumentationRequest.findOne({
+        $or: [{ requestId: refUpper }, { referenceNumber: refUpper }],
+        isDeleted: false
+      }).populate('service');
+    }
+    return request;
+  }
 
-    if (status) request.status = status;
+  _assertCustomerOwnership(request, currentUser) {
+    if (!currentUser) throw ApiError.unauthorized('Authentication required');
+    const isAdmin = currentUser.role === ROLES.ADMIN || currentUser.role === ROLES.SUPER_ADMIN;
+    if (isAdmin) return true;
+    const ownerRef = request.customer || request.user;
+    const ownerId = ownerRef?._id ? ownerRef._id.toString() : ownerRef?.toString();
+    if (!ownerId || ownerId !== currentUser._id.toString()) {
+      throw ApiError.forbidden('Access denied to this documentation order');
+    }
+    return true;
+  }
+
+  async getDocuments(idOrRef, currentUser) {
+    const request = await this.getRequestById(idOrRef);
+    if (!request) throw ApiError.notFound(`Documentation order '${idOrRef}' not found`);
+    return documentService.getDocumentsForServiceResource(
+      PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
+      request,
+      currentUser
+    );
+  }
+
+  /**
+   * Fetch all requests for Admin portal (with search, status filter, and pagination)
+   */
+  async getAllRequests({ status, query, page = 1, limit = 50 } = {}) {
+    const filter = { isDeleted: false };
+    if (status && status !== 'ALL') filter.status = status;
+    if (query) {
+      const q = escapeRegex(String(query).trim());
+      filter.$or = [
+        { requestId: { $regex: q, $options: 'i' } },
+        { referenceNumber: { $regex: q, $options: 'i' } },
+        { serviceTitle: { $regex: q, $options: 'i' } },
+        { 'applicant.name': { $regex: q, $options: 'i' } },
+        { 'applicant.email': { $regex: q, $options: 'i' } },
+        { 'applicant.phone': { $regex: q, $options: 'i' } }
+      ];
+    }
+
+    const cleanPage = Math.max(1, Number(page) || 1);
+    const cleanLimit = Math.min(100, Math.max(1, Number(limit) || 50));
+    const skip = (cleanPage - 1) * cleanLimit;
+    const [items, total] = await Promise.all([
+      DocumentationRequest.find(filter).sort({ createdAt: -1 }).skip(skip).limit(cleanLimit),
+      DocumentationRequest.countDocuments(filter)
+    ]);
+
+    return {
+      items,
+      pagination: {
+        page: cleanPage,
+        limit: cleanLimit,
+        total,
+        totalPages: Math.ceil(total / cleanLimit) || 1
+      }
+    };
+  }
+
+  /**
+   * Update request status & admin notes (Admin only with transition & completion gates)
+   */
+  async updateRequestStatus(id, { status, adminNotes, adminMessage }, adminUser = null, req = null) {
+    const request = await this.getRequestById(id);
+    if (!request) throw ApiError.notFound(`Documentation order '${id}' not found`);
+
+    const previousStatus = request.status;
+    if (status && status !== previousStatus) {
+      if (!canTransitionDocumentationStatus(previousStatus, status)) {
+        throw ApiError.badRequest(`Invalid documentation order transition from '${previousStatus}' to '${status}'.`);
+      }
+
+      if (status === DOCUMENTATION_STATUS.COMPLETED || status === 'Ready') {
+        await assertPaymentSatisfiedWithRecord({
+          PaymentModel: Payment,
+          resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
+          resourceDoc: request,
+          stage: PAYMENT_STAGE.FULL_ORDER,
+          message: 'Payment or authoritative zero-fee status must be confirmed before marking documentation order complete.'
+        });
+        const deliverableCount = await Document.countDocuments({
+          documentationRequest: request._id,
+          documentCategory: DOCUMENT_CATEGORY.DELIVERABLE,
+          isDeleted: false
+        });
+        if (deliverableCount === 0 && (!Array.isArray(request.deliverables) || request.deliverables.length === 0)) {
+          throw ApiError.badRequest('Upload at least one deliverable PDF before marking documentation order completed.');
+        }
+      }
+
+      request.status = status;
+      request.timeline = request.timeline || [];
+      request.timeline.push({
+        status,
+        note: adminMessage || adminNotes || `Status updated to ${status}`,
+        updatedAt: new Date(),
+        updatedBy: adminUser?.email || 'Admin'
+      });
+    }
+
     if (adminNotes !== undefined) request.adminNotes = adminNotes;
+    if (adminMessage !== undefined) request.adminMessage = adminMessage;
     await request.save();
 
+    await auditService.log({
+      action: AUDIT_ACTIONS.STATUS_CHANGE,
+      entity: AUDIT_ENTITIES.DOCUMENTATION_REQUEST,
+      entityId: request._id,
+      previousValues: { status: previousStatus },
+      newValues: { status: request.status, adminMessage: request.adminMessage },
+      req
+    });
+
     return request;
+  }
+
+  async requestCorrections(id, { title, documentType, reason, adminMessage }, adminUser = null, req = null) {
+    const request = await this.getRequestById(id);
+    if (!request) throw ApiError.notFound(`Documentation order '${id}' not found`);
+
+    await assertPaymentSatisfiedWithRecord({
+      PaymentModel: Payment,
+      resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
+      resourceDoc: request,
+      stage: PAYMENT_STAGE.FULL_ORDER,
+      message: 'Cannot request corrections before documentation order payment is satisfied.'
+    });
+
+    if ([DOCUMENTATION_STATUS.COMPLETED, DOCUMENTATION_STATUS.CANCELLED, DOCUMENTATION_STATUS.REJECTED].includes(request.status)) {
+      throw ApiError.badRequest(`Cannot request corrections when order is '${request.status}'.`);
+    }
+
+    const correctionId = `cor_${crypto.randomBytes(4).toString('hex')}`;
+    request.correctionRequests = request.correctionRequests || [];
+    request.correctionRequests.push({
+      correctionId,
+      title: title || documentType || 'Additional / Replacement Document',
+      documentType: documentType || title || 'Supporting Document',
+      reason,
+      status: 'OPEN',
+      requestedAt: new Date(),
+      requestedBy: adminUser?.email || 'Admin'
+    });
+    request.requiredAction = 'UPLOAD_DOCUMENTS';
+    request.status = DOCUMENTATION_STATUS.ACTION_REQUIRED;
+    request.adminMessage = adminMessage || reason;
+    request.timeline = request.timeline || [];
+    request.timeline.push({
+      status: DOCUMENTATION_STATUS.ACTION_REQUIRED,
+      note: `Correction requested: ${reason}`,
+      updatedAt: new Date(),
+      updatedBy: adminUser?.email || 'Admin'
+    });
+    await request.save();
+
+    await auditService.log({
+      action: AUDIT_ACTIONS.ACTION_REQUESTED,
+      entity: AUDIT_ENTITIES.DOCUMENTATION_REQUEST,
+      entityId: request._id,
+      newValues: { correctionId, reason },
+      req
+    });
+
+    return request;
+  }
+
+  async submitCustomerCorrection(id, payload, customerUser, req = null) {
+    const request = await this.getRequestById(id);
+    if (!request) throw ApiError.notFound(`Documentation order '${id}' not found`);
+    this._assertCustomerOwnership(request, customerUser);
+
+    await assertPaymentSatisfiedWithRecord({
+      PaymentModel: Payment,
+      resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
+      resourceDoc: request,
+      stage: PAYMENT_STAGE.FULL_ORDER,
+      message: 'Payment must be satisfied before submitting documentation corrections.'
+    });
+
+    const claimed = await documentService.claimStagedDocumentsForResource({
+      resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
+      resourceDoc: request,
+      customerUser,
+      uploadSessionToken: resolveUploadSessionToken(req),
+      checkoutSessionId: payload.checkoutSessionId || '',
+      items: [
+        {
+          documentId: payload.documentId,
+          storageKey: payload.storageKey,
+          documentType: payload.documentType || 'Correction Upload',
+          name: payload.name || payload.originalFilename || 'Corrected Document'
+        }
+      ]
+    });
+
+    const newDoc = claimed[0];
+    request.documents = request.documents || [];
+    request.documents.push({
+      documentId: newDoc._id,
+      documentType: newDoc.documentType,
+      name: newDoc.name,
+      originalFilename: newDoc.originalFilename,
+      storageKey: newDoc.storageKey,
+      mimeType: newDoc.mimeType,
+      fileSize: newDoc.fileSize,
+      status: 'PENDING'
+    });
+
+    let resolved = false;
+    for (const corr of request.correctionRequests || []) {
+      if (corr.status === 'OPEN' && (!payload.correctionId || corr.correctionId === payload.correctionId)) {
+        corr.status = 'SUBMITTED';
+        corr.resolvedAt = new Date();
+        corr.customerNote = payload.customerNote || '';
+        corr.replacementDocumentId = newDoc._id;
+        resolved = true;
+      }
+    }
+
+    const stillOpen = (request.correctionRequests || []).some((c) => c.status === 'OPEN');
+    if (!stillOpen) {
+      request.requiredAction = 'NONE';
+      if (request.status === DOCUMENTATION_STATUS.ACTION_REQUIRED) {
+        request.status = DOCUMENTATION_STATUS.IN_REVIEW;
+      }
+    }
+
+    request.timeline = request.timeline || [];
+    request.timeline.push({
+      status: request.status,
+      note: resolved ? 'Customer submitted requested correction document' : 'Customer uploaded supporting document',
+      updatedAt: new Date(),
+      updatedBy: customerUser.name || customerUser.phone || 'Customer'
+    });
+
+    await request.save();
+    return request;
+  }
+
+  async uploadDeliverablePdf(id, file, { documentName = '', markCompleted = true }, adminUser = null, req = null) {
+    const request = await this.getRequestById(id);
+    if (!request) throw ApiError.notFound(`Documentation order '${id}' not found`);
+
+    const doc = await documentService.uploadServiceDeliverable({
+      resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
+      resourceDoc: request,
+      file,
+      documentName: documentName || `${request.serviceTitle} - Deliverable`,
+      currentUser: adminUser,
+      req
+    });
+
+    request.deliverables = request.deliverables || [];
+    request.deliverables.push({
+      documentId: doc._id || doc.documentId,
+      name: doc.name,
+      originalFilename: doc.originalFilename,
+      mimeType: doc.mimeType,
+      fileSize: doc.fileSize,
+      uploadedAt: new Date()
+    });
+
+    if (markCompleted && request.status !== DOCUMENTATION_STATUS.COMPLETED) {
+      request.status = DOCUMENTATION_STATUS.COMPLETED;
+      request.requiredAction = 'VIEW_DELIVERABLE';
+      request.adminMessage = 'Your completed document is ready for download.';
+      request.timeline = request.timeline || [];
+      request.timeline.push({
+        status: DOCUMENTATION_STATUS.COMPLETED,
+        note: `Deliverable PDF uploaded (${doc.name})`,
+        updatedAt: new Date(),
+        updatedBy: adminUser?.email || 'Admin'
+      });
+    }
+
+    await request.save();
+    return { request, deliverable: doc };
   }
 }
 

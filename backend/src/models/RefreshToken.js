@@ -2,10 +2,14 @@ import mongoose from 'mongoose';
 
 const refreshTokenSchema = new mongoose.Schema(
   {
-    token: {
+    tokenHash: {
       type: String,
-      required: true,
-      unique: true,
+      required: true
+    },
+    purpose: {
+      type: String,
+      enum: ['CUSTOMER', 'ADMIN'],
+      default: 'CUSTOMER',
       index: true
     },
     user: {
@@ -22,20 +26,40 @@ const refreshTokenSchema = new mongoose.Schema(
       type: Boolean,
       default: false
     },
-    replacedByToken: {
-      type: String
+    replacedByTokenHash: {
+      type: String,
+      default: ''
+    },
+    replacedAt: {
+      type: Date,
+      default: null
     },
     createdByIp: {
-      type: String
+      type: String,
+      default: ''
     }
   },
   {
-    timestamps: true
+    timestamps: true,
+    toJSON: {
+      transform: (_, ret) => {
+        delete ret.tokenHash;
+        delete ret.replacedByTokenHash;
+        delete ret.__v;
+        return ret;
+      }
+    }
   }
 );
 
+// Partial unique index ensures legacy records lacking tokenHash never collide while enforcing strict uniqueness
+refreshTokenSchema.index(
+  { tokenHash: 1 },
+  { unique: true, partialFilterExpression: { tokenHash: { $type: 'string', $gt: '' } } }
+);
 // TTL index to automatically expire records after expiry date
 refreshTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+refreshTokenSchema.index({ user: 1, purpose: 1, isRevoked: 1 });
 
 export const RefreshToken = mongoose.model('RefreshToken', refreshTokenSchema);
 export default RefreshToken;

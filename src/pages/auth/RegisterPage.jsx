@@ -416,6 +416,13 @@ export default function RegisterPage() {
             </select>
           </div>
 
+          <p className="text-[11px] text-slate-500 text-center leading-relaxed">
+            By creating an account, you agree to our{' '}
+            <Link to="/terms" className="text-[#2563EB] font-semibold hover:underline">Terms of Service</Link>{' '}
+            and{' '}
+            <Link to="/privacy" className="text-[#2563EB] font-semibold hover:underline">Privacy Policy</Link>.
+          </p>
+
           <div className="pt-2">
             <button
               type="submit"

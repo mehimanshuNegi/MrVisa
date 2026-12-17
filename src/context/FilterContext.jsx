@@ -24,13 +24,13 @@ export function FilterProvider({ children }) {
     );
   }, [selectedCountry, selectedVisaType, selectedDate]);
 
-  const resetFilters = () => {
+  const resetFilters = React.useCallback(() => {
     setSelectedCountry('All Countries');
     setSelectedVisaType('All Visa Types');
     setSelectedDate('');
-  };
+  }, []);
 
-  const value = {
+  const value = useMemo(() => ({
     selectedCountry,
     setSelectedCountry,
     selectedVisaType,
@@ -41,7 +41,7 @@ export function FilterProvider({ children }) {
     resetFilters,
     isFilterBarScrolled,
     setIsFilterBarScrolled
-  };
+  }), [selectedCountry, selectedVisaType, selectedDate, hasActiveFilters, resetFilters, isFilterBarScrolled]);
 
   return <FilterContext.Provider value={value}>{children}</FilterContext.Provider>;
 }

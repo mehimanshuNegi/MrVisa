@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Plane, Search, X, Check, AlertCircle } from 'lucide-react';
 import { searchAirports, formatAirportLabel, findAirportByIata } from '../../data/airports';
 
@@ -31,40 +31,7 @@ export default function AirportAutocomplete({
     return searchAirports(query, 8);
   }, [query]);
 
-  // Click outside listener
-  useEffect(() => {
-    const handleOutsideClick = (e) => {
-      if (containerRef.current && !containerRef.current.contains(e.target)) {
-        setIsOpen(false);
-        // If query was typed but no valid airport matches selectedIata, enforce valid selection
-        if (query && !selectedIata) {
-          const matched = findAirportByIata(query);
-          if (matched) {
-            handleSelect(matched);
-          } else {
-            setInternalError('Please select a valid airport from the suggestions list.');
-          }
-        }
-      }
-    };
-    document.addEventListener('mousedown', handleOutsideClick);
-    return () => document.removeEventListener('mousedown', handleOutsideClick);
-  }, [query, selectedIata]);
-
-  const handleInputChange = (e) => {
-    const val = e.target.value;
-    setQuery(val);
-    setIsOpen(true);
-    setHighlightedIndex(0);
-    setInternalError('');
-
-    // If cleared or changed, notify parent that explicit selection is cleared
-    if (!val) {
-      if (typeof onClear === 'function') onClear();
-    }
-  };
-
-  const handleSelect = (airport) => {
+  const handleSelect = useCallback((airport) => {
     if (!airport) return;
 
     if (disabledIata && airport.iata.toUpperCase() === disabledIata.toUpperCase()) {
@@ -86,6 +53,39 @@ export default function AirportAutocomplete({
         country: airport.country,
         label: fullLabel
       });
+    }
+  }, [disabledIata, onChange]);
+
+  // Click outside listener
+  useEffect(() => {
+    const handleOutsideClick = (e) => {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setIsOpen(false);
+        // If query was typed but no valid airport matches selectedIata, enforce valid selection
+        if (query && !selectedIata) {
+          const matched = findAirportByIata(query);
+          if (matched) {
+            handleSelect(matched);
+          } else {
+            setInternalError('Please select a valid airport from the suggestions list.');
+          }
+        }
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [query, selectedIata, handleSelect]);
+
+  const handleInputChange = (e) => {
+    const val = e.target.value;
+    setQuery(val);
+    setIsOpen(true);
+    setHighlightedIndex(0);
+    setInternalError('');
+
+    // If cleared or changed, notify parent that explicit selection is cleared
+    if (!val) {
+      if (typeof onClear === 'function') onClear();
     }
   };
 

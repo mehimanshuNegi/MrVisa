@@ -18,8 +18,18 @@ const documentItemSchema = Joi.alternatives().try(
     guidance: Joi.string().trim().allow('').optional(),
     description: Joi.string().trim().allow('').optional(),
     required: Joi.boolean().optional(),
-    isRequired: Joi.boolean().optional()
-  })
+    isRequired: Joi.boolean().optional(),
+    category: Joi.string().trim().allow('').optional(),
+    inputType: Joi.string().trim().allow('').optional(),
+    placeholder: Joi.string().trim().allow('').optional(),
+    options: Joi.array().items(Joi.string().trim().allow('')).optional(),
+    maxSizeMb: Joi.number().positive().max(25).optional(),
+    condition: Joi.string().trim().allow('').optional(),
+    conditionField: Joi.string().trim().allow('').optional(),
+    conditionValue: Joi.string().trim().allow('').optional(),
+    displayOrder: Joi.number().integer().min(0).optional(),
+    isActive: Joi.boolean().optional()
+  }).unknown(true)
 );
 
 export const createVisaSchema = Joi.object({

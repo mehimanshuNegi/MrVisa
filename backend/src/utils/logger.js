@@ -14,13 +14,31 @@ const SENSITIVE_KEYS = new Set([
   'password',
   'passwordhash',
   'token',
+  'tokenhash',
   'refreshtoken',
+  'adminrefreshtoken',
   'accesstoken',
   'authorization',
+  'cookie',
+  'set-cookie',
   'jwt_secret',
   'razorpay_key_secret',
+  'razorpay_webhook_secret',
   'storage_secret_access_key',
-  'secret'
+  'secret',
+  'otp',
+  'code',
+  'codehash',
+  'verificationtoken',
+  'uploadsessiontoken',
+  'idtoken',
+  'credential',
+  'signature',
+  'providersignature',
+  'email',
+  'phone',
+  'passportnumber',
+  'signedurl'
 ]);
 
 function sanitize(data) {

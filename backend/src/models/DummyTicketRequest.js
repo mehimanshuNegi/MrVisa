@@ -42,10 +42,28 @@ const dummyTicketRequestSchema = new mongoose.Schema(
       trim: true,
       index: true
     },
+    referenceNumber: {
+      type: String,
+      uppercase: true,
+      trim: true,
+      index: true
+    },
     user: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       default: null,
+      index: true
+    },
+    customer: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true
+    },
+    checkoutSessionId: {
+      type: String,
+      trim: true,
+      default: '',
       index: true
     },
     service: {
@@ -53,14 +71,20 @@ const dummyTicketRequestSchema = new mongoose.Schema(
       ref: 'DummyTicketService',
       default: null
     },
+    serviceSlug: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: ''
+    },
     serviceTitle: {
       type: String,
-      default: 'Verified Flight Reservation',
+      default: 'Flight Reservation Assistance',
       trim: true
     },
     tripType: {
       type: String,
-      enum: ['One Way', 'Return'],
+      enum: ['One Way', 'Return', 'Multi-City'],
       default: 'One Way',
       required: true
     },
@@ -84,7 +108,7 @@ const dummyTicketRequestSchema = new mongoose.Schema(
       },
       email: {
         type: String,
-        required: [true, 'Contact email address is required'],
+        default: '',
         trim: true,
         lowercase: true
       }
@@ -95,9 +119,21 @@ const dummyTicketRequestSchema = new mongoose.Schema(
         required: [true, 'Origin departure city/airport is required'],
         trim: true
       },
+      fromIata: {
+        type: String,
+        default: '',
+        uppercase: true,
+        trim: true
+      },
       to: {
         type: String,
         required: [true, 'Destination arrival city/airport is required'],
+        trim: true
+      },
+      toIata: {
+        type: String,
+        default: '',
+        uppercase: true,
         trim: true
       },
       departureDate: {
@@ -109,6 +145,10 @@ const dummyTicketRequestSchema = new mongoose.Schema(
         type: String,
         default: '',
         trim: true
+      },
+      segments: {
+        type: [mongoose.Schema.Types.Mixed],
+        default: []
       }
     },
     purpose: {
@@ -133,17 +173,73 @@ const dummyTicketRequestSchema = new mongoose.Schema(
     },
     price: {
       type: Number,
-      default: 499
+      default: 0,
+      min: 0
+    },
+    totalAmount: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    pricingSnapshot: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+    paymentStatus: {
+      type: String,
+      enum: ['PENDING', 'SUCCESS', 'NO_PAYMENT_REQUIRED', 'FAILED', 'REFUNDED'],
+      default: 'PENDING',
+      index: true
     },
     currency: {
       type: String,
-      default: 'INR'
+      default: 'INR',
+      uppercase: true
     },
     status: {
       type: String,
-      enum: ['New', 'Under Review', 'Processing', 'Ready', 'Completed', 'Cancelled'],
-      default: 'New',
+      enum: [
+        'PENDING_PAYMENT',
+        'New',
+        'In Progress',
+        'Under Review',
+        'ACTION_REQUIRED',
+        'Additional Information Required',
+        'Processing',
+        'Ready',
+        'Completed',
+        'COMPLETED',
+        'Cancelled',
+        'CANCELLED'
+      ],
+      default: 'PENDING_PAYMENT',
       index: true
+    },
+    requiredAction: {
+      type: String,
+      default: 'NONE',
+      trim: true
+    },
+    adminMessage: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    correctionRequests: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
+    },
+    deliverables: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
+    },
+    paymentLocks: {
+      type: mongoose.Schema.Types.Mixed,
+      default: () => ({})
+    },
+    timeline: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
     },
     adminNotes: {
       type: String,
@@ -162,8 +258,11 @@ const dummyTicketRequestSchema = new mongoose.Schema(
       virtuals: true,
       transform: (_, ret) => {
         ret.id = ret._id.toString();
-        ret.formattedPrice = `₹${(ret.price || 0).toLocaleString('en-IN')}`;
+        ret.referenceNumber = ret.referenceNumber || ret.requestId;
+        const effectiveAmount = ret.totalAmount ?? ret.price ?? 0;
+        ret.formattedPrice = `₹${Number(effectiveAmount).toLocaleString('en-IN')}`;
         ret.route = `${ret.flight?.from || ''} → ${ret.flight?.to || ''}`;
+        delete ret.paymentLocks;
         delete ret.__v;
         return ret;
       }

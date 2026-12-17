@@ -5,6 +5,7 @@ import { ApiError } from '../utils/apiError.js';
 import { auditService } from './audit.service.js';
 import { AUDIT_ACTIONS, AUDIT_ENTITIES } from '../constants/statuses.js';
 import { escapeRegex } from '../utils/sanitize.js';
+import { publicCache } from '../utils/publicCache.js';
 
 export function generateSlug(text) {
   if (!text) return '';
@@ -20,41 +21,58 @@ class CountryService {
    * Fetch all countries with filtering, search, and pagination
    */
   async getAllCountries({ query = '', status = 'ALL', page = 1, limit = 50, includeDeleted = false } = {}) {
-    const filter = {};
-    if (!includeDeleted) filter.isDeleted = false;
+    const cleanPage = Math.max(1, Number(page) || 1);
+    const cleanLimit = Math.min(100, Math.max(1, Number(limit) || 50));
+    const cleanQuery = typeof query === 'string' ? query.trim() : '';
 
-    if (status === 'ACTIVE') filter.isActive = true;
-    if (status === 'INACTIVE') filter.isActive = false;
+    const runQuery = async () => {
+      const filter = {};
+      if (!includeDeleted) filter.isDeleted = false;
 
-    if (query) {
-      const q = escapeRegex(query.trim());
-      filter.$or = [
-        { name: { $regex: q, $options: 'i' } },
-        { displayName: { $regex: q, $options: 'i' } },
-        { code: { $regex: q, $options: 'i' } },
-        { slug: { $regex: q, $options: 'i' } }
-      ];
-    }
+      if (status === 'ACTIVE') filter.isActive = true;
+      if (status === 'INACTIVE') filter.isActive = false;
 
-    const skip = (Math.max(1, page) - 1) * limit;
-    const [countries, total] = await Promise.all([
-      Country.find(filter)
-        .populate('visas')
-        .sort({ name: 1 })
-        .skip(skip)
-        .limit(limit),
-      Country.countDocuments(filter)
-    ]);
-
-    return {
-      items: countries,
-      pagination: {
-        page: Number(page),
-        limit: Number(limit),
-        total,
-        totalPages: Math.ceil(total / limit) || 1
+      if (cleanQuery) {
+        const q = escapeRegex(cleanQuery);
+        filter.$or = [
+          { name: { $regex: q, $options: 'i' } },
+          { displayName: { $regex: q, $options: 'i' } },
+          { code: { $regex: q, $options: 'i' } },
+          { slug: { $regex: q, $options: 'i' } }
+        ];
       }
+
+      const skip = (cleanPage - 1) * cleanLimit;
+      const [countries, total] = await Promise.all([
+        Country.find(filter)
+          .select('-__v')
+          .populate({
+            path: 'visas',
+            match: { isDeleted: false },
+            select: 'title displayName slug visaType governmentFee serviceFee currency stayPeriod processingTime isActive isPopular displayOrder'
+          })
+          .sort({ name: 1 })
+          .skip(skip)
+          .limit(cleanLimit)
+          .lean(),
+        Country.countDocuments(filter)
+      ]);
+
+      return {
+        items: countries,
+        pagination: {
+          page: cleanPage,
+          limit: cleanLimit,
+          total,
+          totalPages: Math.ceil(total / cleanLimit) || 1
+        }
+      };
     };
+
+    if (!includeDeleted && !cleanQuery && status === 'ACTIVE') {
+      return publicCache.getOrFetch('countries', { status, page: cleanPage, limit: cleanLimit }, runQuery);
+    }
+    return runQuery();
   }
 
   /**
@@ -124,6 +142,8 @@ class CountryService {
       req
     });
 
+    publicCache.invalidateNamespace('countries');
+    publicCache.invalidateNamespace('visas');
     return country;
   }
 
@@ -174,6 +194,8 @@ class CountryService {
     }
 
     await country.save();
+    publicCache.invalidateNamespace('countries');
+    publicCache.invalidateNamespace('visas');
 
     await auditService.log({
       action: AUDIT_ACTIONS.UPDATE,
@@ -214,6 +236,8 @@ class CountryService {
     country.isDeleted = true;
     country.isActive = false;
     await country.save();
+    publicCache.invalidateNamespace('countries');
+    publicCache.invalidateNamespace('visas');
 
     await auditService.log({
       action: AUDIT_ACTIONS.DELETE,

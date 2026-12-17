@@ -48,9 +48,11 @@ export function validatePhone(rawPhone, { country = 'IN', nationality = 'Indian'
     trimmed.startsWith('+91');
 
   if (isIndian) {
-    let numberPart = rawStr;
+    let numberPart = trimmed;
     if (trimmed.startsWith('+91')) {
-      numberPart = trimmed.slice(3);
+      numberPart = trimmed.slice(3).trim();
+    } else if (trimmed.startsWith('91') && trimmed.length === 12) {
+      numberPart = trimmed.slice(2).trim();
     }
 
     // Must not contain any spaces, hyphens, letters, brackets, or special characters
@@ -117,8 +119,20 @@ export function validatePhone(rawPhone, { country = 'IN', nationality = 'Indian'
     isValid: true,
     error: null,
     cleanNumber: digits,
-    normalized: rawStr.startsWith('+') ? `+${digits}` : `+${digits}`
+    normalized: `+${digits}`
   };
+}
+
+/**
+ * Exact shared canonical normalization function for verified phone identities.
+ * Never silently converts invalid phone numbers into canonical identities.
+ */
+export function canonicalizeVerifiedPhone(rawPhone, options = {}) {
+  const res = validatePhone(rawPhone, options);
+  if (!res.isValid || !res.normalized) {
+    return '';
+  }
+  return res.normalized;
 }
 
 export default validatePhone;

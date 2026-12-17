@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { ArrowRight, RotateCcw, X, Loader2 } from 'lucide-react';
 import DestinationCard from './DestinationCard';
 import { visaService, countryService, filterDestinations } from '../../services';
@@ -66,12 +67,12 @@ export default function DestinationSection() {
     }
 
     // Homepage logic:
-    // Active visa/destination records -> isPopular === true -> displayOrder -> Popular Visa Destinations (Limit: 5)
-    // If admin switches Thailand -> Popular ON, it appears. If OFF, it disappears.
+    // Active visa/destination records -> isPopular === true -> displayOrder -> Popular Visa Destinations (Limit: 6)
+    // Shows 2x3 on mobile, 3x2 on tablet/small laptop (preventing truncated labels), and 6-across on xl desktop.
     return filtered
       .filter((v) => Boolean(v.isPopular))
       .sort((a, b) => (Number(a.displayOrder) || 0) - (Number(b.displayOrder) || 0))
-      .slice(0, 5);
+      .slice(0, 6);
   }, [destinationsList, countriesList, selectedCountry, selectedVisaType, hasActiveFilters]);
 
   return (
@@ -119,13 +120,13 @@ export default function DestinationSection() {
           </div>
 
           <div>
-            <a
-              href="/visa"
+            <Link
+              to="/visa"
               className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-[#1479F5] hover:text-[#082B61] transition-colors group"
             >
               <span>View All Visas</span>
               <ArrowRight size={15} className="transform group-hover:translate-x-1 transition-transform" />
-            </a>
+            </Link>
           </div>
         </div>
 
@@ -155,7 +156,7 @@ export default function DestinationSection() {
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 sm:gap-4">
             {displayedDestinations.map((dest, index) => (
               <DestinationCard key={dest.id || dest._id || index} destination={dest} index={index} />
             ))}

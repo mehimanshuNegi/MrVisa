@@ -13,6 +13,9 @@ export const documentUploadQuerySchema = Joi.object({
   applicationId: Joi.string().trim().optional(),
   travellerId: Joi.string().trim().allow('').optional(),
   documentType: Joi.string().trim().optional(),
+  documentCategory: Joi.string().valid('TRAVELLER', 'SHARED_APPLICATION').optional(),
+  requirementKey: Joi.string().trim().allow('').optional(),
+  correctionRequestId: Joi.string().trim().allow('').optional(),
   verificationKey: Joi.string().trim().allow('').optional()
 });
 

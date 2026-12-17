@@ -25,7 +25,7 @@ const verificationCodeSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['PENDING', 'VERIFIED', 'EXPIRED', 'MAX_ATTEMPTS', 'CONSUMED'],
+      enum: ['PENDING', 'VERIFIED', 'FINALIZING', 'EXPIRED', 'MAX_ATTEMPTS', 'CONSUMED'],
       default: 'PENDING'
     },
     attempts: {
@@ -36,6 +36,14 @@ const verificationCodeSchema = new mongoose.Schema(
       type: Date,
       default: Date.now
     },
+    windowStartedAt: {
+      type: Date,
+      default: Date.now
+    },
+    sendCountInWindow: {
+      type: Number,
+      default: 0
+    },
     expiresAt: {
       type: Date,
       required: true,
@@ -44,6 +52,34 @@ const verificationCodeSchema = new mongoose.Schema(
     verifiedAt: {
       type: Date,
       default: null
+    },
+    finalizingAt: {
+      type: Date,
+      default: null
+    },
+    finalizingOwnerToken: {
+      type: String,
+      default: ''
+    },
+    purpose: {
+      type: String,
+      enum: ['GENERAL', 'CHECKOUT_OTP', 'LOGIN_OTP', 'PROFILE_VERIFY'],
+      default: 'GENERAL',
+      index: true
+    },
+    serviceType: {
+      type: String,
+      enum: ['', 'VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL'],
+      default: ''
+    },
+    checkoutSessionId: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    hostedTestSimulated: {
+      type: Boolean,
+      default: false
     }
   },
   {
@@ -51,7 +87,16 @@ const verificationCodeSchema = new mongoose.Schema(
   }
 );
 
-verificationCodeSchema.index({ target: 1, type: 1 });
+verificationCodeSchema.index({ target: 1, type: 1, lastSentAt: -1 });
+verificationCodeSchema.index(
+  { target: 1, type: 1, purpose: 1, serviceType: 1, checkoutSessionId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      status: { $in: ['PENDING', 'VERIFIED', 'FINALIZING'] }
+    }
+  }
+);
 
 export const VerificationCode = mongoose.model('VerificationCode', verificationCodeSchema);
 export default VerificationCode;

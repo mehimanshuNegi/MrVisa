@@ -5,6 +5,8 @@ import { auditService } from './audit.service.js';
 import { AUDIT_ACTIONS, AUDIT_ENTITIES } from '../constants/statuses.js';
 import { generateSlug } from './country.service.js';
 import { escapeRegex } from '../utils/sanitize.js';
+import { pricingService } from './pricing.service.js';
+import { publicCache } from '../utils/publicCache.js';
 
 class DocumentationServicesService {
   /**
@@ -18,44 +20,58 @@ class DocumentationServicesService {
     limit = 50,
     includeDeleted = false
   } = {}) {
-    const filter = {};
-    if (!includeDeleted) filter.isDeleted = false;
+    const cleanPage = Math.max(1, Number(page) || 1);
+    const cleanLimit = Math.min(100, Math.max(1, Number(limit) || 50));
+    const cleanQuery = typeof query === 'string' ? query.trim() : '';
+    const cleanCat = typeof category === 'string' ? category.trim() : '';
 
-    if (status === 'ACTIVE') filter.isActive = true;
-    if (status === 'INACTIVE') filter.isActive = false;
+    const runQuery = async () => {
+      const filter = {};
+      if (!includeDeleted) filter.isDeleted = false;
 
-    if (category) {
-      filter.category = { $regex: new RegExp(`^${escapeRegex(category)}$`, 'i') };
-    }
+      if (status === 'ACTIVE') filter.isActive = true;
+      if (status === 'INACTIVE') filter.isActive = false;
 
-    if (query) {
-      const q = escapeRegex(query.trim());
-      filter.$or = [
-        { title: { $regex: q, $options: 'i' } },
-        { slug: { $regex: q, $options: 'i' } },
-        { shortDescription: { $regex: q, $options: 'i' } },
-        { description: { $regex: q, $options: 'i' } }
-      ];
-    }
-
-    const skip = (Math.max(1, page) - 1) * limit;
-    const [services, total] = await Promise.all([
-      DocumentationService.find(filter)
-        .sort({ displayOrder: 1, createdAt: 1 })
-        .skip(skip)
-        .limit(limit),
-      DocumentationService.countDocuments(filter)
-    ]);
-
-    return {
-      items: services,
-      pagination: {
-        page: Number(page),
-        limit: Number(limit),
-        total,
-        totalPages: Math.ceil(total / limit) || 1
+      if (cleanCat) {
+        filter.category = { $regex: new RegExp(`^${escapeRegex(cleanCat)}$`, 'i') };
       }
+
+      if (cleanQuery) {
+        const q = escapeRegex(cleanQuery);
+        filter.$or = [
+          { title: { $regex: q, $options: 'i' } },
+          { slug: { $regex: q, $options: 'i' } },
+          { shortDescription: { $regex: q, $options: 'i' } },
+          { description: { $regex: q, $options: 'i' } }
+        ];
+      }
+
+      const skip = (cleanPage - 1) * cleanLimit;
+      const [services, total] = await Promise.all([
+        DocumentationService.find(filter)
+          .select('-__v')
+          .sort({ displayOrder: 1, createdAt: 1 })
+          .skip(skip)
+          .limit(cleanLimit)
+          .lean(),
+        DocumentationService.countDocuments(filter)
+      ]);
+
+      return {
+        items: services,
+        pagination: {
+          page: cleanPage,
+          limit: cleanLimit,
+          total,
+          totalPages: Math.ceil(total / cleanLimit) || 1
+        }
+      };
     };
+
+    if (!includeDeleted && !cleanQuery && !cleanCat && status === 'ACTIVE') {
+      return publicCache.getOrFetch('documentation', { status, page: cleanPage, limit: cleanLimit }, runQuery);
+    }
+    return runQuery();
   }
 
   /**
@@ -101,12 +117,19 @@ class DocumentationServicesService {
       uniqueSlug = `${baseSlug}-${counter++}`;
     }
 
-    let govFee = Number(data.governmentFee || 0);
-    let svcFee = Number(data.serviceFee || 0);
-    if (data.price !== undefined && isNaN(svcFee)) {
-      const raw = String(data.price).replace(/[^0-9]/g, '');
-      svcFee = parseInt(raw, 10) || 0;
+    let rawSvcFee = data.serviceFee;
+    if (rawSvcFee === undefined && data.price !== undefined) {
+      const parsedPrice = Number(String(data.price).replace(/[^0-9.]/g, ''));
+      rawSvcFee = Number.isNaN(parsedPrice) ? undefined : parsedPrice;
     }
+
+    const validatedPricing = pricingService.validateAdminPricingConfig('DOCUMENTATION_SERVICE', {
+      governmentFee: data.governmentFee ?? 0,
+      serviceFee: rawSvcFee,
+      additionalCharges: data.additionalCharges ?? 0,
+      pricingUnit: data.pricingUnit || 'PER_ORDER',
+      currency: data.currency || 'INR'
+    });
 
     const service = await DocumentationService.create({
       title,
@@ -126,9 +149,11 @@ class DocumentationServicesService {
       deliverablesHeader: data.deliverablesHeader || 'What NimuFly prepares for you',
       deliverables: Array.isArray(data.deliverables) ? data.deliverables : [],
       processingTime: data.processingTime || '2–4 Business Days',
-      governmentFee: govFee,
-      serviceFee: svcFee,
-      currency: data.currency || 'INR',
+      governmentFee: validatedPricing.governmentFee,
+      serviceFee: validatedPricing.serviceFee,
+      additionalCharges: validatedPricing.additionalCharges,
+      pricingUnit: validatedPricing.pricingUnit,
+      currency: validatedPricing.currency,
       displayOrder: Number(data.displayOrder) || 0,
       isActive: data.status === 'INACTIVE' ? false : data.isActive !== false
     });
@@ -141,6 +166,7 @@ class DocumentationServicesService {
       req
     });
 
+    publicCache.invalidateNamespace('documentation');
     return service;
   }
 
@@ -196,18 +222,45 @@ class DocumentationServicesService {
       service.deliverables = updates.deliverables.map(d => String(d).trim()).filter(Boolean);
     }
 
-    if (updates.governmentFee !== undefined) {
-      const gov = Number(updates.governmentFee);
-      if (!isNaN(gov) && gov >= 0) service.governmentFee = gov;
-    }
+    let priceChanged = false;
+    if (
+      updates.governmentFee !== undefined ||
+      updates.serviceFee !== undefined ||
+      updates.price !== undefined ||
+      updates.additionalCharges !== undefined ||
+      updates.pricingUnit !== undefined ||
+      updates.currency !== undefined
+    ) {
+      let nextSvc = updates.serviceFee;
+      if (nextSvc === undefined && updates.price !== undefined) {
+        const parsed = Number(String(updates.price).replace(/[^0-9.]/g, ''));
+        nextSvc = Number.isNaN(parsed) ? undefined : parsed;
+      }
+      if (nextSvc === undefined) nextSvc = service.serviceFee;
 
-    if (updates.serviceFee !== undefined) {
-      const svc = Number(updates.serviceFee);
-      if (!isNaN(svc) && svc >= 0) service.serviceFee = svc;
-    } else if (updates.price !== undefined) {
-      const raw = String(updates.price).replace(/[^0-9]/g, '');
-      const parsed = parseInt(raw, 10);
-      if (!isNaN(parsed) && parsed >= 0) service.serviceFee = parsed;
+      const validatedPricing = pricingService.validateAdminPricingConfig('DOCUMENTATION_SERVICE', {
+        governmentFee: updates.governmentFee !== undefined ? updates.governmentFee : (service.governmentFee ?? 0),
+        serviceFee: nextSvc,
+        additionalCharges: updates.additionalCharges !== undefined ? updates.additionalCharges : (service.additionalCharges ?? 0),
+        pricingUnit: updates.pricingUnit !== undefined ? updates.pricingUnit : (service.pricingUnit || 'PER_ORDER'),
+        currency: updates.currency !== undefined ? updates.currency : (service.currency || 'INR')
+      });
+
+      if (
+        service.governmentFee !== validatedPricing.governmentFee ||
+        service.serviceFee !== validatedPricing.serviceFee ||
+        (service.additionalCharges || 0) !== validatedPricing.additionalCharges ||
+        (service.pricingUnit || 'PER_ORDER') !== validatedPricing.pricingUnit ||
+        (service.currency || 'INR') !== validatedPricing.currency
+      ) {
+        priceChanged = true;
+      }
+
+      service.governmentFee = validatedPricing.governmentFee;
+      service.serviceFee = validatedPricing.serviceFee;
+      service.additionalCharges = validatedPricing.additionalCharges;
+      service.pricingUnit = validatedPricing.pricingUnit;
+      service.currency = validatedPricing.currency;
     }
 
     if (updates.status !== undefined) {
@@ -217,9 +270,10 @@ class DocumentationServicesService {
     }
 
     await service.save();
+    publicCache.invalidateNamespace('documentation');
 
     await auditService.log({
-      action: AUDIT_ACTIONS.UPDATE,
+      action: priceChanged ? AUDIT_ACTIONS.PRICE_UPDATE : AUDIT_ACTIONS.UPDATE,
       entity: AUDIT_ENTITIES.DOCUMENTATION_SERVICE,
       entityId: service._id,
       previousValues: previous,
@@ -249,6 +303,7 @@ class DocumentationServicesService {
     service.isDeleted = true;
     service.isActive = false;
     await service.save();
+    publicCache.invalidateNamespace('documentation');
 
     await auditService.log({
       action: AUDIT_ACTIONS.DELETE,

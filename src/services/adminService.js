@@ -1,7 +1,7 @@
 /**
  * Admin Service for dashboard, audit logs, and media uploads
  */
-import { apiClient } from './apiClient';
+import { apiClient, AUTH_CONTEXTS } from './apiClient.js';
 
 class AdminService {
   /**
@@ -15,14 +15,16 @@ class AdminService {
 
     const res = await apiClient('/admin/upload-image', {
       method: 'POST',
-      body: formData
+      body: formData,
+      authContext: AUTH_CONTEXTS.ADMIN
     });
 
     const data = res?.data || res;
     // In local dev without full domain, prefix with backend origin if relative
     let url = data?.url || '';
     if (url.startsWith('/api/v1/')) {
-      const backendBase = import.meta.env.VITE_API_URL || 'http://localhost:5000/api/v1';
+      const env = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {};
+      const backendBase = env.VITE_API_URL || env.VITE_API_BASE_URL || 'http://localhost:5000/api/v1';
       const origin = backendBase.replace(/\/api\/v1\/?$/, '');
       url = `${origin}${url}`;
     }

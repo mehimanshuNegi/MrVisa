@@ -1,14 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   ChevronDown,
-  Calendar,
   MapPin,
   Search,
   Check,
   RotateCcw,
   ArrowRight
 } from 'lucide-react';
-import heroBg from '../../assets/hero-bg.png';
+import heroBgDesktop from '../../assets/hero-bg.webp';
+import heroBgMobile from '../../assets/hero-bg-mobile.webp';
 import { countryService } from '../../services';
 import { useFilter } from '../../context/FilterContext';
 import TravelDatePicker from './TravelDatePicker';
@@ -28,7 +28,6 @@ export default function Hero() {
   const [countryDropdownOpen, setCountryDropdownOpen] = useState(false);
 
   const countryDropdownRef = useRef(null);
-  const dateInputRef = useRef(null);
   const heroControlsContainerRef = useRef(null);
 
   const countryHoverTimerRef = useRef(null);
@@ -111,19 +110,31 @@ export default function Hero() {
   };
 
   return (
-    <section 
-      className="relative z-20 overflow-visible pt-4 sm:pt-6 lg:pt-7 pb-6 sm:pb-8 lg:pb-9 min-h-[290px] sm:min-h-[320px] lg:min-h-[340px] flex items-center bg-cover bg-center"
-      style={{
-        backgroundImage: `url(${heroBg})`,
-        backgroundSize: 'cover',
-        backgroundPosition: 'right 20% center',
-      }}
+    <section
+      className="relative z-20 overflow-x-clip overflow-y-visible pt-4 sm:pt-6 lg:pt-7 pb-6 sm:pb-8 lg:pb-9 min-h-[290px] sm:min-h-[320px] lg:min-h-[340px] flex items-center"
     >
+      {/* Responsive optimized WebP hero artwork (eager + high fetchPriority for fast LCP) */}
+      <picture className="pointer-events-none select-none">
+        <source media="(max-width: 767px)" srcSet={heroBgMobile} type="image/webp" />
+        <img
+          src={heroBgDesktop}
+          alt=""
+          aria-hidden="true"
+          width={1672}
+          height={941}
+          loading="eager"
+          decoding="async"
+          fetchPriority="high"
+          className="absolute inset-0 w-full h-full object-cover"
+          style={{ objectPosition: 'right 20% center' }}
+        />
+      </picture>
+
       {/* Subtle top blend with header */}
       <div className="absolute inset-x-0 top-0 h-10 sm:h-12 bg-gradient-to-b from-white/70 via-white/20 to-transparent pointer-events-none z-10" />
 
-      {/* Hero background gradient overlay */}
-      <div className="absolute inset-0 bg-gradient-to-r from-white/95 via-white/80 to-transparent w-full sm:w-[72%] lg:w-[56%] pointer-events-none" />
+      {/* Hero background gradient overlay (stronger scrim on narrow viewports for text contrast) */}
+      <div className="absolute inset-0 bg-gradient-to-r from-white/95 via-white/90 sm:via-white/80 to-white/65 sm:to-transparent w-full sm:w-[75%] lg:w-[56%] pointer-events-none" />
       
       {/* Soft bottom edge blend */}
       <div className="absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-white via-white/40 to-transparent pointer-events-none" />

@@ -160,6 +160,16 @@ const documentationServiceSchema = new mongoose.Schema(
       default: 1499,
       min: [0, 'Service fee cannot be negative']
     },
+    additionalCharges: {
+      type: Number,
+      default: 0,
+      min: [0, 'Additional charges cannot be negative']
+    },
+    pricingUnit: {
+      type: String,
+      enum: ['PER_ORDER', 'PER_PASSENGER'],
+      default: 'PER_ORDER'
+    },
     currency: {
       type: String,
       default: 'INR',
@@ -189,7 +199,7 @@ const documentationServiceSchema = new mongoose.Schema(
       transform: (_, ret) => {
         ret.id = ret._id.toString();
         ret.status = ret.isActive ? 'ACTIVE' : 'INACTIVE';
-        ret.totalFee = (ret.governmentFee || 0) + (ret.serviceFee || 0);
+        ret.totalFee = (ret.governmentFee || 0) + (ret.serviceFee || 0) + (ret.additionalCharges || 0);
         ret.price = `₹${ret.totalFee.toLocaleString('en-IN')}`;
         ret.fees = ret.price;
         delete ret.__v;
@@ -200,7 +210,7 @@ const documentationServiceSchema = new mongoose.Schema(
 );
 
 documentationServiceSchema.virtual('totalFee').get(function () {
-  return (this.governmentFee || 0) + (this.serviceFee || 0);
+  return (this.governmentFee || 0) + (this.serviceFee || 0) + (this.additionalCharges || 0);
 });
 
 export const DocumentationService = mongoose.model('DocumentationService', documentationServiceSchema);

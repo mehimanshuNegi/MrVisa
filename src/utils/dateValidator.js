@@ -99,7 +99,7 @@ export function addYearsCalendar(dateInput, yearsToAdd) {
   return target;
 }
 
-export function validatePassportIssueDate(issueDateInput) {
+export function validatePassportIssueDate(issueDateInput, dobInput = null) {
   const issue = parseDate(issueDateInput);
   if (!issue) {
     return {
@@ -113,8 +113,18 @@ export function validatePassportIssueDate(issueDateInput) {
   if (issue > today) {
     return {
       isValid: false,
-      error: 'Passport issue date appears invalid. Please review it.'
+      error: 'Passport issue date cannot be in the future.'
     };
+  }
+
+  if (dobInput) {
+    const dob = parseDate(dobInput);
+    if (dob && issue.getTime() < dob.getTime()) {
+      return {
+        isValid: false,
+        error: 'Passport issue date cannot precede date of birth.'
+      };
+    }
   }
 
   return { isValid: true, error: null, date: issue };
@@ -182,16 +192,30 @@ export function validateMinimumPassportValidity(
   if (!expiry) {
     return {
       isValid: false,
-      warning: 'Please verify your passport expiry date.'
+      isExpired: false,
+      warning: 'Please enter a valid passport expiry date.'
+    };
+  }
+
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  if (expiry.getTime() <= todayStart.getTime()) {
+    return {
+      isValid: false,
+      isExpired: true,
+      monthsRemaining: 0,
+      requiredMonths,
+      warning: 'This passport has expired and cannot be used for travel.'
     };
   }
 
   const refDate = parseDate(travelDateInput) || new Date();
   const monthsRemaining = calculateRemainingValidityMonths(expiry, refDate);
 
-  if (monthsRemaining < requiredMonths) {
+  if (requiredMonths > 0 && monthsRemaining < requiredMonths) {
     return {
       isValid: false,
+      isExpired: false,
       monthsRemaining,
       requiredMonths,
       warning: `Your passport needs to be valid for at least ${requiredMonths} months from your travel date.`
@@ -200,6 +224,7 @@ export function validateMinimumPassportValidity(
 
   return {
     isValid: true,
+    isExpired: false,
     monthsRemaining,
     requiredMonths,
     warning: null

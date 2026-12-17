@@ -26,7 +26,8 @@ export const searchVisas = asyncHandler(async (req, res) => {
     visaType,
     documentCategory,
     status: 'ACTIVE',
-    limit: 100
+    limit: 100,
+    compact: true
   });
   return ApiResponse.success(res, result.items, 'Search results retrieved');
 });

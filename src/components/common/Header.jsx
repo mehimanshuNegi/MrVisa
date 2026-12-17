@@ -126,7 +126,7 @@ export default function Header() {
     }, 180);
   };
 
-  // Close suggestions on outside click
+  // Close suggestions, dropdowns, and mobile drawer on outside click or Escape key
   useEffect(() => {
     const handleClickOutside = (event) => {
       const inDesktop = desktopSearchRef.current && desktopSearchRef.current.contains(event.target);
@@ -135,8 +135,19 @@ export default function Header() {
         setShowSuggestions(false);
       }
     };
+    const handleKeyEscape = (event) => {
+      if (event.key === 'Escape') {
+        setShowSuggestions(false);
+        setDocDropdownOpen(false);
+        setMobileMenuOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyEscape);
+    };
   }, []);
 
   // SEARCH SUGGESTIONS: Country/destination discovery only
@@ -213,9 +224,9 @@ export default function Header() {
     } else {
       isActive = location.pathname.startsWith(path);
     }
-    return `px-3 py-1.5 text-[13px] font-semibold transition-all whitespace-nowrap cursor-pointer relative ${
+    return `px-2 xl:px-3 py-1.5 text-[13px] font-semibold transition-all whitespace-nowrap cursor-pointer relative ${
       isActive
-        ? 'text-[#1479F5] font-bold after:content-[""] after:absolute after:bottom-[-6px] after:left-3 after:right-3 after:h-[2.5px] after:bg-[#1479F5] after:rounded-full'
+        ? 'text-[#1479F5] font-bold after:content-[""] after:absolute after:bottom-[-6px] after:left-2 xl:after:left-3 after:right-2 xl:after:right-3 after:h-[2.5px] after:bg-[#1479F5] after:rounded-full'
         : 'text-slate-600 hover:text-[#082B61]'
     }`;
   };
@@ -313,7 +324,7 @@ export default function Header() {
       */}
       <header className="sticky top-0 z-50 pt-2 sm:pt-3 pb-1 px-3 sm:px-6 lg:px-8 transition-all">
         <div className="max-w-[1400px] mx-auto">
-          <div className="bg-white/95 backdrop-blur-md rounded-2xl lg:rounded-full border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(8,43,97,0.07)] px-3.5 sm:px-6 lg:px-7 h-[60px] sm:h-[64px] lg:h-[66px] flex items-center justify-between gap-3 lg:gap-4 xl:gap-6">
+          <div className="bg-white/95 backdrop-blur-md rounded-2xl lg:rounded-full border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(8,43,97,0.07)] px-3.5 sm:px-5 lg:px-4 xl:px-7 h-[60px] sm:h-[64px] lg:h-[66px] flex items-center justify-between gap-2.5 xl:gap-6">
             
             {/* LEFT: NimuFly Unified Mascot + Typography Brand Lockup */}
             <Link
@@ -322,8 +333,11 @@ export default function Header() {
               aria-label="NimuFly Home"
             >
               <img
-                src="/mrvisa-mascot.png"
+                src="/mrvisa-mascot.webp"
                 alt="NimuFly Mascot"
+                width={46}
+                height={55}
+                decoding="async"
                 className="h-[40px] sm:h-[46px] w-auto object-contain flex-shrink-0 transition-all duration-300 group-hover:scale-[1.03]"
               />
 
@@ -418,7 +432,7 @@ export default function Header() {
             </nav>
 
             {/* RIGHT: Compact Search Destinations | Have a Question? | My Account */}
-            <div className="hidden md:flex items-center gap-2 sm:gap-2.5 xl:gap-3 flex-shrink-0">
+            <div className="hidden lg:flex items-center gap-2 xl:gap-3 flex-shrink-0">
               {/* Search destinations pill */}
               <div className="relative" ref={desktopSearchRef}>
                 <div className="flex items-center h-[36px] pl-3 pr-1 bg-slate-50 hover:bg-slate-100 border border-slate-200/90 rounded-full shadow-2xs transition-all duration-200">
@@ -435,8 +449,8 @@ export default function Header() {
                       setSelectedIndex(-1);
                     }}
                     onKeyDown={handleKeyDown}
-                    placeholder="Search destinations..."
-                    className="bg-transparent border-none outline-none text-xs text-[#082B61] placeholder:text-slate-400 font-medium px-2 w-24 sm:w-28 lg:w-32 xl:w-36"
+                    placeholder="Search visas..."
+                    className="bg-transparent border-none outline-none text-xs text-[#082B61] placeholder:text-slate-400 font-medium px-2 w-28 xl:w-40"
                     aria-label="Search destinations"
                     autoComplete="off"
                   />
@@ -495,7 +509,7 @@ export default function Header() {
               {/* My Account / Sign In */}
               <Link
                 to={isAuthenticated ? '/account' : '/login'}
-                className="flex items-center h-[36px] rounded-full border border-slate-200/90 hover:border-[#1479F5]/40 hover:bg-[#F4F8FF] text-[#082B61] transition-all px-3.5 gap-2"
+                className="flex items-center h-[36px] rounded-full border border-slate-200/90 hover:border-[#1479F5]/40 hover:bg-[#F4F8FF] text-[#082B61] transition-all px-3 xl:px-3.5 gap-1.5 xl:gap-2 whitespace-nowrap flex-shrink-0"
                 aria-label={isAuthenticated ? 'My Account' : 'Sign In'}
                 title={isAuthenticated ? 'My Account' : 'Sign In'}
               >
@@ -506,8 +520,8 @@ export default function Header() {
               </Link>
             </div>
 
-            {/* Mobile Screen Controls */}
-            <div className="md:hidden flex items-center gap-1.5">
+            {/* Mobile & Tablet Screen Controls (visible up to < lg 1024px) */}
+            <div className="lg:hidden flex items-center gap-1.5">
               <Link
                 to="/contact?ask=true"
                 className="p-2 rounded-full text-[#1479F5] bg-[#F4F8FF] border border-[#1479F5]/20"
@@ -517,18 +531,20 @@ export default function Header() {
               </Link>
 
               <button
+                type="button"
                 onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-                className="p-2 rounded-full text-[#082B61] hover:bg-slate-100/80 focus:outline-none cursor-pointer"
+                className="p-2 rounded-full text-[#082B61] hover:bg-slate-100/80 cursor-pointer"
                 aria-label="Toggle Menu"
+                aria-expanded={mobileMenuOpen}
               >
                 {mobileMenuOpen ? <X size={22} /> : <Menu size={22} />}
               </button>
             </div>
           </div>
 
-          {/* Mobile / Tablet Drawer */}
+          {/* Mobile / Tablet Drawer (supports 320px–1023px viewports cleanly) */}
           {mobileMenuOpen && (
-            <div className="md:hidden mt-2 bg-white rounded-2xl border border-slate-200/90 shadow-xl p-4 space-y-3 animate-in fade-in slide-in-from-top-2 duration-200">
+            <div className="lg:hidden mt-2 bg-white rounded-2xl border border-slate-200/90 shadow-xl p-4 space-y-3 max-h-[calc(100vh-88px)] overflow-y-auto animate-in fade-in slide-in-from-top-2 duration-200">
               {/* Mobile Search */}
               <div className="relative w-full" ref={mobileSearchRef}>
                 <form

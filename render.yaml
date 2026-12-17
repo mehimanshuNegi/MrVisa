@@ -11,4 +11,6 @@ services:
       - key: PORT
         value: 5000
       - key: CLIENT_URL
-        value: https://mr-visa.vercel.app,https://nimufly.com,https://www.nimufly.com
+        value: https://nimufly.vercel.app,https://mr-visa.vercel.app,https://nimufly.com,https://www.nimufly.com
+      - key: ENABLE_PASSPORT_OCR
+        value: "false"

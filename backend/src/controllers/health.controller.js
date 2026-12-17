@@ -8,17 +8,16 @@ import { passportOcrService } from '../services/passportOcr.service.js';
 export const getHealth = asyncHandler(async (req, res) => {
   const dbConnected = isDatabaseConnected();
   const uptimeSeconds = Math.floor(process.uptime());
+  const isProd = env.NODE_ENV === 'production';
 
   const data = {
     status: dbConnected ? 'UP' : 'DEGRADED',
     timestamp: new Date().toISOString(),
-    environment: env.NODE_ENV,
-    uptime: `${uptimeSeconds}s`,
+    ...(isProd ? {} : { environment: env.NODE_ENV, uptime: `${uptimeSeconds}s` }),
     database: {
       connected: dbConnected,
       status: dbConnected ? 'CONNECTED' : 'DISCONNECTED'
-    },
-    version: '1.0.0'
+    }
   };
 
   const statusCode = dbConnected ? 200 : 503;
@@ -26,25 +25,27 @@ export const getHealth = asyncHandler(async (req, res) => {
 });
 
 export const getOcrDiagnostics = asyncHandler(async (req, res) => {
+  const isProd = env.NODE_ENV === 'production';
   const diag = {
     timestamp: new Date().toISOString(),
-    nodeVersion: process.version,
-    platform: process.platform,
-    arch: process.arch,
     environment: env.NODE_ENV,
-    glibcVersion: process.report?.getReport?.()?.header?.glibcVersionRuntime || 'N/A',
+    ...(!isProd
+      ? {
+          nodeVersion: process.version,
+          platform: process.platform,
+          arch: process.arch,
+          glibcVersion: process.report?.getReport?.()?.header?.glibcVersionRuntime || 'N/A'
+        }
+      : {}),
     sharp: {
       initialized: false,
-      versions: sharp.versions || null,
+      ...(isProd ? {} : { versions: sharp.versions || null }),
       error: null
     },
     engine: {
       initialized: false,
       initMs: 0,
-      error: null,
-      code: null,
-      detail: null,
-      stack: null
+      error: null
     },
     recognition: {
       tested: false,
@@ -57,11 +58,10 @@ export const getOcrDiagnostics = asyncHandler(async (req, res) => {
     },
     storage: {
       provider: env.STORAGE_PROVIDER,
-      configured: Boolean(env.STORAGE_BUCKET && env.STORAGE_ACCESS_KEY_ID && env.STORAGE_SECRET_ACCESS_KEY),
-      bucket: env.STORAGE_BUCKET || 'not set'
+      configured: Boolean(env.STORAGE_BUCKET && env.STORAGE_ACCESS_KEY_ID && env.STORAGE_SECRET_ACCESS_KEY)
     },
     cors: {
-      clientUrl: env.CLIENT_URL || 'not set',
+      configured: Boolean(env.CLIENT_URL),
       nodeEnv: env.NODE_ENV
     }
   };
@@ -85,12 +85,7 @@ export const getOcrDiagnostics = asyncHandler(async (req, res) => {
     diag.engine.initMs = Date.now() - t0;
   } catch (err) {
     diag.engine.initMs = Date.now() - t0;
-    diag.engine.error = err?.message || String(err);
-    diag.engine.code = err?.code || null;
-    diag.engine.detail = err?.detail || null;
-    diag.engine.cause = err?.cause ? (err.cause.message || String(err.cause)) : null;
-    diag.engine.causeStack = err?.cause?.stack ? err.cause.stack.split('\n').slice(0, 3).join(' | ') : null;
-    diag.engine.stack = err?.stack ? err.stack.split('\n').slice(0, 4).join(' | ') : null;
+    diag.engine.error = isProd ? 'Engine initialization failed' : (err?.message || String(err));
   }
 
   // 3. Test Text Recognition on synthetic test buffer

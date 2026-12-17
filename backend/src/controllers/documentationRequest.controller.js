@@ -2,18 +2,23 @@ import { documentationRequestService } from '../services/documentationRequest.se
 import { ApiResponse } from '../utils/apiResponse.js';
 import { ApiError } from '../utils/apiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import { ROLES } from '../constants/roles.js';
+
+export const quoteDocumentationRequest = asyncHandler(async (req, res) => {
+  const quote = await documentationRequestService.quoteRequest(req.body);
+  return ApiResponse.success(res, quote, 'Documentation quote calculated successfully');
+});
 
 export const createDocumentationRequest = asyncHandler(async (req, res) => {
-  const user = req.user || null;
-  const request = await documentationRequestService.createRequest(req.body, user, req);
-  return ApiResponse.created(res, request, 'Documentation application submitted successfully');
+  const request = await documentationRequestService.createRequest(req.body, req.user, req);
+  return ApiResponse.created(res, request, 'Documentation order submitted successfully');
 });
 
 export const getMyDocumentationRequests = asyncHandler(async (req, res) => {
   const userId = req.user?._id || req.user?.id;
-  const email = req.user?.email || req.query.email;
-  const requests = await documentationRequestService.getMyRequests(userId, email);
-  return ApiResponse.success(res, requests, 'Documentation requests retrieved successfully');
+  const { status, page, limit } = req.query;
+  const result = await documentationRequestService.getMyRequests(userId, { status, page, limit });
+  return ApiResponse.paginated(res, result.items, result.pagination, 'Documentation requests retrieved successfully');
 });
 
 export const getAllDocumentationRequests = asyncHandler(async (req, res) => {
@@ -34,12 +39,10 @@ export const getDocumentationRequestById = asyncHandler(async (req, res) => {
     throw ApiError.notFound(`Documentation request '${id}' not found`);
   }
 
-  // RBAC: If not admin, ensure customer owns this request
-  if (req.user && req.user.role !== 'ADMIN' && req.user.role !== 'SUPER_ADMIN') {
-    const isOwner =
-      (request.user && request.user.toString() === req.user._id.toString()) ||
-      request.applicant?.email?.toLowerCase() === req.user.email?.toLowerCase();
-    if (!isOwner) {
+  if (req.user && req.user.role !== ROLES.ADMIN && req.user.role !== ROLES.SUPER_ADMIN) {
+    const ownerRef = request.customer || request.user;
+    const ownerId = ownerRef?._id ? ownerRef._id.toString() : ownerRef?.toString();
+    if (!ownerId || ownerId !== req.user._id.toString()) {
       throw ApiError.forbidden('Access denied to this documentation request');
     }
   }
@@ -47,9 +50,56 @@ export const getDocumentationRequestById = asyncHandler(async (req, res) => {
   return ApiResponse.success(res, request, 'Documentation request details retrieved');
 });
 
+export const getDocumentationRequestDocuments = asyncHandler(async (req, res) => {
+  const docs = await documentationRequestService.getDocuments(req.params.id, req.user);
+  return ApiResponse.success(res, docs, 'Documentation order documents retrieved');
+});
+
 export const updateDocumentationRequestStatus = asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const { status, adminNotes } = req.body;
-  const request = await documentationRequestService.updateRequestStatus(id, { status, adminNotes });
+  const { status, adminNotes, adminMessage } = req.body;
+  const request = await documentationRequestService.updateRequestStatus(
+    id,
+    { status, adminNotes, adminMessage },
+    req.user,
+    req
+  );
   return ApiResponse.success(res, request, 'Documentation request status updated');
+});
+
+export const requestDocumentationCorrections = asyncHandler(async (req, res) => {
+  const request = await documentationRequestService.requestCorrections(
+    req.params.id,
+    req.body,
+    req.user,
+    req
+  );
+  return ApiResponse.success(res, request, 'Correction request issued to customer');
+});
+
+export const submitDocumentationCorrection = asyncHandler(async (req, res) => {
+  const request = await documentationRequestService.submitCustomerCorrection(
+    req.params.id,
+    req.body,
+    req.user,
+    req
+  );
+  return ApiResponse.success(res, request, 'Correction submitted successfully');
+});
+
+export const uploadDocumentationDeliverable = asyncHandler(async (req, res) => {
+  if (!req.file) {
+    throw ApiError.badRequest('Deliverable PDF file is required');
+  }
+  const result = await documentationRequestService.uploadDeliverablePdf(
+    req.params.id,
+    req.file,
+    {
+      documentName: req.body.documentName || '',
+      markCompleted: req.body.markCompleted !== 'false' && req.body.markCompleted !== false
+    },
+    req.user,
+    req
+  );
+  return ApiResponse.created(res, result, 'Deliverable PDF uploaded successfully');
 });

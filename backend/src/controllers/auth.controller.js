@@ -3,12 +3,26 @@ import { verificationService } from '../services/verification.service.js';
 import { ApiResponse } from '../utils/apiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { env } from '../config/environment.js';
+import { hostedTestingService } from '../services/hostedTesting.service.js';
 
 /**
  * Production Cookie Options Helper
  * In production (cross-site Vercel frontend <-> Render backend), requires sameSite: 'none' and secure: true.
  * In development, sameSite: 'lax' and secure: false allows localhost cookie storage.
  */
+const CUSTOMER_REFRESH_COOKIE = 'refreshToken';
+const ADMIN_REFRESH_COOKIE = 'adminRefreshToken';
+
+function sanitizeAuthResponse(result) {
+  if (!result || typeof result !== 'object') return result;
+  const copy = { ...result };
+  if (copy.tokens && typeof copy.tokens === 'object') {
+    const { refreshToken: _omitted, ...safeTokens } = copy.tokens;
+    copy.tokens = safeTokens;
+  }
+  return copy;
+}
+
 function getCookieOptions() {
   const isProd = env.NODE_ENV === 'production';
   return {
@@ -31,12 +45,11 @@ export const register = asyncHandler(async (req, res) => {
     req
   });
 
-  // Attach HttpOnly cookie with refresh token
   if (result.tokens?.refreshToken) {
-    res.cookie('refreshToken', result.tokens.refreshToken, getCookieOptions());
+    res.cookie(CUSTOMER_REFRESH_COOKIE, result.tokens.refreshToken, getCookieOptions());
   }
 
-  return ApiResponse.created(res, result, 'Registration successful');
+  return ApiResponse.created(res, sanitizeAuthResponse(result), 'Registration successful');
 });
 
 export const login = asyncHandler(async (req, res) => {
@@ -46,12 +59,31 @@ export const login = asyncHandler(async (req, res) => {
     req
   });
 
-  // Attach HttpOnly cookie with refresh token
+  const isAdminRole = result.user?.role === 'ADMIN' || result.user?.role === 'SUPER_ADMIN';
   if (result.tokens?.refreshToken) {
-    res.cookie('refreshToken', result.tokens.refreshToken, getCookieOptions());
+    res.cookie(
+      isAdminRole ? ADMIN_REFRESH_COOKIE : CUSTOMER_REFRESH_COOKIE,
+      result.tokens.refreshToken,
+      getCookieOptions()
+    );
   }
 
-  return ApiResponse.success(res, result, 'Login successful');
+  return ApiResponse.success(res, sanitizeAuthResponse(result), 'Login successful');
+});
+
+export const adminLogin = asyncHandler(async (req, res) => {
+  const result = await authService.login({
+    email: req.body.email,
+    password: req.body.password,
+    expectedPurpose: 'ADMIN',
+    req
+  });
+
+  if (result.tokens?.refreshToken) {
+    res.cookie(ADMIN_REFRESH_COOKIE, result.tokens.refreshToken, getCookieOptions());
+  }
+
+  return ApiResponse.success(res, sanitizeAuthResponse(result), 'Administrator login successful');
 });
 
 export const googleAuth = asyncHandler(async (req, res) => {
@@ -61,16 +93,15 @@ export const googleAuth = asyncHandler(async (req, res) => {
     req
   });
 
-  // Attach HttpOnly cookie with refresh token
   if (result.tokens?.refreshToken) {
-    res.cookie('refreshToken', result.tokens.refreshToken, getCookieOptions());
+    res.cookie(CUSTOMER_REFRESH_COOKIE, result.tokens.refreshToken, getCookieOptions());
   }
 
   const message = result.isNewUser
     ? 'Customer account created and authenticated via Google'
     : 'Google authentication successful';
 
-  return ApiResponse.success(res, result, message);
+  return ApiResponse.success(res, sanitizeAuthResponse(result), message);
 });
 
 export const linkGoogle = asyncHandler(async (req, res) => {
@@ -85,34 +116,63 @@ export const linkGoogle = asyncHandler(async (req, res) => {
 });
 
 export const refreshToken = asyncHandler(async (req, res) => {
-  // Extract from HttpOnly cookie first, then fall back to body (for non-browser clients)
-  const token = req.cookies?.refreshToken || req.body?.refreshToken;
+  const token = req.cookies?.[CUSTOMER_REFRESH_COOKIE] || req.body?.refreshToken;
 
   const result = await authService.refreshToken({
     refreshToken: token,
+    expectedPurpose: 'CUSTOMER',
     req
   });
 
-  // Attach rotated HttpOnly refresh token cookie
   if (result.tokens?.refreshToken) {
-    res.cookie('refreshToken', result.tokens.refreshToken, getCookieOptions());
+    res.cookie(CUSTOMER_REFRESH_COOKIE, result.tokens.refreshToken, getCookieOptions());
   }
 
-  return ApiResponse.success(res, result, 'Token refreshed successfully');
+  return ApiResponse.success(res, sanitizeAuthResponse(result), 'Token refreshed successfully');
+});
+
+export const adminRefreshToken = asyncHandler(async (req, res) => {
+  const token = req.cookies?.[ADMIN_REFRESH_COOKIE] || req.body?.refreshToken;
+
+  const result = await authService.refreshToken({
+    refreshToken: token,
+    expectedPurpose: 'ADMIN',
+    req
+  });
+
+  if (result.tokens?.refreshToken) {
+    res.cookie(ADMIN_REFRESH_COOKIE, result.tokens.refreshToken, getCookieOptions());
+  }
+
+  return ApiResponse.success(res, sanitizeAuthResponse(result), 'Administrator token refreshed successfully');
 });
 
 export const logout = asyncHandler(async (req, res) => {
-  const token = req.cookies?.refreshToken || req.body?.refreshToken;
+  const token = req.cookies?.[CUSTOMER_REFRESH_COOKIE] || req.body?.refreshToken;
 
   await authService.logout({
     refreshToken: token,
-    userId: req.user?._id || null
+    userId: req.user && req.user.role === 'CUSTOMER' ? req.user._id : null,
+    purpose: 'CUSTOMER'
   });
 
-  // Clear HttpOnly cookie
-  res.clearCookie('refreshToken', getClearCookieOptions());
+  res.clearCookie(CUSTOMER_REFRESH_COOKIE, getClearCookieOptions());
 
   return ApiResponse.success(res, { loggedOut: true }, 'Logged out successfully');
+});
+
+export const adminLogout = asyncHandler(async (req, res) => {
+  const token = req.cookies?.[ADMIN_REFRESH_COOKIE] || req.body?.refreshToken;
+
+  await authService.logout({
+    refreshToken: token,
+    userId: req.user && (req.user.role === 'ADMIN' || req.user.role === 'SUPER_ADMIN') ? req.user._id : null,
+    purpose: 'ADMIN'
+  });
+
+  res.clearCookie(ADMIN_REFRESH_COOKIE, getClearCookieOptions());
+
+  return ApiResponse.success(res, { loggedOut: true }, 'Administrator logged out successfully');
 });
 
 export const getMe = asyncHandler(async (req, res) => {
@@ -159,24 +219,77 @@ export const resetPassword = asyncHandler(async (req, res) => {
 });
 
 export const sendVerificationOtp = asyncHandler(async (req, res) => {
-  const { target, type } = req.body;
+  const { target, type, purpose, checkoutSessionId, serviceType } = req.body;
   const result = await verificationService.sendOtp({
     target,
     type,
-    ip: req.ip || req.connection?.remoteAddress
+    purpose,
+    checkoutSessionId,
+    serviceType,
+    ip: req.ip || req.socket?.remoteAddress || req.connection?.remoteAddress || '',
+    remoteAddress: req.socket?.remoteAddress || req.connection?.remoteAddress || '',
+    hostedTestAuthorized: hostedTestingService.isRequestAuthorized(req)
   });
   return ApiResponse.success(res, result, result.message);
 });
 
 export const verifyOtp = asyncHandler(async (req, res) => {
-  const { target, type, code } = req.body;
+  const {
+    target,
+    type,
+    code,
+    purpose,
+    checkoutSessionId,
+    serviceType,
+    applicantName,
+    contactName,
+    applicantEmail,
+    isThirdPartyBooking
+  } = req.body;
+
   const result = await verificationService.verifyOtp({
     target,
     type,
     code,
-    currentUser: req.user || null
+    purpose,
+    checkoutSessionId,
+    serviceType,
+    applicantName,
+    contactName,
+    applicantEmail,
+    isThirdPartyBooking,
+    currentUser: req.user || null,
+    hostedTestAuthorized: hostedTestingService.isRequestAuthorized(req),
+    req
   });
-  return ApiResponse.success(res, result, result.message);
+
+  if (result.session?.tokens?.refreshToken) {
+    res.cookie('refreshToken', result.session.tokens.refreshToken, getCookieOptions());
+  }
+
+  const responsePayload = {
+    success: result.success,
+    isVerified: result.isVerified,
+    target: result.target,
+    type: result.type,
+    purpose: result.purpose,
+    serviceType: result.serviceType || '',
+    verificationToken: result.verificationToken
+  };
+
+  if (result.session) {
+    responsePayload.user = result.session.user;
+    responsePayload.isNewUser = Boolean(result.session.isNewUser);
+    responsePayload.sessionEstablished = true;
+    if (result.session.tokens?.accessToken) {
+      responsePayload.tokens = {
+        accessToken: result.session.tokens.accessToken,
+        expiresIn: result.session.tokens.expiresIn
+      };
+    }
+  }
+
+  return ApiResponse.success(res, responsePayload, result.message);
 });
 
 export const checkVerificationStatus = asyncHandler(async (req, res) => {
@@ -192,10 +305,13 @@ export const checkVerificationStatus = asyncHandler(async (req, res) => {
 export default {
   register,
   login,
+  adminLogin,
   googleAuth,
   linkGoogle,
   refreshToken,
+  adminRefreshToken,
   logout,
+  adminLogout,
   getMe,
   updateMe,
   verifyEmail,

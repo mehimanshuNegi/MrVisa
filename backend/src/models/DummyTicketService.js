@@ -31,6 +31,36 @@ const dummyTicketServiceSchema = new mongoose.Schema(
       min: [0, 'Price cannot be negative'],
       default: 499
     },
+    additionalCharges: {
+      type: Number,
+      default: 0,
+      min: [0, 'Additional charges cannot be negative']
+    },
+    pricingUnit: {
+      type: String,
+      enum: ['PER_BOOKING', 'PER_PASSENGER']
+    },
+    maxPassengers: {
+      type: Number,
+      min: [1, 'Max passengers must be at least 1'],
+      max: [20, 'Max passengers cannot exceed 20'],
+      default: 9
+    },
+    maxSegments: {
+      type: Number,
+      min: [1, 'Max segments must be at least 1'],
+      max: [10, 'Max segments cannot exceed 10'],
+      default: 6
+    },
+    supportedItineraryTypes: {
+      type: [String],
+      default: ['ONE_WAY', 'RETURN']
+    },
+    limitations: {
+      type: String,
+      default: 'Temporary reservation/itinerary for travel planning & visa documentation purposes only.',
+      trim: true
+    },
     currency: {
       type: String,
       default: 'INR',
@@ -49,7 +79,7 @@ const dummyTicketServiceSchema = new mongoose.Schema(
     },
     validity: {
       type: String,
-      default: '2–3 Weeks (Live PNR Verifiable)',
+      default: 'Configured per reservation package',
       trim: true
     },
     icon: {
@@ -60,11 +90,9 @@ const dummyTicketServiceSchema = new mongoose.Schema(
     features: {
       type: [String],
       default: [
-        'Live 6-character airline PNR code',
-        'Directly verifiable on airline website',
-        'Embassy & consulate visa compliant',
-        'Delivered instantly via WhatsApp and Email',
-        'Free date modification if visa delayed'
+        'Formatted flight itinerary matching visa application dates',
+        'Supports passenger & multi-segment itinerary preferences',
+        'Delivered digitally once request is processed'
       ]
     },
     displayOrder: {

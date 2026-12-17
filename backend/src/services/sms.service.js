@@ -17,7 +17,11 @@ class SmsService {
     if (process.env.FAST2SMS_API_KEY) {
       return 'fast2sms';
     }
-    if (process.env.NODE_ENV === 'test' || process.env.ALLOW_SMS_SIMULATION === 'true') {
+    // Never fall back to simulated OTP delivery in production regardless of flags
+    if (process.env.NODE_ENV === 'production') {
+      return 'none';
+    }
+    if (process.env.NODE_ENV !== 'production' || process.env.ALLOW_SMS_SIMULATION === 'true') {
       return 'simulation';
     }
     return 'none';
@@ -43,7 +47,14 @@ class SmsService {
     }
 
     if (provider === 'simulation') {
-      logger.info(`[SmsService:SIMULATED] SMS OTP for ${phone} is ${code}`);
+      if (process.env.NODE_ENV === 'production') {
+        return {
+          delivered: false,
+          unconfigured: true,
+          error: 'Simulated SMS delivery is disabled in production.'
+        };
+      }
+      logger.info(`[SmsService:SIMULATED] SMS OTP dispatched to ${phone}`);
       return { delivered: true, provider: 'simulation', simulated: true };
     }
 
@@ -62,7 +73,8 @@ class SmsService {
             Authorization: `Basic ${auth}`,
             'Content-Type': 'application/x-www-form-urlencoded'
           },
-          body: params.toString()
+          body: params.toString(),
+          signal: AbortSignal.timeout(8000)
         });
 
         if (!res.ok) {
@@ -74,6 +86,11 @@ class SmsService {
       }
 
       if (provider === 'fast2sms') {
+        const digitsOnly = String(phone || '').replace(/\D/g, '');
+        const domesticNumber = digitsOnly.replace(/^91(?=\d{10}$)/, '');
+        if (!/^[6-9]\d{9}$/.test(domesticNumber)) {
+          return { delivered: false, error: 'Fast2SMS OTP route supports valid 10-digit Indian mobile numbers (+91) only.' };
+        }
         const res = await fetch('https://www.fast2sms.com/dev/bulkV2', {
           method: 'POST',
           headers: {
@@ -83,8 +100,9 @@ class SmsService {
           body: JSON.stringify({
             route: 'otp',
             variables_values: code,
-            numbers: phone.replace(/\D/g, '')
-          })
+            numbers: domesticNumber
+          }),
+          signal: AbortSignal.timeout(8000)
         });
 
         if (!res.ok) {

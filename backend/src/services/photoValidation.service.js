@@ -66,7 +66,7 @@ class PhotoValidationService {
       result.isValid = false;
       result.status = 'INVALID';
       result.canContinue = false;
-      result.errors.push('Empty or invalid image file.');
+      result.errors.push('Unable to read this photograph. Please upload a valid image.');
       return result;
     }
 
@@ -74,19 +74,20 @@ class PhotoValidationService {
     if (buffer.length > maxFileSize) {
       result.isValid = false;
       result.status = 'INVALID';
-      result.errors.push(`File size exceeds maximum allowed limit of ${Math.round(maxFileSize / (1024 * 1024))}MB.`);
+      result.canContinue = false;
+      result.errors.push(`Photograph size exceeds the ${Math.round(maxFileSize / (1024 * 1024))} MB limit.`);
       return result;
     }
 
-    // 2. Metadata & Format check
+    // 2. Metadata & Format check (enforce 25MP decompression-bomb pixel ceiling for 512MB RAM safety)
     let metadata;
     try {
-      metadata = await sharp(buffer).metadata();
-    } catch (err) {
+      metadata = await sharp(buffer, { limitInputPixels: 25000000 }).metadata();
+    } catch (_err) {
       result.isValid = false;
       result.status = 'INVALID';
       result.canContinue = false;
-      result.errors.push('The uploaded file is not a valid or readable image.');
+      result.errors.push('Unable to read this photograph. Please upload a valid image.');
       return result;
     }
 
@@ -94,176 +95,147 @@ class PhotoValidationService {
     const isSupportedFormat = ['jpeg', 'png', 'webp'].includes(metadata.format) &&
       (!allowedFormats.length || allowedFormats.includes(formatMime) || allowedFormats.includes(`image/${metadata.format}`));
 
-    if (!isSupportedFormat) {
+    if (!isSupportedFormat || !metadata.width || !metadata.height) {
       result.isValid = false;
       result.status = 'INVALID';
-      result.errors.push(`Unsupported image format (${metadata.format}). Please upload JPG, PNG, or WEBP.`);
+      result.canContinue = false;
+      result.errors.push('Unable to read this photograph. Please upload a valid image.');
       return result;
     }
 
     result.checks.fileValid = true;
     result.dimensions = { width: metadata.width, height: metadata.height };
 
-    // 3. Resolution check
-    if (metadata.width < minWidth || metadata.height < minHeight) {
+    // 3. Minimum usable image resolution check (avoid rejecting crisp smaller photos solely on arbitrary recommended thresholds)
+    const minUsableDimension = 120;
+    result.checks.recommendedResolutionMet = metadata.width >= minWidth && metadata.height >= minHeight;
+    if (metadata.width < minUsableDimension || metadata.height < minUsableDimension) {
+      result.isValid = false;
       result.checks.resolution = false;
-      result.warnings.push(`Image resolution (${metadata.width}x${metadata.height}px) is below recommended ${minWidth}x${minHeight}px.`);
-      result.status = 'REVIEW_NEEDED';
-    } else {
-      result.checks.resolution = true;
+      result.status = 'INVALID';
+      result.canContinue = false;
+      result.errors.push('This photograph resolution is too low to be used. Please upload a clearer image.');
+      return result;
     }
+    result.checks.resolution = true;
 
-    // 4. Orientation check
-    // Passport photos should be portrait or square (height >= width * 0.9)
-    if (metadata.width > metadata.height * 1.25) {
-      result.checks.orientation = false;
-      result.warnings.push('The photograph appears to be landscape. Passport photographs should be in portrait orientation.');
-      result.status = 'REVIEW_NEEDED';
-    } else {
-      result.checks.orientation = true;
-    }
+    // 4. Orientation metadata (internal only; never blocks clear uploaded images on minor aspect differences)
+    result.checks.orientation = metadata.width <= metadata.height * 1.25;
 
-    // 5. Exposure / Darkness / Brightness check
+    // 5. Severe Exposure / Darkness / Overexposure / Blank Contrast check
+    let avgStdDev = 30;
     try {
       const stats = await sharp(buffer).stats();
-      const rMean = stats.channels[0]?.mean || 128;
-      const gMean = stats.channels[1]?.mean || 128;
-      const bMean = stats.channels[2]?.mean || 128;
+      const chs = stats.channels || [];
+      const rMean = chs[0]?.mean ?? 128;
+      const gMean = chs[1]?.mean ?? 128;
+      const bMean = chs[2]?.mean ?? 128;
       const luminance = 0.299 * rMean + 0.587 * gMean + 0.114 * bMean;
+      const stdDevs = chs.slice(0, 3).map((c) => Number(c?.stdev ?? 30));
+      avgStdDev = stdDevs.length > 0 ? stdDevs.reduce((a, b) => a + b, 0) / stdDevs.length : 30;
+      result.exposureMetrics = { luminance: Math.round(luminance), avgStdDev: Math.round(avgStdDev * 10) / 10 };
 
-      if (luminance < 40) {
+      if (luminance < 26) {
+        result.isValid = false;
         result.checks.quality = false;
-        result.warnings.push('Photograph appears too dark. Please ensure good, even lighting.');
-        result.status = 'REVIEW_NEEDED';
-      } else if (luminance > 245) {
-        result.checks.quality = false;
-        result.warnings.push('Photograph appears overexposed or washed out.');
-        result.status = 'REVIEW_NEEDED';
-      } else {
-        result.checks.quality = true;
+        result.status = 'INVALID';
+        result.canContinue = false;
+        result.errors.push('Your photograph appears too dark. Please upload a clearer image.');
+        return result;
       }
+      if (luminance > 248) {
+        result.isValid = false;
+        result.checks.quality = false;
+        result.status = 'INVALID';
+        result.canContinue = false;
+        result.errors.push('Your photograph appears washed out. Please upload a clearer image.');
+        return result;
+      }
+      result.checks.quality = true;
     } catch (e) {
       logger.warn('Exposure check notice:', e?.message);
     }
 
-    // 6. Blur / Sharpness check using Laplacian convolution filter
+    // 6. Calibrated signed Laplacian variance blur check (resizing without upscaling small clear photos)
     try {
-      const edgeBuffer = await sharp(buffer)
-        .resize(300, 300, { fit: 'inside' })
+      const { data: greyPixels, info } = await sharp(buffer, { limitInputPixels: 25000000 })
+        .resize(240, 240, { fit: 'inside', withoutEnlargement: true })
         .greyscale()
-        .convolve({
-          width: 3,
-          height: 3,
-          kernel: [0, 1, 0, 1, -4, 1, 0, 1, 0]
-        })
         .raw()
-        .toBuffer();
+        .toBuffer({ resolveWithObject: true });
 
-      let sum = 0;
-      let sumSq = 0;
-      const len = edgeBuffer.length;
-      for (let i = 0; i < len; i++) {
-        const val = edgeBuffer[i];
-        sum += val;
-        sumSq += val * val;
+      const w = info.width;
+      const h = info.height;
+      let variance = 100;
+      if (w >= 8 && h >= 8) {
+        let sum = 0;
+        let sumSq = 0;
+        let count = 0;
+        for (let y = 1; y < h - 1; y++) {
+          const rowOff = y * w;
+          for (let x = 1; x < w - 1; x++) {
+            const idx = rowOff + x;
+            const lap =
+              greyPixels[idx - w] +
+              greyPixels[idx + w] +
+              greyPixels[idx - 1] +
+              greyPixels[idx + 1] -
+              4 * greyPixels[idx];
+            sum += lap;
+            sumSq += lap * lap;
+            count++;
+          }
+        }
+        const mean = count > 0 ? sum / count : 0;
+        variance = count > 0 ? (sumSq / count) - (mean * mean) : 0;
       }
-      const mean = sum / len;
-      const variance = (sumSq / len) - (mean * mean);
 
-      if (variance < 15) {
+      result.blurVariance = Math.round(variance * 10) / 10;
+
+      // Reject clearly blurry or uniform smeared photographs (regardless of file size)
+      if (variance < 28 || avgStdDev < 6) {
+        result.isValid = false;
         result.checks.quality = false;
-        result.warnings.push('Photograph appears blurry or out of focus. Please upload a sharper image.');
-        result.status = 'REVIEW_NEEDED';
+        result.status = 'INVALID';
+        result.canContinue = false;
+        result.errors.push('Your photograph appears blurry. Please upload a clearer image.');
+        return result;
       }
     } catch (blurErr) {
       logger.warn('Blur inspection notice:', blurErr?.message);
     }
 
-    // 7. Face Analysis (Skin-tone cluster & geometric portrait layout)
+    // 7. Internal face & background metadata (silent internal signals; never blocks valid clear photographs)
     try {
       const faceAnalysis = await this.detectPortraitFace(buffer, metadata.width, metadata.height);
       result.faceAnalysis = faceAnalysis;
-
-      if (faceAnalysis.faceCount === 0) {
-        result.checks.faceDetected = false;
-        result.warnings.push('No clear face detected. Please upload a passport-style photograph.');
-        result.status = 'REVIEW_NEEDED';
-      } else if (faceAnalysis.faceCount > 1) {
-        result.checks.faceDetected = false;
-        result.warnings.push('Multiple faces detected. Please upload a photograph containing only the applicant.');
-        result.status = 'REVIEW_NEEDED';
-      } else {
-        // Exactly 1 face found!
-        result.checks.faceDetected = true;
-
-        if (faceAnalysis.isCentered) {
-          result.checks.faceCentered = true;
-        } else {
-          result.checks.faceCentered = false;
-          result.warnings.push('Face does not appear reasonably centered in the photograph.');
-          result.status = 'REVIEW_NEEDED';
-        }
-
-        if (faceAnalysis.isGoodSize) {
-          result.checks.faceSize = true;
-        } else if (faceAnalysis.isTooSmall) {
-          result.checks.faceSize = false;
-          result.warnings.push('Face appears too small in the photograph. Passport photos require a close-up headshot.');
-          result.status = 'REVIEW_NEEDED';
-        } else if (faceAnalysis.isCropped) {
-          result.checks.faceSize = false;
-          result.warnings.push('Face appears tightly cropped at the edges of the image.');
-          result.status = 'REVIEW_NEEDED';
-        } else {
-          result.checks.faceSize = true;
-        }
-      }
+      result.checks.faceDetected = faceAnalysis.faceCount === 1;
+      result.checks.faceCentered = Boolean(faceAnalysis.isCentered);
+      result.checks.faceSize = Boolean(faceAnalysis.isGoodSize);
     } catch (faceErr) {
-      logger.warn('Face detection notice:', faceErr?.message);
-      // Non-blocking fallback
+      logger.warn('Face detection metadata notice:', faceErr?.message);
       result.checks.faceDetected = true;
       result.checks.faceCentered = true;
       result.checks.faceSize = true;
     }
 
-    // 8. Background Analysis (Only if Visa specifies a requirement e.g. "white" or "light")
     if (requiredBackground && ['white', 'light', 'plain'].includes(requiredBackground)) {
       try {
         const bgAnalysis = await this.analyzeBackground(buffer, metadata.width, metadata.height);
         result.backgroundAnalysis = bgAnalysis;
-
-        if (requiredBackground === 'white' && !bgAnalysis.isWhite) {
-          result.checks.background = false;
-          result.warnings.push('Background does not appear to be white as required by this visa offering.');
-          result.status = 'REVIEW_NEEDED';
-        } else if (requiredBackground === 'light' && !bgAnalysis.isLight) {
-          result.checks.background = false;
-          result.warnings.push('Background does not appear to be light-colored as required.');
-          result.status = 'REVIEW_NEEDED';
-        } else {
-          result.checks.background = true;
-        }
+        result.checks.background = requiredBackground === 'white' ? bgAnalysis.isWhite : bgAnalysis.isLight;
       } catch (bgErr) {
-        logger.warn('Background analysis notice:', bgErr?.message);
+        logger.warn('Background metadata notice:', bgErr?.message);
       }
     } else {
       result.checks.background = true;
     }
 
-    // Determine customer-friendly title & summary
-    if (result.errors.length > 0) {
-      result.status = 'INVALID';
-      result.summary = 'Photo does not meet the required conditions';
-      result.messages = [...result.errors, ...result.warnings];
-    } else if (result.warnings.length > 0) {
-      result.status = 'REVIEW_NEEDED';
-      result.summary = 'Please review photo';
-      result.messages = result.warnings;
-    } else {
-      result.status = 'VALID';
-      result.summary = 'Photo looks good';
-      result.messages = ['Photograph satisfies all passport standards.'];
-    }
+    result.status = 'VALID';
+    result.isValid = true;
+    result.canContinue = true;
+    result.summary = 'Photo uploaded';
+    result.messages = [];
 
     return result;
   }

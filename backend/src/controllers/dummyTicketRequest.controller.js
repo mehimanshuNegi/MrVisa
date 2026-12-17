@@ -1,83 +1,110 @@
 import { dummyTicketRequestService } from '../services/dummyTicketRequest.service.js';
 import { ApiResponse } from '../utils/apiResponse.js';
 import { ApiError } from '../utils/apiError.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
+import { ROLES } from '../constants/roles.js';
 
-export async function createDummyTicketRequest(req, res, next) {
-  try {
-    const user = req.user || null;
-    const request = await dummyTicketRequestService.createRequest(req.body, user, req);
-    return ApiResponse.created(res, request, 'Dummy ticket booking request submitted successfully');
-  } catch (error) {
-    next(error);
+export const quoteDummyTicketRequest = asyncHandler(async (req, res) => {
+  const quote = await dummyTicketRequestService.quoteRequest(req.body);
+  return ApiResponse.success(res, quote, 'Flight reservation quote calculated successfully');
+});
+
+export const createDummyTicketRequest = asyncHandler(async (req, res) => {
+  const request = await dummyTicketRequestService.createRequest(req.body, req.user, req);
+  return ApiResponse.created(res, request, 'Flight reservation order submitted successfully');
+});
+
+export const getAllDummyTicketRequests = asyncHandler(async (req, res) => {
+  const { status, query, page, limit } = req.query;
+  const result = await dummyTicketRequestService.getAllRequests({
+    status,
+    query,
+    page: Number(page) || 1,
+    limit: Number(limit) || 50
+  });
+  return ApiResponse.paginated(res, result.items, result.pagination, 'Flight reservation requests retrieved');
+});
+
+export const getMyDummyTicketRequests = asyncHandler(async (req, res) => {
+  const userId = req.user?._id || req.user?.id;
+  const { status, page, limit } = req.query;
+  const result = await dummyTicketRequestService.getMyRequests(userId, { status, page, limit });
+  return ApiResponse.paginated(res, result.items, result.pagination, 'My flight reservation requests retrieved');
+});
+
+export const getDummyTicketRequestById = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const request = await dummyTicketRequestService.getRequestById(id);
+  if (!request) {
+    throw ApiError.notFound(`Dummy ticket request '${id}' not found`);
   }
-}
 
-export async function getAllDummyTicketRequests(req, res, next) {
-  try {
-    const { status, query, page, limit } = req.query;
-    const result = await dummyTicketRequestService.getAllRequests({
-      status,
-      query,
-      page: Number(page) || 1,
-      limit: Number(limit) || 50
-    });
-    return ApiResponse.success(res, result);
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function getMyDummyTicketRequests(req, res, next) {
-  try {
-    const userId = req.user?._id || req.user?.id;
-    const email = req.user?.email || req.query.email;
-    const requests = await dummyTicketRequestService.getMyRequests(userId, email);
-    return ApiResponse.success(res, requests);
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function getDummyTicketRequestById(req, res, next) {
-  try {
-    const { id } = req.params;
-    const request = await dummyTicketRequestService.getRequestById(id);
-    if (!request) {
-      throw ApiError.notFound(`Dummy ticket request '${id}' not found`);
+  if (req.user && req.user.role !== ROLES.ADMIN && req.user.role !== ROLES.SUPER_ADMIN) {
+    const ownerRef = request.customer || request.user;
+    const ownerId = ownerRef?._id ? ownerRef._id.toString() : ownerRef?.toString();
+    if (!ownerId || ownerId !== req.user._id.toString()) {
+      throw ApiError.forbidden('Access denied to this request');
     }
-
-    // RBAC: If not admin, ensure customer owns this request
-    if (req.user && req.user.role !== 'ADMIN' && req.user.role !== 'SUPER_ADMIN') {
-      const isOwner = (request.user && request.user.toString() === req.user._id.toString()) ||
-        request.contact?.email?.toLowerCase() === req.user.email?.toLowerCase();
-      if (!isOwner) {
-        throw ApiError.forbidden('Access denied to this request');
-      }
-    }
-
-    return ApiResponse.success(res, request);
-  } catch (error) {
-    next(error);
   }
-}
 
-export async function updateDummyTicketRequestStatus(req, res, next) {
-  try {
-    const { id } = req.params;
-    const { status, adminNotes } = req.body;
-    const updated = await dummyTicketRequestService.updateRequestStatus(id, { status, adminNotes }, req);
-    return ApiResponse.success(res, updated, 'Dummy ticket request status updated successfully');
-  } catch (error) {
-    next(error);
-  }
-}
+  return ApiResponse.success(res, request);
+});
 
-export async function deleteDummyTicketRequest(req, res, next) {
-  try {
-    const { id } = req.params;
-    await dummyTicketRequestService.deleteRequest(id, req);
-    return ApiResponse.success(res, null, 'Dummy ticket request deleted successfully');
-  } catch (error) {
-    next(error);
+export const getDummyTicketRequestDocuments = asyncHandler(async (req, res) => {
+  const docs = await dummyTicketRequestService.getDocuments(req.params.id, req.user);
+  return ApiResponse.success(res, docs, 'Flight reservation documents retrieved');
+});
+
+export const updateDummyTicketRequestStatus = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { status, adminNotes, adminMessage } = req.body;
+  const updated = await dummyTicketRequestService.updateRequestStatus(
+    id,
+    { status, adminNotes, adminMessage },
+    req.user,
+    req
+  );
+  return ApiResponse.success(res, updated, 'Flight reservation status updated successfully');
+});
+
+export const requestDummyTicketCorrections = asyncHandler(async (req, res) => {
+  const updated = await dummyTicketRequestService.requestCorrections(
+    req.params.id,
+    req.body,
+    req.user,
+    req
+  );
+  return ApiResponse.success(res, updated, 'Correction request sent to customer');
+});
+
+export const submitDummyTicketCorrection = asyncHandler(async (req, res) => {
+  const updated = await dummyTicketRequestService.submitCustomerCorrection(
+    req.params.id,
+    req.body,
+    req.user,
+    req
+  );
+  return ApiResponse.success(res, updated, 'Correction submitted successfully');
+});
+
+export const uploadDummyTicketDeliverable = asyncHandler(async (req, res) => {
+  if (!req.file) {
+    throw ApiError.badRequest('Deliverable PDF file is required');
   }
-}
+  const result = await dummyTicketRequestService.uploadDeliverablePdf(
+    req.params.id,
+    req.file,
+    {
+      documentName: req.body.documentName || '',
+      markCompleted: req.body.markCompleted !== 'false' && req.body.markCompleted !== false
+    },
+    req.user,
+    req
+  );
+  return ApiResponse.created(res, result, 'Flight reservation itinerary PDF uploaded successfully');
+});
+
+export const deleteDummyTicketRequest = asyncHandler(async (req, res) => {
+  await dummyTicketRequestService.deleteRequest(req.params.id, req);
+  return ApiResponse.success(res, null, 'Dummy ticket request deleted successfully');
+});

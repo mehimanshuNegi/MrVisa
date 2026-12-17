@@ -1,5 +1,12 @@
 import mongoose from 'mongoose';
-import { APPLICATION_STATUS, REQUIRED_ACTION, PAYMENT_STATUS } from '../constants/statuses.js';
+import {
+  APPLICATION_STATUS,
+  REQUIRED_ACTION,
+  PAYMENT_STATUS,
+  CORRECTION_REQUEST_STATUS,
+  CORRECTION_TARGET_TYPE,
+  ISSUANCE_OUTCOME
+} from '../constants/statuses.js';
 
 const travellerSchema = new mongoose.Schema(
   {
@@ -68,7 +75,91 @@ const travellerSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: 'Male'
+    },
+    fatherName: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    motherName: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    spouseName: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    address: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    fileNumber: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    issuanceStatus: {
+      type: String,
+      enum: Object.values(ISSUANCE_OUTCOME),
+      default: ISSUANCE_OUTCOME.PENDING
+    },
+    rejectionReason: {
+      type: String,
+      trim: true,
+      default: ''
     }
+  },
+  { _id: false }
+);
+
+const travellerVisaIssuanceSchema = new mongoose.Schema(
+  {
+    travellerId: { type: String, required: true, trim: true },
+    outcome: {
+      type: String,
+      enum: Object.values(ISSUANCE_OUTCOME),
+      default: ISSUANCE_OUTCOME.ISSUED
+    },
+    visaNumber: { type: String, trim: true, default: '' },
+    issueDate: { type: String, trim: true, default: '' },
+    expiryDate: { type: String, trim: true, default: '' },
+    validity: { type: String, trim: true, default: '' },
+    entryType: { type: String, trim: true, default: '' },
+    remarks: { type: String, trim: true, default: '' },
+    documentId: { type: String, trim: true, default: '' },
+    issuedAt: { type: Date }
+  },
+  { _id: false }
+);
+
+const correctionRequestSchema = new mongoose.Schema(
+  {
+    requestId: { type: String, required: true, trim: true },
+    targetType: {
+      type: String,
+      enum: Object.values(CORRECTION_TARGET_TYPE),
+      default: CORRECTION_TARGET_TYPE.DOCUMENT_REPLACEMENT
+    },
+    travellerId: { type: String, trim: true, default: '' },
+    documentId: { type: String, trim: true, default: '' },
+    requirementKey: { type: String, trim: true, default: '' },
+    documentType: { type: String, trim: true, default: '' },
+    reason: { type: String, required: true, trim: true },
+    status: {
+      type: String,
+      enum: Object.values(CORRECTION_REQUEST_STATUS),
+      default: CORRECTION_REQUEST_STATUS.OPEN
+    },
+    customerNote: { type: String, trim: true, default: '' },
+    replacementDocumentId: { type: String, trim: true, default: '' },
+    createdAt: { type: Date, default: Date.now },
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    submittedAt: { type: Date, default: null },
+    resolvedAt: { type: Date, default: null },
+    resolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
   },
   { _id: false }
 );
@@ -94,6 +185,16 @@ const pricingSnapshotSchema = new mongoose.Schema(
       type: Number,
       required: true,
       min: 1
+    },
+    totalGovernmentFee: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    totalServiceFee: {
+      type: Number,
+      default: 0,
+      min: 0
     },
     totalAmount: {
       type: Number,
@@ -149,6 +250,12 @@ const applicationSchema = new mongoose.Schema(
       ref: 'User',
       index: true
     },
+    checkoutSessionId: {
+      type: String,
+      default: '',
+      trim: true,
+      index: true
+    },
     visa: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Visa',
@@ -169,7 +276,7 @@ const applicationSchema = new mongoose.Schema(
     travellers: {
       type: [travellerSchema],
       required: true,
-      validate: [(val) => val.length > 0, 'At least one traveller is required']
+      validate: [(val) => val.length > 0 && val.length <= 8, 'Application must include between 1 and 8 travellers']
     },
     status: {
       type: String,
@@ -184,6 +291,18 @@ const applicationSchema = new mongoose.Schema(
       index: true
     },
     paymentStatus: {
+      type: String,
+      enum: Object.values(PAYMENT_STATUS),
+      default: PAYMENT_STATUS.PENDING,
+      index: true
+    },
+    governmentPaymentStatus: {
+      type: String,
+      enum: Object.values(PAYMENT_STATUS),
+      default: PAYMENT_STATUS.PENDING,
+      index: true
+    },
+    servicePaymentStatus: {
       type: String,
       enum: Object.values(PAYMENT_STATUS),
       default: PAYMENT_STATUS.PENDING,
@@ -205,10 +324,24 @@ const applicationSchema = new mongoose.Schema(
     },
     visaDetails: {
       docNumber: { type: String, default: '' },
+      issueDate: { type: String, default: '' },
+      expiryDate: { type: String, default: '' },
       validUntil: { type: String, default: '' },
+      validity: { type: String, default: '' },
       entryType: { type: String, default: '' },
+      remarks: { type: String, default: '' },
       issuedAt: { type: Date },
-      downloadUrl: { type: String, default: '' }
+      issuedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      downloadUrl: { type: String, default: '' },
+      issuances: { type: [travellerVisaIssuanceSchema], default: [] }
+    },
+    correctionRequests: {
+      type: [correctionRequestSchema],
+      default: []
+    },
+    paymentLocks: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {}
     },
     timeline: {
       type: [timelineEventSchema],
@@ -334,6 +467,7 @@ const applicationSchema = new mongoose.Schema(
           ? new Date(doc.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
           : '';
         ret.submittedAt = doc.createdAt ? doc.createdAt.toISOString() : '';
+        delete ret.paymentLocks;
         delete ret.__v;
         if (options?.role !== 'ADMIN' && !options?.isAdmin) {
           delete ret.adminNotes;
@@ -344,9 +478,19 @@ const applicationSchema = new mongoose.Schema(
   }
 );
 
-// Compound indexes for optimal customer dashboard and admin queue query performance
+// Compound indexes for optimal customer dashboard, admin queue, and checkout idempotency
 applicationSchema.index({ customer: 1, createdAt: -1 });
 applicationSchema.index({ status: 1, createdAt: -1 });
+applicationSchema.index(
+  { customer: 1, checkoutSessionId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      checkoutSessionId: { $type: 'string', $gt: '' },
+      isDeleted: false
+    }
+  }
+);
 
 // Virtual for attached documents
 applicationSchema.virtual('documents', {

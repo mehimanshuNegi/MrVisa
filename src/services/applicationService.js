@@ -4,14 +4,19 @@
  * Normalized for API and Database mapping.
  */
 
-import { mockApplications } from '../data/mockApplications';
-import { APPLICATION_STATUS, REQUIRED_ACTION } from '../models/status';
-import { isMockMode } from './apiConfig';
-import { apiClient } from './apiClient';
+import { mockApplications } from '../data/mockApplications.js';
+import { APPLICATION_STATUS, REQUIRED_ACTION } from '../models/status.js';
+import { isMockMode } from './apiConfig.js';
+import { apiClient, AUTH_CONTEXTS } from './apiClient.js';
 
 const STORAGE_KEY = 'mrvisa_applications';
 
-import { normalizeDocument } from './documentService';
+import {
+  documentService,
+  normalizeDocument,
+  getUploadSessionToken,
+  setUploadSessionToken
+} from './documentService.js';
 export { normalizeDocument };
 
 /**
@@ -35,9 +40,11 @@ export function normalizeTraveller(rawTrav, index = 0) {
     passportIssuedOn: rawTrav.passportIssuedOn || rawTrav.issueDate || rawTrav.passportIssueDate || '',
     expiryDate: rawTrav.expiryDate || rawTrav.passportExpiry || '',
     nationality: rawTrav.nationality || 'Indian',
-    dob: rawTrav.dob || rawTrav.dateOfBirth || '—',
-    dateOfBirth: rawTrav.dateOfBirth || rawTrav.dob || '—',
+    dob: rawTrav.dob || rawTrav.dateOfBirth || '',
+    dateOfBirth: rawTrav.dateOfBirth || rawTrav.dob || '',
     gender: rawTrav.gender || 'Male',
+    issuanceStatus: rawTrav.issuanceStatus || 'PENDING',
+    rejectionReason: rawTrav.rejectionReason || '',
     documents: Array.isArray(rawTrav.documents)
       ? rawTrav.documents.map((d) => normalizeDocument(d, '', tId)).filter(Boolean)
       : []
@@ -89,6 +96,8 @@ export function normalizeApplication(raw) {
     submittedAt: raw.submittedAt || (raw.createdAt ? new Date(raw.createdAt).toISOString() : new Date().toISOString()),
     status: raw.status || APPLICATION_STATUS.APPLICATION_RECEIVED,
     paymentStatus: raw.paymentStatus || 'PENDING',
+    governmentPaymentStatus: raw.governmentPaymentStatus || (raw.paymentStatus === 'SUCCESS' ? 'SUCCESS' : 'PENDING'),
+    servicePaymentStatus: raw.servicePaymentStatus || 'PENDING',
     amountPaid: amountVal,
     amount: amountVal,
     expectedDate: raw.expectedCompletionDate || raw.expectedDate || raw.expectedCompletion || 'Within processing window',
@@ -101,6 +110,7 @@ export function normalizeApplication(raw) {
     adminMessage: raw.adminMessage || '',
     adminNotes: raw.adminNotes || '',
     requiredAction: raw.requiredAction || REQUIRED_ACTION.NONE,
+    correctionRequests: Array.isArray(raw.correctionRequests) ? raw.correctionRequests : [],
     visaDocNumber: raw.visaDocNumber || raw.visaDetails?.docNumber || '',
     validUntil: raw.validUntil || raw.visaDetails?.validUntil || '',
     entryType: raw.entryType || raw.visaDetails?.entryType || '',
@@ -108,7 +118,8 @@ export function normalizeApplication(raw) {
       docNumber: raw.visaDocNumber || '',
       validUntil: raw.validUntil || '',
       entryType: raw.entryType || '',
-      downloadUrl: raw.visaDetails?.downloadUrl || ''
+      downloadUrl: raw.visaDetails?.downloadUrl || '',
+      issuances: []
     },
     timeline: Array.isArray(raw.timeline) && raw.timeline.length > 0
       ? raw.timeline
@@ -158,7 +169,8 @@ class ApplicationService {
   /**
    * Fetch all applications
    */
-  async getApplications() {
+  async getApplications(options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
     if (isMockMode()) {
       const localApps = this._getStoredApplications();
       // Combine mock applications and local newly created applications
@@ -167,7 +179,15 @@ class ApplicationService {
       return combined.map(normalizeApplication);
     }
 
-    const rawList = await apiClient('/applications');
+    const params = new URLSearchParams();
+    if (options?.query) params.set('query', options.query);
+    if (options?.status && options.status !== 'All' && options.status !== 'ALL') params.set('status', options.status);
+    if (options?.queue) params.set('queue', options.queue);
+    if (options?.page) params.set('page', String(options.page));
+    params.set('limit', String(options?.limit || 100));
+    const qs = params.toString();
+
+    const rawList = await apiClient(`/applications${qs ? `?${qs}` : ''}`, { authContext });
     const items = Array.isArray(rawList) ? rawList : rawList.data || [];
     return items.map(normalizeApplication);
   }
@@ -175,9 +195,10 @@ class ApplicationService {
   /**
    * Fetch a single application by ID (e.g. MV-10284)
    */
-  async getApplicationById(id) {
+  async getApplicationById(id, options = {}) {
     if (!id) return null;
     const cleanId = id.trim().toLowerCase();
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
 
     if (isMockMode()) {
       const all = await this.getApplications();
@@ -185,7 +206,7 @@ class ApplicationService {
       return found ? normalizeApplication(found) : null;
     }
 
-    const raw = await apiClient(`/applications/${encodeURIComponent(cleanId)}`);
+    const raw = await apiClient(`/applications/${encodeURIComponent(cleanId)}`, { authContext });
     return normalizeApplication(raw.data || raw);
   }
 
@@ -200,9 +221,21 @@ class ApplicationService {
       return normalized;
     }
 
+    const contextId = String(applicationData?.checkoutSessionId || '').trim();
+    const uploadSessionToken = applicationData?.uploadSessionToken || getUploadSessionToken(contextId);
+    const payload = {
+      ...applicationData,
+      ...(uploadSessionToken ? { uploadSessionToken } : {})
+    };
+    const headers = {
+      ...(uploadSessionToken ? { 'x-upload-session-token': uploadSessionToken } : {}),
+      ...(contextId ? { 'x-checkout-session-id': contextId } : {})
+    };
+
     const raw = await apiClient('/applications', {
       method: 'POST',
-      body: applicationData
+      body: payload,
+      headers
     });
     return normalizeApplication(raw.data || raw);
   }
@@ -210,7 +243,8 @@ class ApplicationService {
   /**
    * Update an existing application's data
    */
-  async updateApplication(id, updates) {
+  async updateApplication(id, updates, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
     if (isMockMode()) {
       const all = await this.getApplications();
       const idx = all.findIndex((a) => a.id.toLowerCase() === id.toLowerCase());
@@ -230,7 +264,8 @@ class ApplicationService {
 
     const raw = await apiClient(`/applications/${encodeURIComponent(id)}`, {
       method: 'PATCH',
-      body: updates
+      body: updates,
+      authContext
     });
     return normalizeApplication(raw.data || raw);
   }
@@ -238,8 +273,9 @@ class ApplicationService {
   /**
    * Delete an application permanently (Admin action)
    */
-  async deleteApplication(id) {
+  async deleteApplication(id, options = {}) {
     if (!id) throw new Error('Application ID is required');
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
 
     if (isMockMode()) {
       const stored = this._getStoredApplications();
@@ -249,7 +285,8 @@ class ApplicationService {
     }
 
     const raw = await apiClient(`/applications/${encodeURIComponent(id)}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      authContext
     });
     return raw?.data || raw;
   }
@@ -273,9 +310,19 @@ class ApplicationService {
   }
 
   /**
-   * Customer action update (e.g. re-uploading photograph for ADDITIONAL_INFORMATION_REQUIRED)
+   * Customer action update (e.g. re-uploading replacement documents for ADDITIONAL_INFORMATION_REQUIRED)
    */
-  async updateApplicationAction(id, { actionType, documentUpdates = [], message = '' } = {}) {
+  async updateApplicationAction(id, payload = {}) {
+    const {
+      actionType = REQUIRED_ACTION.UPLOAD_DOCUMENT,
+      documentUpdates = [],
+      message = '',
+      correctionRequestId = '',
+      replacementDocumentId = '',
+      correctionResponses = [],
+      updatedFields = undefined
+    } = payload || {};
+
     if (isMockMode()) {
       const all = await this.getApplications();
       const current = all.find((a) => a.id.toLowerCase() === id.toLowerCase());
@@ -288,16 +335,10 @@ class ApplicationService {
         requiredAction: REQUIRED_ACTION.NONE,
         adminMessage: message || 'Updated documents uploaded by customer. Specialist re-verification underway.',
         documents: current.documents.map((d) => {
-          if (d.status === 'Needs Re-upload' || d.verificationStatus === 'Needs Re-upload') {
-            return { ...d, status: 'Re-uploaded (Verification Pending)', note: undefined, rejectionReason: undefined };
+          if (d.status === 'NEEDS_REUPLOAD' || d.status === 'Needs Re-upload') {
+            return { ...d, status: 'PENDING' };
           }
           return d;
-        }),
-        timeline: (current.timeline || []).map((t) => {
-          if (t.stage === 'Documents Verified') {
-            return { ...t, current: true, actionRequired: false, note: 'Re-verification in progress' };
-          }
-          return t;
         })
       });
 
@@ -313,9 +354,55 @@ class ApplicationService {
       return updatedApp;
     }
 
+    const body = {
+      actionType,
+      documentUpdates,
+      message,
+      ...(correctionRequestId ? { correctionRequestId } : {}),
+      ...(replacementDocumentId ? { replacementDocumentId } : {}),
+      ...(Array.isArray(correctionResponses) && correctionResponses.length > 0 ? { correctionResponses } : {}),
+      ...(updatedFields ? { updatedFields } : {})
+    };
+
     const raw = await apiClient(`/applications/${encodeURIComponent(id)}/actions`, {
       method: 'POST',
-      body: { actionType, documentUpdates, message }
+      body
+    });
+    return normalizeApplication(raw.data || raw);
+  }
+
+  /**
+   * Administrator: Request targeted corrections on documents / requirements
+   */
+  async requestCorrections(applicationId, payload) {
+    const raw = await apiClient(`/applications/${encodeURIComponent(applicationId)}/correction-requests`, {
+      method: 'POST',
+      body: payload,
+      authContext: AUTH_CONTEXTS.ADMIN
+    });
+    return normalizeApplication(raw.data || raw);
+  }
+
+  /**
+   * Administrator: Upload an official issued visa PDF
+   */
+  async uploadIssuedVisaPdf(applicationId, formData) {
+    const raw = await apiClient(`/applications/${encodeURIComponent(applicationId)}/issued-visas`, {
+      method: 'POST',
+      body: formData,
+      authContext: AUTH_CONTEXTS.ADMIN
+    });
+    return normalizeDocument(raw.data || raw, applicationId);
+  }
+
+  /**
+   * Administrator: Confirm official visa issuance once PDF(s) & details are complete
+   */
+  async confirmVisaIssuance(applicationId, payload) {
+    const raw = await apiClient(`/applications/${encodeURIComponent(applicationId)}/issue-visa`, {
+      method: 'POST',
+      body: payload,
+      authContext: AUTH_CONTEXTS.ADMIN
     });
     return normalizeApplication(raw.data || raw);
   }
@@ -359,9 +446,10 @@ class ApplicationService {
   /**
    * Fetch feedback for an application
    */
-  async getApplicationFeedback(applicationId) {
+  async getApplicationFeedback(applicationId, options = {}) {
     if (isMockMode()) return null;
-    const raw = await apiClient(`/applications/${encodeURIComponent(applicationId)}/feedback`);
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
+    const raw = await apiClient(`/applications/${encodeURIComponent(applicationId)}/feedback`, { authContext });
     return raw.data || raw;
   }
 
@@ -371,16 +459,26 @@ class ApplicationService {
    * @param {string|object} options Applicant full name or options object
    */
   async processPassportOcr(file, options = '') {
+    if (!file) {
+      return {
+        success: false,
+        uploadFailed: true,
+        status: 'UPLOAD_FAILED',
+        canContinueManually: true,
+        errorMessage: 'Please select a passport document or image file to upload.',
+        message: 'Please select a passport document or image file to upload.',
+        uploadedDocument: null
+      };
+    }
+
     const formData = new FormData();
     formData.append('file', file);
-    formData.append('passportFile', file);
-    formData.append('passport', file);
-    formData.append('image', file);
 
     const fullName = typeof options === 'string' ? options : (options?.fullName || '');
     const pageType = typeof options === 'object' ? (options?.pageType || 'front') : 'front';
     const frontExtractedData = typeof options === 'object' ? (options?.frontExtractedData || {}) : {};
     const previousStorageKey = typeof options === 'object' ? (options?.previousStorageKey || '') : '';
+    const checkoutSessionId = typeof options === 'object' ? String(options?.checkoutSessionId || '').trim() : '';
 
     if (fullName) {
       formData.append('fullName', fullName);
@@ -393,71 +491,80 @@ class ApplicationService {
     if (previousStorageKey) {
       formData.append('previousStorageKey', previousStorageKey);
     }
+    if (checkoutSessionId) {
+      formData.append('checkoutSessionId', checkoutSessionId);
+    }
 
     try {
+      const uploadSessionToken = options?.uploadSessionToken || getUploadSessionToken(checkoutSessionId);
+      const headers = {
+        ...(uploadSessionToken ? { 'x-upload-session-token': uploadSessionToken } : {}),
+        ...(checkoutSessionId ? { 'x-checkout-session-id': checkoutSessionId } : {})
+      };
       const response = await apiClient('/applications/passport-ocr', {
         method: 'POST',
-        body: formData
+        body: formData,
+        headers
       });
-      return response.data || response;
+      const result = response.data || response;
+      if (result?.uploadedDocument?.uploadSessionToken) {
+        setUploadSessionToken(result.uploadedDocument.uploadSessionToken, checkoutSessionId);
+      } else if (result?.uploadSessionToken) {
+        setUploadSessionToken(result.uploadSessionToken, checkoutSessionId);
+      }
+      return result;
     } catch (err) {
-      console.warn('Backend OCR call notice:', err);
-      const isPdfFile = file?.type === 'application/pdf' || /\.pdf$/i.test(file?.name || '');
-      // Resilient non-blocking fallback with uploadedDocument metadata
-      const fallbackDoc = {
-        documentId: `doc_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-        name: pageType === 'back' ? 'Passport Back Page' : 'Passport Front Page',
-        originalFilename: file?.name || (pageType === 'back' ? (isPdfFile ? 'passport_back.pdf' : 'passport_back.jpg') : (isPdfFile ? 'passport_front.pdf' : 'passport_front.jpg')),
-        fileSize: file?.size || 0,
-        mimeType: file?.type || (isPdfFile ? 'application/pdf' : 'image/jpeg'),
-        storageKey: ''
-      };
+      if (err?.status === 401) {
+        throw new Error('Your session has expired. Please sign in again.');
+      }
+      // Manual fallback preservation: when OCR returns 503/429/timeout or fails transiently,
+      // preserve the customer's original passport scan in private storage via /documents/upload
+      const isOcrOverloadOrUnavailable = err?.status === 503 || err?.status === 429 || err?.status >= 500;
+      if (isOcrOverloadOrUnavailable && file) {
+        try {
+          const fallbackForm = new FormData();
+          fallbackForm.append('file', file);
+          fallbackForm.append('documentType', pageType === 'back' ? 'PASSPORT_BACK' : 'PASSPORT_FRONT');
+          fallbackForm.append('name', pageType === 'back' ? 'Passport Back Page' : 'Passport Front Page');
+          if (previousStorageKey) fallbackForm.append('previousStorageKey', previousStorageKey);
+          if (checkoutSessionId) fallbackForm.append('checkoutSessionId', checkoutSessionId);
 
-      return {
-        success: true,
-        status: 'NEEDS_REVIEW',
-        canContinueManually: true,
-        uploadedDocument: fallbackDoc,
-        message: pageType === 'back'
-          ? "Second page uploaded. You can review details manually."
-          : "We couldn't clearly read some passport details. You can enter the missing information manually.",
-        stages: [
-          { id: 'image_checked', label: 'Image checked', status: 'completed' },
-          { id: 'passport_detected', label: 'Passport detected', status: 'completed' },
-          { id: 'mrz_detected', label: 'MRZ detected', status: 'warning' },
-          { id: 'extracting_details', label: 'Extracting details', status: 'completed' },
-          { id: 'verifying_details', label: 'Verifying information', status: 'completed' }
-        ],
-        extractedData: pageType === 'back'
-          ? {
-              fatherName: '',
-              motherName: '',
-              spouseName: '',
-              address: '',
-              fileNumber: ''
-            }
-          : {
-              fullName: fullName || '',
-              firstName: fullName.split(' ')[0] || '',
-              lastName: fullName.split(' ').slice(1).join(' ') || '',
-              passportNumber: '',
-              dateOfBirth: '',
-              nationality: 'Indian',
-              gender: 'Male',
-              issueDate: '',
-              passportIssuedOn: '',
-              expiryDate: ''
-            },
-        fieldStatus: {
-          fullName: fullName ? 'HIGH' : 'MISSING',
-          passportNumber: 'MISSING',
-          dateOfBirth: 'MISSING',
-          nationality: 'HIGH',
-          gender: 'HIGH',
-          issueDate: 'MISSING',
-          passportIssuedOn: 'MISSING',
-          expiryDate: 'MISSING'
+          const staged = await documentService.uploadDocumentDirect(fallbackForm, '', { checkoutSessionId });
+          const stagedDoc = {
+            documentId: staged?.documentId || staged?.id || '',
+            name: staged?.name || (pageType === 'back' ? 'Passport Back Page' : 'Passport Front Page'),
+            originalFilename: staged?.originalFilename || file.name,
+            storageKey: staged?.storageKey || '',
+            fileSize: staged?.fileSize || file.size,
+            mimeType: staged?.mimeType || file.type,
+            uploadSessionToken: staged?.uploadSessionToken || getUploadSessionToken(checkoutSessionId)
+          };
+          return {
+            success: false,
+            pageType,
+            ocrUnavailable: true,
+            manualEntryRequired: true,
+            canContinueManually: true,
+            uploadedDocument: stagedDoc,
+            message: 'Passport scan saved securely. Automatic reading is temporarily busy—please enter passport details manually.'
+          };
+        } catch {
+          // fall through to standard uploadFailed return
         }
+      }
+      const message =
+        err?.response?.data?.message ||
+        err?.data?.message ||
+        err?.message ||
+        'Passport document upload or OCR failed. Please retry or enter details manually.';
+      return {
+        success: false,
+        uploadFailed: true,
+        status: 'UPLOAD_FAILED',
+        canContinueManually: true,
+        errorMessage: message,
+        message,
+        uploadedDocument: null
       };
     }
   }
@@ -466,36 +573,43 @@ class ApplicationService {
    * Upload and automatically validate passport-size photograph
    */
   async processPassportPhoto(file, options = {}) {
+    const checkoutSessionId = String(options?.checkoutSessionId || '').trim();
     const formData = new FormData();
     formData.append('file', file);
     if (options.visaId) formData.append('visaId', options.visaId);
     if (options.previousStorageKey) formData.append('previousStorageKey', options.previousStorageKey);
     if (options.frontStorageKey) formData.append('frontStorageKey', options.frontStorageKey);
+    if (checkoutSessionId) formData.append('checkoutSessionId', checkoutSessionId);
 
     try {
+      const uploadSessionToken = options?.uploadSessionToken || getUploadSessionToken(checkoutSessionId);
+      const headers = {
+        ...(uploadSessionToken ? { 'x-upload-session-token': uploadSessionToken } : {}),
+        ...(checkoutSessionId ? { 'x-checkout-session-id': checkoutSessionId } : {})
+      };
       const response = await apiClient('/applications/passport-photo', {
         method: 'POST',
-        body: formData
+        body: formData,
+        headers
       });
 
-      return response?.data || response;
+      const result = response?.data || response;
+      if (result?.uploadSessionToken) {
+        setUploadSessionToken(result.uploadSessionToken, checkoutSessionId);
+      } else if (result?.uploadedDocument?.uploadSessionToken) {
+        setUploadSessionToken(result.uploadedDocument.uploadSessionToken, checkoutSessionId);
+      }
+      return result;
     } catch (err) {
       if (err?.status === 401) {
         throw new Error('Your session has expired. Please sign in again.');
       }
-      console.warn('Backend photo validation notice:', err?.message || err);
-      return {
-        canContinue: true,
-        status: 'REVIEW_NEEDED',
-        summary: 'Please review photo',
-        messages: ['Image uploaded. Please review the photo manually before submitting.'],
-        uploadedDocument: {
-          documentId: `photo_${Date.now()}`,
-          name: 'Passport Size Photograph',
-          documentType: 'PASSPORT_PHOTO',
-          originalFilename: file?.name || 'passport_photo.jpg'
-        }
-      };
+      const message =
+        err?.response?.data?.message ||
+        err?.data?.message ||
+        err?.message ||
+        'Photograph upload failed. Please retry uploading a clear JPG, PNG, or WEBP photograph.';
+      throw new Error(message);
     }
   }
 
@@ -505,13 +619,106 @@ class ApplicationService {
    * @param {string} params.referenceNumber
    * @param {string} params.verificationKey
    */
-  async claimGuestApplication({ referenceNumber, verificationKey }) {
+  async claimGuestApplication({ referenceNumber, passportNumber = '', verificationKey = '' }) {
     const response = await apiClient('/applications/claim', {
       method: 'POST',
-      body: JSON.stringify({ referenceNumber, verificationKey })
+      body: JSON.stringify({
+        referenceNumber,
+        passportNumber: passportNumber || verificationKey,
+        ...(verificationKey ? { verificationKey } : {})
+      })
     });
     const app = response?.data || response;
     return normalizeApplication(app);
+  }
+
+  /**
+   * Fetch active server-side application draft for customer or guest HttpOnly cookie
+   */
+  async getApplicationDraft({ visaSlug = '', countrySlug = '', checkoutSessionId = '' } = {}) {
+    if (isMockMode()) {
+      return { draft: null, missingDocumentsCount: 0, expiredNotice: false, uploadSessionToken: '' };
+    }
+    const uploadSessionToken = getUploadSessionToken(checkoutSessionId);
+    const headers = {
+      ...(uploadSessionToken ? { 'x-upload-session-token': uploadSessionToken } : {}),
+      ...(checkoutSessionId ? { 'x-checkout-session-id': checkoutSessionId } : {})
+    };
+    const res = await apiClient('/applications/draft', {
+      params: { visaSlug, countrySlug },
+      headers,
+      authContext: AUTH_CONTEXTS.CUSTOMER
+    });
+    const data = res?.data || res || {};
+    const draft = data.draft || null;
+    if (draft?.checkoutSessionId && data.uploadSessionToken) {
+      setUploadSessionToken(data.uploadSessionToken, draft.checkoutSessionId);
+    }
+    return data;
+  }
+
+  /**
+   * Persist application draft to server cleanly with optimistic concurrency revision
+   */
+  async saveApplicationDraft(payload) {
+    if (isMockMode()) {
+      return { draft: null };
+    }
+    const contextId = String(payload?.checkoutSessionId || '').trim();
+    const uploadSessionToken = payload?.uploadSessionToken || getUploadSessionToken(contextId);
+    const headers = {
+      ...(uploadSessionToken ? { 'x-upload-session-token': uploadSessionToken } : {}),
+      ...(contextId ? { 'x-checkout-session-id': contextId } : {})
+    };
+    const res = await apiClient('/applications/draft', {
+      method: 'PUT',
+      body: {
+        ...payload,
+        ...(uploadSessionToken ? { uploadSessionToken } : {})
+      },
+      headers,
+      authContext: AUTH_CONTEXTS.CUSTOMER
+    });
+    return res?.data || res || {};
+  }
+
+  /**
+   * Transfer guest draft ownership onto the newly authenticated customer session
+   */
+  async claimApplicationDraft({ checkoutSessionId = '', visaSlug = '' } = {}) {
+    if (isMockMode()) return { claimed: false };
+    const res = await apiClient('/applications/draft/claim', {
+      method: 'POST',
+      body: { checkoutSessionId, visaSlug },
+      authContext: AUTH_CONTEXTS.CUSTOMER
+    });
+    return res?.data || res || {};
+  }
+
+  /**
+   * Clear active draft and guest draft cookie
+   */
+  async deleteApplicationDraft({ visaSlug = '', countrySlug = '' } = {}) {
+    if (isMockMode()) return { invalidatedCount: 0 };
+    const res = await apiClient('/applications/draft', {
+      method: 'DELETE',
+      params: { visaSlug, countrySlug },
+      authContext: AUTH_CONTEXTS.CUSTOMER
+    });
+    return res?.data || res || {};
+  }
+
+  /**
+   * Fetch ephemeral 5-min preview URL for a staged draft document without caching signed URLs
+   */
+  async getDraftDocumentPreviewUrl(documentId, visaSlug = '') {
+    if (isMockMode() || !documentId) return '';
+    const res = await apiClient(`/applications/draft/document-preview/${encodeURIComponent(documentId)}`, {
+      params: visaSlug ? { visaSlug } : undefined,
+      authContext: AUTH_CONTEXTS.CUSTOMER
+    });
+    const data = res?.data || res || {};
+    return data.previewUrl || '';
   }
 }
 

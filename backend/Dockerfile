@@ -16,13 +16,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     nodejs \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+RUN groupadd --system nimufly && useradd --system --gid nimufly --create-home --home-dir /app nimufly
+
 WORKDIR /app
 
-COPY package.json ./
+COPY package.json package-lock.json ./
 
-RUN npm install --omit=dev
+RUN npm ci --omit=dev
 
 COPY . ./
+
+RUN chown -R nimufly:nimufly /app
+
+USER nimufly
 
 ENV NODE_ENV=production
 ENV PORT=5000

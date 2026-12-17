@@ -5,26 +5,31 @@ import {
   ArrowRight,
   CheckCircle2,
   FileText,
-  CreditCard,
   Plus,
   Trash2,
   Upload,
   Check,
-  Smartphone,
   Clock,
   AlertCircle,
-  QrCode,
   X,
   RefreshCw,
   Lock,
   Edit3,
-  Building2,
   Loader2,
-  Star
+  Star,
+  Smartphone
 } from 'lucide-react';
-import { visaService, countryService, applicationService, documentService, authService } from '../../services';
+import { visaService, countryService, applicationService, documentService, authService, paymentService } from '../../services';
+import { clearUploadSessionToken } from '../../services/documentService';
+import { useAuth } from '../../context/AuthContext';
 import PassportPhotoUploadCard from '../../components/visa/PassportPhotoUploadCard';
-import { validateName, validateFirstName, validateLastName } from '../../utils/nameValidator';
+import {
+  validateName,
+  validateFullName,
+  validateFirstName,
+  validateLastName,
+  validateOptionalName
+} from '../../utils/nameValidator';
 import { validateEmail } from '../../utils/emailValidator';
 import { validatePhone } from '../../utils/phoneValidator';
 import { APPLICATION_STATUS, REQUIRED_ACTION } from '../../constants/status';
@@ -35,7 +40,9 @@ import {
   calculateAge,
   validateDateOfBirth,
   validateAgeEligibility,
-  formatDateToISO
+  formatDateToISO,
+  validatePassportNumberByNationality,
+  findDuplicatePassportTraveller
 } from '../../utils';
 import {
   determinePassportUploadFlow,
@@ -44,9 +51,106 @@ import {
   isPdfPassport
 } from '../../utils/passportFlow';
 
+const createEmptyTravellerOcrState = () => ({
+  passportFile: null,
+  passportPreviewUrl: '',
+  passportBackFile: null,
+  passportBackPreviewUrl: '',
+  isProcessingPassport: false,
+  frontDetectedSuccess: false,
+  passportUploadError: null,
+  passportBackUploadError: null,
+  consistencyMismatches: [],
+  isOcrNameAuthoritative: false,
+  ocrEditedFields: {},
+  ocrStages: [
+    { id: 'image_checked', label: 'Image quality checked', status: 'pending' },
+    { id: 'passport_detected', label: 'Passport detected', status: 'pending' },
+    { id: 'mrz_detected', label: 'Document format verified', status: 'pending' },
+    { id: 'extracting_details', label: 'Extracting details', status: 'pending' },
+    { id: 'verifying_details', label: 'Verifying information', status: 'pending' }
+  ],
+  ocrExtractedData: {
+    fullName: '',
+    firstName: '',
+    lastName: '',
+    passportNumber: '',
+    dateOfBirth: '',
+    nationality: '',
+    gender: '',
+    issueDate: '',
+    expiryDate: '',
+    placeOfIssue: '',
+    fatherName: '',
+    motherName: '',
+    spouseName: '',
+    address: '',
+    fileNumber: ''
+  },
+  ocrFieldStatus: {},
+  ocrUploadedDoc: null,
+  ocrBackUploadedDoc: null,
+  ocrReviewErrors: {},
+  ocrBlurredFields: {},
+  savedStep: 'passport_upload',
+  passportPhotoFile: null,
+  passportPhotoPreviewUrl: '',
+  isUploadingPassportPhoto: false,
+  passportPhotoValidation: null,
+  passportPhotoDoc: null,
+  passportPhotoError: null
+});
+
 export default function VisaApplicationPage() {
   const { country: countryParam, visaId: visaParam } = useParams();
   const location = useLocation();
+  const { isLoading: isAuthLoading, isAuthenticated, hostedTestingStatus } = useAuth();
+  const checkoutStorageKey = `nimufly_checkout_session_${String(visaParam || countryParam || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`;
+  const [checkoutSessionId, setCheckoutSessionId] = useState(() => {
+    try {
+      const hasResumeParam =
+        typeof window !== 'undefined' &&
+        Boolean(new URLSearchParams(window.location.search).get('resumeRef'));
+      if (!hasResumeParam && typeof sessionStorage !== 'undefined') {
+        const existing = sessionStorage.getItem(checkoutStorageKey);
+        if (existing && /^chk_[a-z0-9_-]{6,}$/i.test(existing)) {
+          return existing;
+        }
+      }
+    } catch {
+      // ignore storage failure
+    }
+    let generated;
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        generated = `chk_${crypto.randomUUID()}`;
+      }
+    } catch {
+      // fallback
+    }
+    if (!generated) {
+      generated = `chk_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(checkoutStorageKey, generated);
+      }
+    } catch {
+      // ignore
+    }
+    return generated;
+  });
+
+  const clearCheckoutContinuity = () => {
+    clearUploadSessionToken(checkoutSessionId);
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem(checkoutStorageKey);
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   // Find destination matching URL param via visaService
   const [destination, setDestination] = useState(null);
@@ -120,73 +224,48 @@ export default function VisaApplicationPage() {
   const [referenceId, setReferenceId] = useState('');
   const [applicationId] = useState(() => 'MV-' + Math.floor(100000 + Math.random() * 900000));
 
-  // Passport-size photograph upload state
-  const [passportPhotoFile, setPassportPhotoFile] = useState(null);
-  const [passportPhotoPreviewUrl, setPassportPhotoPreviewUrl] = useState('');
-  const [isUploadingPassportPhoto, setIsUploadingPassportPhoto] = useState(false);
-  const [passportPhotoValidation, setPassportPhotoValidation] = useState(null);
-  const [passportPhotoDoc, setPassportPhotoDoc] = useState(null);
-  const [passportPhotoError, setPassportPhotoError] = useState(null);
-
-  // Passport-First OCR Flow States (Two-Stage: Front Bio Page + Back Second Page)
+  // Passport-First OCR & Photograph Flow States (Isolated per Traveller via travellerOcrMap)
   const [applicantFullName, setApplicantFullName] = useState('');
   const [nameStepError, setNameStepError] = useState('');
-  const [passportFile, setPassportFile] = useState(null);
-  const [passportPreviewUrl, setPassportPreviewUrl] = useState('');
-  const [passportBackFile, setPassportBackFile] = useState(null);
-  const [passportBackPreviewUrl, setPassportBackPreviewUrl] = useState('');
-  const [_isProcessingPassport, setIsProcessingPassport] = useState(false);
   const passportFileInputRef = useRef(null);
   const passportBackInputRef = useRef(null);
-  const [frontDetectedSuccess, setFrontDetectedSuccess] = useState(false);
-  const [passportUploadError, setPassportUploadError] = useState(null);
-  const [passportBackUploadError, setPassportBackUploadError] = useState(null);
-  const [consistencyMismatches, setConsistencyMismatches] = useState([]);
-  const [isOcrNameAuthoritative, setIsOcrNameAuthoritative] = useState(false);
-  const [ocrStages, setOcrStages] = useState([
-    { id: 'image_checked', label: 'Image quality checked', status: 'pending' },
-    { id: 'passport_detected', label: 'Passport detected', status: 'pending' },
-    { id: 'mrz_detected', label: 'Document format verified', status: 'pending' },
-    { id: 'extracting_details', label: 'Extracting details', status: 'pending' },
-    { id: 'verifying_details', label: 'Verifying information', status: 'pending' }
-  ]);
-  const [ocrExtractedData, setOcrExtractedData] = useState({
-    fullName: '',
-    firstName: '',
-    lastName: '',
-    passportNumber: '',
-    dateOfBirth: '',
-    nationality: 'Indian',
-    gender: 'Male',
-    issueDate: '',
-    expiryDate: '',
-    placeOfIssue: '',
-    fatherName: '',
-    motherName: '',
-    spouseName: '',
-    address: '',
-    fileNumber: ''
-  });
-  const [ocrFieldStatus, setOcrFieldStatus] = useState({});
-  const [ocrUploadedDoc, setOcrUploadedDoc] = useState(null);
-  const [ocrBackUploadedDoc, setOcrBackUploadedDoc] = useState(null);
-  const [ocrReviewErrors, setOcrReviewErrors] = useState({});
+  const ocrInFlightRef = useRef(false);
+  const ocrRunIdRef = useRef(0);
+  const ocrObjectUrlsRef = useRef({});
+  const travellersRef = useRef([]);
+  const activeOcrTargetRef = useRef('');
+  const [travellerOcrMap, setTravellerOcrMap] = useState({});
+  const [resumedPricingSnapshot, setResumedPricingSnapshot] = useState(null);
 
-  // Payment method selection: 'upi' | 'card' | 'netbanking'
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState('');
   const [paymentErrors, setPaymentErrors] = useState({});
+  const [createdApplicationRef, setCreatedApplicationRef] = useState('');
+  const createdAppRefStore = useRef('');
+  const [paymentStatus, setPaymentStatus] = useState('idle'); // 'idle' | 'order_creating' | 'awaiting_payment' | 'verifying' | 'failed' | 'cancelled' | 'success'
   const [showReviewModal, setShowReviewModal] = useState(false);
 
   // Flag set to true when user presses Continue and there are errors
   const [submittedAttempted, setSubmittedAttempted] = useState(false);
   const [blurredEmailMap, setBlurredEmailMap] = useState({});
   const [blurredPhoneMap, setBlurredPhoneMap] = useState({});
+  const [blurredTravellerFields, setBlurredTravellerFields] = useState({});
+  const [travellerToRemove, setTravellerToRemove] = useState(null);
+
+  // Server-side ApplicationDraft persistence state (no PII or signed URLs in localStorage)
+  const draftInitializedRef = useRef(false);
+  const draftRevisionRef = useRef(null);
+  const draftSaveInFlightRef = useRef(false);
+  const draftDirtyWhileSavingRef = useRef(false);
+  const lastSavedDigestRef = useRef('');
+  const [draftStatus, setDraftStatus] = useState('idle'); // 'idle' | 'saving' | 'saved'
+  const [draftNotice, setDraftNotice] = useState('');
+  const [restoredFromDraft, setRestoredFromDraft] = useState(false);
 
   // Stage C & D: Final Confirmation Mobile OTP states
   const [showOtpModal, setShowOtpModal] = useState(false);
   const [otpValue, setOtpValue] = useState('');
   const [otpError, setOtpError] = useState('');
   const [otpSuccessMsg, setOtpSuccessMsg] = useState('');
+  const [otpDeliverySimulated, setOtpDeliverySimulated] = useState(false);
   const [otpCooldown, setOtpCooldown] = useState(0);
   const [otpAttempts, setOtpAttempts] = useState(0);
   const [isSendingOtp, setIsSendingOtp] = useState(false);
@@ -208,17 +287,32 @@ export default function VisaApplicationPage() {
     };
   }, [otpCooldown]);
 
+  // Revoke any temporary object URLs on unmount to avoid memory leaks
+  useEffect(() => {
+    const urlsByTraveller = ocrObjectUrlsRef.current;
+    return () => {
+      Object.values(urlsByTraveller).forEach((entry) => {
+        if (!entry || typeof entry !== 'object') return;
+        Object.values(entry).forEach((u) => {
+          if (u) {
+            try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+          }
+        });
+      });
+    };
+  }, []);
+
   // Upload progress animation states: { [`${travellerId}_${docType}`]: progressNumber (0-100) }
   const [uploadingProgress, setUploadingProgress] = useState({});
 
-  // QR / Phone upload modal state
-  const [showPhoneUploadModal, setShowPhoneUploadModal] = useState(false);
-  const [phoneUploadSuccess, setPhoneUploadSuccess] = useState(false);
+  // Application-level shared documents map: { [docId]: docEntry }
+  const [sharedDocs, setSharedDocs] = useState({});
 
   // Additional information & Previous refusal states
   const [additionalInformation, setAdditionalInformation] = useState('');
   const [previousVisaRefusal, setPreviousVisaRefusal] = useState(false);
   const [previousVisaRefusalReason, setPreviousVisaRefusalReason] = useState('');
+  const [previousRefusalError, setPreviousRefusalError] = useState('');
 
   // Post-submission Feedback / Rating states
   const [feedbackRating, setFeedbackRating] = useState(0);
@@ -233,15 +327,15 @@ export default function VisaApplicationPage() {
   const docCardRefs = useRef({});
   const docInputRefs = useRef({});
 
-  // Travellers list state
+  // Travellers list state (zero silent defaults for gender/nationality)
   const [travellers, setTravellers] = useState(() => {
     return Array.from({ length: validCount }, (_, i) => ({
       id: `t_${Date.now()}_${i}`,
       firstName: '',
       lastName: '',
       dob: '',
-      gender: 'Male',
-      nationality: 'Indian',
+      gender: '',
+      nationality: '',
       email: '',
       phone: '',
       passportNumber: '',
@@ -253,6 +347,632 @@ export default function VisaApplicationPage() {
   });
 
   const [activeTravellerId, setActiveTravellerId] = useState(travellers[0]?.id || '');
+  const [ocrTargetTravellerId, setOcrTargetTravellerId] = useState(travellers[0]?.id || '');
+
+  const effectiveOcrTargetId =
+    ocrTargetTravellerId && travellers.some((t) => t.id === ocrTargetTravellerId)
+      ? ocrTargetTravellerId
+      : travellers[0]?.id || '';
+  const ocrTargetIndex = Math.max(0, travellers.findIndex((t) => t.id === effectiveOcrTargetId));
+  const ocrTargetTraveller = travellers[ocrTargetIndex] || travellers[0] || {};
+  const currentOcr = travellerOcrMap[effectiveOcrTargetId] || createEmptyTravellerOcrState();
+
+  travellersRef.current = travellers;
+  activeOcrTargetRef.current = effectiveOcrTargetId;
+
+  const {
+    passportFile,
+    passportPreviewUrl,
+    passportBackFile,
+    passportBackPreviewUrl,
+    frontDetectedSuccess,
+    passportUploadError,
+    passportBackUploadError,
+    consistencyMismatches,
+    isOcrNameAuthoritative,
+    ocrEditedFields,
+    ocrStages,
+    ocrExtractedData,
+    ocrFieldStatus,
+    ocrUploadedDoc,
+    ocrBackUploadedDoc,
+    ocrReviewErrors,
+    ocrBlurredFields,
+    passportPhotoFile,
+    passportPhotoPreviewUrl,
+    isUploadingPassportPhoto,
+    passportPhotoValidation,
+    passportPhotoDoc,
+    passportPhotoError
+  } = currentOcr;
+
+  const updateTravellerOcrState = (targetId, updater) => {
+    const resolvedId = targetId || activeOcrTargetRef.current || travellersRef.current[0]?.id;
+    if (!resolvedId) return;
+    setTravellerOcrMap((prev) => {
+      const current = prev[resolvedId] || createEmptyTravellerOcrState();
+      const next = typeof updater === 'function' ? updater(current) : { ...current, ...updater };
+      return { ...prev, [resolvedId]: next };
+    });
+  };
+
+  // Resume existing pending application if requested via URL (waits for auth restoration)
+  useEffect(() => {
+    if (isAuthLoading) return;
+    const rawResumeParam = new URLSearchParams(location.search).get('resumeRef');
+    if (!rawResumeParam) return;
+    const resumeParam = decodeURIComponent(rawResumeParam).trim();
+    if (!resumeParam) return;
+
+    let isMounted = true;
+    async function resumeApp() {
+      if (!isAuthenticated && !authService.isAuthenticated()) {
+        if (isMounted) {
+          setLoadError('Please sign in to resume your saved application.');
+        }
+        return;
+      }
+
+      try {
+        const app = await applicationService.getApplicationById(resumeParam);
+        if (!app) {
+          if (isMounted) {
+            setLoadError(`Application "${resumeParam}" could not be found.`);
+          }
+          return;
+        }
+
+        if (isMounted) {
+          const isGovDone =
+            app.governmentPaymentStatus === 'SUCCESS' ||
+            app.governmentPaymentStatus === 'NO_PAYMENT_REQUIRED' ||
+            app.paymentStatus === 'SUCCESS' ||
+            app.paymentStatus === 'NO_PAYMENT_REQUIRED';
+          if (isGovDone) {
+            clearCheckoutContinuity();
+            setIsSubmitted(true);
+            setReferenceId(app.referenceNumber || app.id);
+            setCreatedApplicationRef(app.referenceNumber || app.id);
+            setCurrentStep('success');
+            return;
+          }
+
+          // Authoritative application reuse (already finalized for this authenticated customer)
+          const ref = app.referenceNumber || app.id;
+          createdAppRefStore.current = ref;
+          setCreatedApplicationRef(ref);
+          if (app.pricingSnapshot) {
+            setResumedPricingSnapshot(app.pricingSnapshot);
+          }
+          setAdditionalInformation(app.additionalInformation || '');
+          setPreviousVisaRefusal(Boolean(app.previousVisaRefusal));
+          setPreviousVisaRefusalReason(app.previousVisaRefusalReason || '');
+
+          // Populate destination if not already set
+          if (!destination && (app.visa || app.visaId)) {
+            const visaInfo = typeof app.visa === 'object' && app.visa !== null ? app.visa : null;
+            if (visaInfo) {
+              setDestination(visaInfo);
+            }
+          }
+
+          const appDocsList = Array.isArray(app.documents) ? app.documents : [];
+          const sharedMap = {};
+          appDocsList
+            .filter((d) => d.documentCategory === 'SHARED_APPLICATION')
+            .forEach((d) => {
+              const k = d.requirementKey || d.documentType || d.id;
+              sharedMap[k] = {
+                name: d.originalFilename || d.name,
+                originalFilename: d.originalFilename || d.name,
+                storageKey: d.storageKey || '',
+                documentId: d.documentId || d.id,
+                mimeType: d.mimeType || ''
+              };
+            });
+          if (Object.keys(sharedMap).length > 0) {
+            setSharedDocs(sharedMap);
+          }
+
+          if (Array.isArray(app.travellers) && app.travellers.length > 0) {
+            const nextOcrMap = {};
+            const mappedTravellers = app.travellers.map((t, idx) => {
+              const tId = t.travellerId || t.id || `trav_${idx + 1}`;
+              const docsMap = {};
+              appDocsList
+                .filter((d) => d.travellerId === tId && d.documentCategory !== 'SHARED_APPLICATION')
+                .forEach((d) => {
+                  const k = d.requirementKey || d.documentType || d.id;
+                  docsMap[k] = {
+                    name: d.originalFilename || d.name,
+                    originalFilename: d.originalFilename || d.name,
+                    storageKey: d.storageKey || '',
+                    documentId: d.documentId || d.id,
+                    mimeType: d.mimeType || ''
+                  };
+                });
+              const mergedDocs = { ...(t.docs || {}), ...docsMap };
+              nextOcrMap[tId] = {
+                ...createEmptyTravellerOcrState(),
+                savedStep: 'travellers',
+                ocrUploadedDoc: mergedDocs.passport_front || null,
+                ocrBackUploadedDoc: mergedDocs.passport_back || null,
+                passportPhotoDoc: mergedDocs.passport_photo || null
+              };
+              return { ...t, id: tId, travellerId: tId, docs: mergedDocs };
+            });
+            setTravellers(mappedTravellers);
+            setTravellerOcrMap(nextOcrMap);
+            setActiveTravellerId(mappedTravellers[0]?.id || '');
+            setOcrTargetTravellerId(mappedTravellers[0]?.id || '');
+            const primaryName =
+              app.travellers[0]?.name ||
+              `${app.travellers[0]?.firstName || ''} ${app.travellers[0]?.lastName || ''}`.trim();
+            if (primaryName) setApplicantFullName(primaryName);
+            if (app.travellers[0]?.phone) {
+              setOtpSessionPhone(app.travellers[0].phone);
+              setIsPhoneVerified(true);
+            }
+          }
+
+          if (app.paymentStatus === 'FAILED') {
+            setPaymentErrors({
+              submit: 'Your previous payment attempt was not completed. You can safely retry payment now.'
+            });
+          }
+
+          setCurrentStep('payment');
+        }
+      } catch (e) {
+        console.warn('Could not resume application:', e);
+        if (isMounted) {
+          if (
+            e?.status === 401 ||
+            e?.status === 403 ||
+            e?.response?.status === 403 ||
+            e?.message?.toLowerCase().includes('access') ||
+            e?.message?.toLowerCase().includes('authorized')
+          ) {
+            setLoadError('Please sign in with the customer account that owns this application to resume.');
+          } else if (e?.status === 404 || e?.response?.status === 404) {
+            setLoadError(`Application "${resumeParam}" not found.`);
+          } else {
+            setLoadError(e.message || 'Unable to resume application. Please check your credentials.');
+          }
+        }
+      }
+    }
+    resumeApp();
+    return () => {
+      isMounted = false;
+    };
+  }, [isAuthLoading, isAuthenticated, location.search, destination]);
+
+  // Restore server-side ApplicationDraft on mount when NOT resuming a finalized ?resumeRef=
+  useEffect(() => {
+    if (isAuthLoading || !destination) return;
+    const rawResumeParam = new URLSearchParams(location.search).get('resumeRef');
+    if (rawResumeParam && rawResumeParam.trim()) {
+      draftInitializedRef.current = true;
+      return;
+    }
+
+    let isMounted = true;
+    async function loadExistingDraft() {
+      try {
+        const res = await applicationService.getApplicationDraft({
+          visaSlug: destination.slug || '',
+          countrySlug: destination.countryId || '',
+          checkoutSessionId
+        });
+        if (!isMounted) return;
+
+        if (res?.expiredNotice) {
+          setDraftNotice('Your previous unfinished draft expired after 24 hours of inactivity. Starting fresh.');
+        }
+
+        const draft = res?.draft;
+        if (!draft) {
+          draftInitializedRef.current = true;
+          return;
+        }
+
+        if (draft.checkoutSessionId) {
+          setCheckoutSessionId(draft.checkoutSessionId);
+          try {
+            if (typeof sessionStorage !== 'undefined') {
+              sessionStorage.setItem(checkoutStorageKey, draft.checkoutSessionId);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (draft.revision) {
+          draftRevisionRef.current = draft.revision;
+        }
+
+        const restoredTravellers = Array.isArray(draft.travellers) && draft.travellers.length > 0
+          ? draft.travellers.map((t, idx) => ({
+              id: t.id || t.travellerId || `trav_restored_${idx + 1}`,
+              travellerId: t.travellerId || t.id || `trav_restored_${idx + 1}`,
+              firstName: t.firstName || '',
+              lastName: t.lastName || '',
+              name: t.name || '',
+              dob: t.dob || '',
+              gender: t.gender || '',
+              nationality: t.nationality || '',
+              email: t.email || '',
+              phone: t.phone || '',
+              passportNumber: t.passportNumber || '',
+              issueDate: t.issueDate || '',
+              expiryDate: t.expiryDate || '',
+              placeOfIssue: t.placeOfIssue || '',
+              fatherName: t.fatherName || '',
+              motherName: t.motherName || '',
+              spouseName: t.spouseName || '',
+              address: t.address || '',
+              docs: t.docs || {}
+            }))
+          : null;
+
+        if (restoredTravellers) {
+          setTravellers(restoredTravellers);
+        }
+        if (draft.applicantFullName) {
+          setApplicantFullName(draft.applicantFullName);
+        }
+        if (draft.activeTravellerId) {
+          setActiveTravellerId(draft.activeTravellerId);
+        } else if (restoredTravellers?.[0]?.id) {
+          setActiveTravellerId(restoredTravellers[0].id);
+        }
+        if (draft.ocrTargetTravellerId) {
+          setOcrTargetTravellerId(draft.ocrTargetTravellerId);
+        } else if (restoredTravellers?.[0]?.id) {
+          setOcrTargetTravellerId(restoredTravellers[0].id);
+        }
+
+        const rawOcrMap = draft.travellerOcrMap && typeof draft.travellerOcrMap === 'object' ? draft.travellerOcrMap : {};
+        const hydratedOcrMap = {};
+        const previewFetchTasks = [];
+
+        for (const [travKey, rawOcr] of Object.entries(rawOcrMap)) {
+          const base = {
+            ...createEmptyTravellerOcrState(),
+            ...rawOcr,
+            savedStep:
+              rawOcr?.savedStep === 'passport_processing'
+                ? (rawOcr?.ocrUploadedDoc ? 'passport_review' : 'passport_upload')
+                : rawOcr?.savedStep === 'passport_back_processing'
+                  ? 'passport_back_upload'
+                  : rawOcr?.savedStep || 'passport_upload'
+          };
+          hydratedOcrMap[travKey] = base;
+
+          const previewFields = [
+            ['ocrUploadedDoc', 'passportPreviewUrl'],
+            ['ocrBackUploadedDoc', 'passportBackPreviewUrl'],
+            ['passportPhotoDoc', 'passportPhotoPreviewUrl']
+          ];
+          for (const [docField, urlField] of previewFields) {
+            const docId = base?.[docField]?.documentId;
+            if (docId) {
+              previewFetchTasks.push(
+                applicationService.getDraftDocumentPreviewUrl(docId, destination.slug || '').then((url) => {
+                  if (url && isMounted) {
+                    updateTravellerOcrState(travKey, { [urlField]: url });
+                  }
+                }).catch(() => {})
+              );
+            }
+          }
+        }
+        setTravellerOcrMap(hydratedOcrMap);
+
+        if (draft.sharedDocs && typeof draft.sharedDocs === 'object') {
+          setSharedDocs(draft.sharedDocs);
+        }
+        if (draft.additionalInformation !== undefined) {
+          setAdditionalInformation(draft.additionalInformation || '');
+        }
+        setPreviousVisaRefusal(Boolean(draft.previousVisaRefusal));
+        setPreviousVisaRefusalReason(draft.previousVisaRefusalReason || '');
+
+        let recoveredStep = draft.currentStep || 'name';
+        if (recoveredStep === 'passport_processing') {
+          const targetId = draft.ocrTargetTravellerId || restoredTravellers?.[0]?.id || '';
+          const targetOcr = hydratedOcrMap[targetId];
+          recoveredStep = targetOcr?.ocrUploadedDoc ? 'passport_review' : 'passport_upload';
+        } else if (recoveredStep === 'passport_back_processing') {
+          recoveredStep = 'passport_back_upload';
+        } else if (recoveredStep === 'payment') {
+          // Do not cache verified OTP across reloads; return safely to review to complete OTP or create app
+          recoveredStep = 'review';
+        }
+        setCurrentStep(recoveredStep);
+        setRestoredFromDraft(true);
+
+        if (res?.missingDocumentsCount > 0) {
+          setDraftNotice('Some previously uploaded files expired or were missing. Please re-upload them before continuing.');
+        }
+
+        // Mark initial digest so load itself does not immediately trigger an unnecessary PUT
+        lastSavedDigestRef.current = JSON.stringify({
+          currentStep: recoveredStep,
+          applicantFullName: draft.applicantFullName || '',
+          travellers: restoredTravellers || [],
+          sharedDocs: draft.sharedDocs || {},
+          additionalInformation: draft.additionalInformation || '',
+          previousVisaRefusal: Boolean(draft.previousVisaRefusal),
+          previousVisaRefusalReason: draft.previousVisaRefusalReason || '',
+          activeTravellerId: draft.activeTravellerId || '',
+          ocrTargetTravellerId: draft.ocrTargetTravellerId || ''
+        });
+
+        Promise.allSettled(previewFetchTasks);
+      } catch (err) {
+        console.warn('Draft restoration notice:', err?.message || err);
+      } finally {
+        if (isMounted) {
+          draftInitializedRef.current = true;
+        }
+      }
+    }
+
+    loadExistingDraft();
+    return () => {
+      isMounted = false;
+    };
+  }, [isAuthLoading, destination, location.search]);
+
+  // Build sanitized draft payload (strictly strips File objects, blob URLs, signed URLs, and raw OTPs)
+  const buildSanitizedDraftPayload = React.useCallback(() => {
+    const cleanMeta = (doc) => {
+      if (!doc || typeof doc !== 'object' || doc.error) return null;
+      if (!doc.storageKey && !doc.documentId) return null;
+      return {
+        name: doc.name || doc.originalFilename || '',
+        originalFilename: doc.originalFilename || doc.name || '',
+        storageKey: doc.storageKey || '',
+        documentId: doc.documentId || doc.id || '',
+        mimeType: doc.mimeType || '',
+        fileFormat: doc.fileFormat || doc.format || '',
+        format: doc.format || doc.fileFormat || ''
+      };
+    };
+
+    const sanitizedTravellers = travellers.map((t) => {
+      const cleanDocs = {};
+      if (t.docs && typeof t.docs === 'object') {
+        for (const [k, d] of Object.entries(t.docs)) {
+          const safe = cleanMeta(d);
+          if (safe) cleanDocs[k] = safe;
+        }
+      }
+      return {
+        id: t.id,
+        travellerId: t.travellerId || t.id,
+        firstName: t.firstName || '',
+        lastName: t.lastName || '',
+        name: t.name || '',
+        dob: t.dob || '',
+        gender: t.gender || '',
+        nationality: t.nationality || '',
+        email: t.email || '',
+        phone: t.phone || '',
+        passportNumber: t.passportNumber || '',
+        issueDate: t.issueDate || '',
+        expiryDate: t.expiryDate || '',
+        placeOfIssue: t.placeOfIssue || '',
+        fatherName: t.fatherName || '',
+        motherName: t.motherName || '',
+        spouseName: t.spouseName || '',
+        address: t.address || '',
+        docs: cleanDocs
+      };
+    });
+
+    const sanitizedShared = {};
+    for (const [k, d] of Object.entries(sharedDocs || {})) {
+      const safe = cleanMeta(d);
+      if (safe) sanitizedShared[k] = safe;
+    }
+
+    const sanitizedOcrMap = {};
+    for (const [tId, ocr] of Object.entries(travellerOcrMap || {})) {
+      sanitizedOcrMap[tId] = {
+        savedStep:
+          ocr.savedStep === 'passport_processing'
+            ? 'passport_upload'
+            : ocr.savedStep === 'passport_back_processing'
+              ? 'passport_back_upload'
+              : ocr.savedStep || 'passport_upload',
+        frontDetectedSuccess: Boolean(ocr.frontDetectedSuccess),
+        isOcrNameAuthoritative: Boolean(ocr.isOcrNameAuthoritative),
+        ocrEditedFields: ocr.ocrEditedFields || {},
+        ocrStages: ocr.ocrStages || {},
+        ocrExtractedData: ocr.ocrExtractedData || null,
+        ocrFieldStatus: ocr.ocrFieldStatus || {},
+        ocrUploadedDoc: cleanMeta(ocr.ocrUploadedDoc),
+        ocrBackUploadedDoc: cleanMeta(ocr.ocrBackUploadedDoc),
+        passportPhotoDoc: cleanMeta(ocr.passportPhotoDoc),
+        passportPhotoValidation: ocr.passportPhotoValidation || null,
+        consistencyMismatches: Array.isArray(ocr.consistencyMismatches) ? ocr.consistencyMismatches : []
+      };
+    }
+
+    return {
+      visaSlug: destination?.slug || '',
+      countrySlug: destination?.countryId || '',
+      visaId: destination?._id || destination?.id || '',
+      checkoutSessionId,
+      currentStep:
+        currentStep === 'passport_processing'
+          ? 'passport_upload'
+          : currentStep === 'passport_back_processing'
+            ? 'passport_back_upload'
+            : currentStep,
+      applicantFullName: applicantFullName || '',
+      activeTravellerId: activeTravellerId || '',
+      ocrTargetTravellerId: ocrTargetTravellerId || '',
+      expectedRevision: draftRevisionRef.current,
+      travellers: sanitizedTravellers,
+      travellerOcrMap: sanitizedOcrMap,
+      sharedDocs: sanitizedShared,
+      additionalInformation: additionalInformation || '',
+      previousVisaRefusal: Boolean(previousVisaRefusal),
+      previousVisaRefusalReason: previousVisaRefusal ? (previousVisaRefusalReason || '') : ''
+    };
+  }, [
+    travellers,
+    sharedDocs,
+    travellerOcrMap,
+    destination,
+    checkoutSessionId,
+    currentStep,
+    applicantFullName,
+    activeTravellerId,
+    ocrTargetTravellerId,
+    additionalInformation,
+    previousVisaRefusal,
+    previousVisaRefusalReason
+  ]);
+
+  const flushApplicationDraftSave = React.useCallback(async () => {
+    if (!draftInitializedRef.current || !destination || createdAppRefStore.current || createdApplicationRef || isSubmitted) {
+      return;
+    }
+    if (hostedTestingStatus?.hostedTestingEnabled && !hostedTestingStatus?.unlocked) {
+      return;
+    }
+    if (currentStep === 'passport_processing' || currentStep === 'passport_back_processing') {
+      return;
+    }
+    const payload = buildSanitizedDraftPayload();
+    const hasMeaningfulProgress =
+      Boolean(payload.applicantFullName.trim()) ||
+      payload.currentStep !== 'name' ||
+      Object.keys(payload.sharedDocs).length > 0 ||
+      Object.keys(payload.travellerOcrMap).length > 0 ||
+      payload.travellers.some((t) => Boolean(t.firstName || t.lastName || t.passportNumber || t.email || t.phone || Object.keys(t.docs || {}).length > 0));
+    if (!hasMeaningfulProgress) return;
+
+    const digest = JSON.stringify({
+      currentStep: payload.currentStep,
+      applicantFullName: payload.applicantFullName,
+      travellers: payload.travellers,
+      sharedDocs: payload.sharedDocs,
+      additionalInformation: payload.additionalInformation,
+      previousVisaRefusal: payload.previousVisaRefusal,
+      previousVisaRefusalReason: payload.previousVisaRefusalReason,
+      activeTravellerId: payload.activeTravellerId,
+      ocrTargetTravellerId: payload.ocrTargetTravellerId
+    });
+    if (digest === lastSavedDigestRef.current) return;
+
+    if (draftSaveInFlightRef.current) {
+      draftDirtyWhileSavingRef.current = true;
+      return;
+    }
+
+    draftSaveInFlightRef.current = true;
+    setDraftStatus('saving');
+    try {
+      const res = await applicationService.saveApplicationDraft(payload);
+      if (res?.draft?.revision) {
+        draftRevisionRef.current = res.draft.revision;
+      }
+      lastSavedDigestRef.current = digest;
+      setDraftStatus('saved');
+    } catch (err) {
+      if (err?.status === 409 && err?.data?.data?.latestRevision) {
+        draftRevisionRef.current = err.data.data.latestRevision;
+      }
+      setDraftStatus('idle');
+    } finally {
+      draftSaveInFlightRef.current = false;
+      if (draftDirtyWhileSavingRef.current) {
+        draftDirtyWhileSavingRef.current = false;
+        setTimeout(() => {
+          flushApplicationDraftSave();
+        }, 400);
+      }
+    }
+  }, [
+    destination,
+    createdApplicationRef,
+    isSubmitted,
+    hostedTestingStatus,
+    currentStep,
+    buildSanitizedDraftPayload
+  ]);
+
+  // Debounced automatic draft save (2.5 seconds) on progress changes
+  useEffect(() => {
+    if (!draftInitializedRef.current || !destination || createdApplicationRef || isSubmitted) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      flushApplicationDraftSave();
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [
+    destination,
+    createdApplicationRef,
+    isSubmitted,
+    currentStep,
+    applicantFullName,
+    travellers,
+    travellerOcrMap,
+    sharedDocs,
+    additionalInformation,
+    previousVisaRefusal,
+    previousVisaRefusalReason,
+    activeTravellerId,
+    ocrTargetTravellerId,
+    flushApplicationDraftSave
+  ]);
+
+  const handleDiscardDraftAndRestart = async () => {
+    try {
+      await applicationService.deleteApplicationDraft({
+        visaSlug: destination?.slug || '',
+        countrySlug: destination?.countryId || ''
+      });
+    } catch {
+      // ignore
+    }
+    clearCheckoutContinuity();
+    draftRevisionRef.current = null;
+    lastSavedDigestRef.current = '';
+    setRestoredFromDraft(false);
+    setDraftNotice('');
+    setDraftStatus('idle');
+    setApplicantFullName('');
+    setTravellerOcrMap({});
+    setSharedDocs({});
+    setAdditionalInformation('');
+    setPreviousVisaRefusal(false);
+    setPreviousVisaRefusalReason('');
+    setTravellers([
+      {
+        id: `t_${Date.now()}_0`,
+        firstName: '',
+        lastName: '',
+        dob: '',
+        gender: '',
+        nationality: '',
+        email: '',
+        phone: '',
+        passportNumber: '',
+        issueDate: '',
+        expiryDate: '',
+        placeOfIssue: '',
+        docs: {}
+      }
+    ]);
+    setCurrentStep('name');
+  };
 
   // Scroll to top on step or submission change
   useEffect(() => {
@@ -294,6 +1014,13 @@ export default function VisaApplicationPage() {
         else id = `doc_${idx}_${docName.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
       }
 
+      const rawScope = String(doc?.scope || '').trim().toUpperCase();
+      const isShared = Boolean(doc?.shared === true || rawScope === 'APPLICATION' || rawScope === 'SHARED' || rawScope === 'SHARED_APPLICATION');
+      const conditionalOn = typeof doc === 'object' && doc !== null ? String(doc.conditionalOn || doc.condition || '').trim() : '';
+      const isConditionallyActive = !conditionalOn ||
+        (conditionalOn.toLowerCase() === 'previousvisarefusal' ? Boolean(previousVisaRefusal) : true);
+      const maxSizeMb = Number(doc?.maxSize || doc?.maxFileSize || 15);
+
       const title = (typeof doc === 'object' && (doc?.title || doc?.name)) ? (doc.title || doc.name) : docName;
       const acceptedFormats = Array.isArray(doc?.acceptedFormats) && doc.acceptedFormats.length > 0
         ? doc.acceptedFormats.map((f) => String(f).toUpperCase())
@@ -305,7 +1032,7 @@ export default function VisaApplicationPage() {
 
       const subtitle = (typeof doc === 'object' && (doc?.subtitle || doc?.description))
         ? (doc.subtitle || doc.description)
-        : `${formatsLabel} (Max 5 MB)`;
+        : `${formatsLabel} (Max ${maxSizeMb} MB)`;
       const guidance = (typeof doc === 'object' && (doc?.guidance || doc?.detail || doc?.description))
         ? (doc.guidance || doc.detail || doc.description)
         : (
@@ -326,12 +1053,21 @@ export default function VisaApplicationPage() {
         errorMsg,
         acceptedFormats,
         formatsLabel,
-        required: isReq,
-        isRequired: isReq,
+        maxSizeMb,
+        isShared,
+        conditionalOn,
+        isConditionallyActive,
+        required: isReq && isConditionallyActive,
+        isRequired: isReq && isConditionallyActive,
         isPhoto,
         isPassport
       };
     });
+  }, [destination, previousVisaRefusal]);
+
+  const isPhotoMandatory = React.useMemo(() => {
+    if (!destination) return true;
+    return destination.passportPhotoRequired !== false && destination.photoRequirements?.required !== false;
   }, [destination]);
 
   // Loading State Guard
@@ -382,23 +1118,35 @@ export default function VisaApplicationPage() {
     flagEmoji = '🌍',
     visaType = 'E-Visa',
     stayPeriod = '60 Days',
-    guaranteedDate = '24 Sep 2026, 4:00 PM'
+    guaranteedDate = destination?.processingTime || 'Within embassy processing window'
   } = destination || {};
 
   const visaBackLink = countryParam && visaParam
     ? `/visa/${countryParam}/${visaParam}`
     : (countryParam ? `/visa/${countryParam}` : `/visa/${destination.id}`);
 
-  // Strictly database-driven fee calculation: missing -> 0
-  const embassyFeePerPerson = destination?.governmentFee !== undefined && destination?.governmentFee !== null && !isNaN(Number(destination.governmentFee))
-    ? Number(destination.governmentFee)
-    : 0;
-  const serviceFeePerPerson = destination?.serviceFee !== undefined && destination?.serviceFee !== null && !isNaN(Number(destination.serviceFee))
-    ? Number(destination.serviceFee)
-    : 0;
-  const totalEmbassyFee = embassyFeePerPerson * travellers.length;
-  const totalServiceFee = serviceFeePerPerson * travellers.length;
+  // Authoritative pricing display: uses resumed frozen snapshot if present, otherwise current visa fees
+  const hasAuthoritativePricing =
+    resumedPricingSnapshot ||
+    (destination?.governmentFee !== undefined && destination?.governmentFee !== null && !isNaN(Number(destination.governmentFee)));
+  const embassyFeePerPerson = resumedPricingSnapshot
+    ? Number(resumedPricingSnapshot.governmentFee || 0)
+    : (destination?.governmentFee !== undefined && destination?.governmentFee !== null && !isNaN(Number(destination.governmentFee))
+        ? Number(destination.governmentFee)
+        : 0);
+  const serviceFeePerPerson = resumedPricingSnapshot
+    ? Number(resumedPricingSnapshot.serviceFee || 0)
+    : (destination?.serviceFee !== undefined && destination?.serviceFee !== null && !isNaN(Number(destination.serviceFee))
+        ? Number(destination.serviceFee)
+        : 0);
+  const totalEmbassyFee = resumedPricingSnapshot?.totalGovernmentFee !== undefined
+    ? Number(resumedPricingSnapshot.totalGovernmentFee)
+    : Math.round(embassyFeePerPerson * travellers.length);
+  const totalServiceFee = resumedPricingSnapshot?.totalServiceFee !== undefined
+    ? Number(resumedPricingSnapshot.totalServiceFee)
+    : Math.round(serviceFeePerPerson * travellers.length);
   const totalFee = totalEmbassyFee + totalServiceFee;
+  const isZeroEmbassyFee = Boolean(hasAuthoritativePricing && totalEmbassyFee === 0);
 
   const effectiveActiveId = travellers.some((t) => t.id === activeTravellerId)
     ? activeTravellerId
@@ -419,16 +1167,30 @@ export default function VisaApplicationPage() {
     }
 
     if (field === 'lastName') {
+      if (!val) return null;
       const check = validateLastName(val);
       if (!check.isValid) return check.error;
       return null;
     }
 
+    if (field === 'gender') {
+      if (!val) return 'Gender is required';
+      return null;
+    }
+
+    if (field === 'nationality') {
+      if (!val) return 'Nationality is required';
+      return null;
+    }
+
     if (field === 'dob') {
       if (!val) return 'Please enter your date of birth';
-      const d = new Date(val);
-      if (isNaN(d.getTime())) return 'Please enter your date of birth';
-      if (d >= new Date()) return 'Date of birth must be in the past';
+      const dobCheck = validateDateOfBirth(val);
+      if (!dobCheck.isValid) return dobCheck.error;
+      if (destination?.minimumAge != null || destination?.maximumAge != null) {
+        const ageCheck = validateAgeEligibility(val, destination.minimumAge, destination.maximumAge);
+        if (!ageCheck.isValid) return ageCheck.error;
+      }
       return null;
     }
 
@@ -449,11 +1211,12 @@ export default function VisaApplicationPage() {
     }
 
     if (field === 'passportNumber') {
-      if (!val) return 'Passport number is required';
-      const clean = val.replace(/[\s-]/g, '').toUpperCase();
-      if (clean.length < 6 || clean.length > 12) return 'Passport number must be 6 to 12 characters';
-      if (!/^[A-Z0-9]+$/.test(clean)) return 'Passport number must contain only letters and numbers';
-      if (!/\d/.test(clean)) return 'Passport number must contain at least one number';
+      const passCheck = validatePassportNumberByNationality(val, t.nationality);
+      if (!passCheck.isValid) return passCheck.error;
+      const dupMatch = findDuplicatePassportTraveller(travellers, t.id, val);
+      if (dupMatch) {
+        return `Passport number matches Traveller ${dupMatch.index + 1}. Each traveller needs a unique passport.`;
+      }
       return null;
     }
 
@@ -465,8 +1228,8 @@ export default function VisaApplicationPage() {
 
     if (field === 'issueDate') {
       if (!val) return 'Passport issue date is required';
-      const d = new Date(val);
-      if (d > new Date()) return 'Issue date cannot be in the future';
+      const issueCheck = validatePassportIssueDate(val, t.dob || null);
+      if (!issueCheck.isValid) return issueCheck.error;
       if (t.expiryDate) {
         const dateCheck = validatePassportDates(val, t.expiryDate);
         if (!dateCheck.isValid) return dateCheck.error;
@@ -476,8 +1239,12 @@ export default function VisaApplicationPage() {
 
     if (field === 'expiryDate') {
       if (!val) return 'Passport expiry date is required';
-      const d = new Date(val);
-      if (d <= new Date()) return 'Passport is expired. Must be currently valid';
+      const reqMonths = Number(destination?.passportValidityRequiredMonths) > 0
+        ? Number(destination.passportValidityRequiredMonths)
+        : 0;
+      const expCheck = validateMinimumPassportValidity(val, null, reqMonths);
+      if (expCheck.isExpired) return expCheck.warning;
+      if (!expCheck.isValid && reqMonths > 0) return expCheck.warning;
       if (t.issueDate) {
         const dateCheck = validatePassportDates(t.issueDate, val);
         if (!dateCheck.isValid) return dateCheck.error;
@@ -490,13 +1257,25 @@ export default function VisaApplicationPage() {
 
   const isFieldValid = (t, field, isPrimary = false) => {
     const error = getFieldError(t, field, isPrimary);
+    if (error) return false;
+    if (field === 'lastName') return true;
     const val = (t[field] || '').trim();
-    return val.length > 0 && !error;
+    return val.length > 0;
   };
 
   // Section-level checks
+  const hasValidPassportPhoto = (t) => {
+    const photoDoc = t?.docs?.passport_photo || t?.docs?.photo || t?.docs?.photograph;
+    if (!photoDoc || photoDoc.error) return false;
+    if (!photoDoc.storageKey && !photoDoc.documentId) return false;
+    const valRes = photoDoc.validationResult;
+    if (valRes && (valRes.status === 'INVALID' || valRes.canContinue === false)) return false;
+    return true;
+  };
+
   const getPersonalInfoStatus = (t, isPrimary = false) => {
-    const fields = ['firstName', 'lastName', 'dob'];
+    const fields = ['firstName', 'dob', 'gender', 'nationality'];
+    if ((t.lastName || '').trim()) fields.push('lastName');
     if (isPrimary) fields.push('email', 'phone');
     const validCount = fields.filter((f) => isFieldValid(t, f, isPrimary)).length;
     return {
@@ -516,9 +1295,21 @@ export default function VisaApplicationPage() {
     };
   };
 
+  const isTravellerComplete = (t, isPrimary = false) => {
+    return (
+      getPersonalInfoStatus(t, isPrimary).completed &&
+      getPassportInfoStatus(t).completed &&
+      (!isPhotoMandatory || hasValidPassportPhoto(t))
+    );
+  };
+
   // Helper to resolve the matching uploaded document object for a given requirement definition
   const getDocForRequirement = (traveller, docDef) => {
-    if (!traveller?.docs || !docDef) return null;
+    if (!docDef) return null;
+    if (docDef.isShared) {
+      return sharedDocs[docDef.id] || null;
+    }
+    if (!traveller?.docs) return null;
     const docs = traveller.docs;
 
     // 1. Direct match by exact ID
@@ -553,25 +1344,26 @@ export default function VisaApplicationPage() {
   };
 
   const getDocsStatus = (t) => {
-    if (!requiredDocs || requiredDocs.length === 0) {
+    const activeDocs = (requiredDocs || []).filter((d) => d.isConditionallyActive !== false);
+    if (activeDocs.length === 0) {
       return { completed: true, count: 0, total: 0, missingMandatoryDocs: [] };
     }
     if (!t?.docs) {
-      const missingMandatoryDocs = requiredDocs.filter((d) => d.required !== false);
+      const missingMandatoryDocs = activeDocs.filter((d) => d.required !== false && !(d.isShared && sharedDocs[d.id] && !sharedDocs[d.id].error));
       return {
         completed: missingMandatoryDocs.length === 0,
-        count: 0,
-        total: requiredDocs.length,
+        count: activeDocs.filter((d) => d.isShared && sharedDocs[d.id] && !sharedDocs[d.id].error).length,
+        total: activeDocs.length,
         missingMandatoryDocs
       };
     }
 
-    const uploadedDocs = requiredDocs.filter((d) => {
+    const uploadedDocs = activeDocs.filter((d) => {
       const docData = getDocForRequirement(t, d);
       return docData && !docData.error;
     });
 
-    const missingMandatoryDocs = requiredDocs.filter((d) => {
+    const missingMandatoryDocs = activeDocs.filter((d) => {
       if (d.required === false) return false;
       const docData = getDocForRequirement(t, d);
       return !docData || docData.error;
@@ -580,7 +1372,7 @@ export default function VisaApplicationPage() {
     return {
       completed: missingMandatoryDocs.length === 0,
       count: uploadedDocs.length,
-      total: requiredDocs.length,
+      total: activeDocs.length,
       missingMandatoryDocs
     };
   };
@@ -588,7 +1380,7 @@ export default function VisaApplicationPage() {
   const getTravellerErrorsCount = (t, isPrimary = false, step = 'travellers') => {
     let errCount = 0;
     if (step === 'travellers') {
-      const pFields = ['firstName', 'lastName', 'dob'];
+      const pFields = ['firstName', 'lastName', 'dob', 'gender', 'nationality'];
       if (isPrimary) pFields.push('email', 'phone');
       pFields.forEach((f) => {
         if (!isFieldValid(t, f, isPrimary)) errCount++;
@@ -598,6 +1390,10 @@ export default function VisaApplicationPage() {
       passFields.forEach((f) => {
         if (!isFieldValid(t, f, false)) errCount++;
       });
+
+      if (isPhotoMandatory && !hasValidPassportPhoto(t)) {
+        errCount++;
+      }
     }
 
     if (step === 'documents') {
@@ -628,7 +1424,7 @@ export default function VisaApplicationPage() {
 
     travellers.forEach((t, i) => {
       const isPrimary = i === 0;
-      const pFields = ['firstName', 'lastName', 'dob'];
+      const pFields = ['firstName', 'lastName', 'dob', 'gender', 'nationality'];
       if (isPrimary) pFields.push('email', 'phone');
       pFields.forEach((f) => {
         totalPoints++;
@@ -662,11 +1458,101 @@ export default function VisaApplicationPage() {
   );
 
   // ------------------------------------------------------------------
-  // PASSPORT-FIRST OCR INTERACTION HANDLERS
+  // PASSPORT-FIRST OCR INTERACTION HANDLERS (Per-Traveller Isolated)
   // ------------------------------------------------------------------
-  // ------------------------------------------------------------------
-  // PASSPORT-FIRST OCR INTERACTION HANDLERS (Two-Stage Flow)
-  // ------------------------------------------------------------------
+  const validatePassportReviewFields = (data, targetId) => {
+    const errors = {};
+    const nameCheck = validateFullName(data.fullName);
+    if (!nameCheck.isValid) {
+      errors.fullName = nameCheck.error;
+    }
+
+    if (!data.dateOfBirth) {
+      errors.dateOfBirth = 'Date of birth is required';
+    } else {
+      const dobCheck = validateDateOfBirth(data.dateOfBirth);
+      if (!dobCheck.isValid) {
+        errors.dateOfBirth = dobCheck.error;
+      } else {
+        const ageCheck = validateAgeEligibility(
+          data.dateOfBirth,
+          destination?.minimumAge,
+          destination?.maximumAge
+        );
+        if (!ageCheck.isValid) {
+          errors.dateOfBirth = ageCheck.error;
+          errors.ageRule = ageCheck.error;
+        }
+      }
+    }
+
+    if (!String(data.gender || '').trim()) {
+      errors.gender = 'Gender is required';
+    }
+
+    if (!String(data.nationality || '').trim()) {
+      errors.nationality = 'Nationality is required';
+    }
+
+    if (String(data.fatherName || '').trim()) {
+      const fatherCheck = validateOptionalName(data.fatherName, "Father's / Guardian's name");
+      if (!fatherCheck.isValid) errors.fatherName = fatherCheck.error;
+    }
+
+    if (String(data.motherName || '').trim()) {
+      const motherCheck = validateOptionalName(data.motherName, "Mother's name");
+      if (!motherCheck.isValid) errors.motherName = motherCheck.error;
+    }
+
+    const passCheck = validatePassportNumberByNationality(data.passportNumber, data.nationality);
+    if (!passCheck.isValid) {
+      errors.passportNumber = passCheck.error;
+    } else {
+      const dupMatch = findDuplicatePassportTraveller(travellersRef.current, targetId, data.passportNumber);
+      if (dupMatch) {
+        errors.passportNumber = `Passport number matches Traveller ${dupMatch.index + 1}. Each traveller needs a unique passport.`;
+      }
+    }
+
+    if (!data.issueDate) {
+      errors.issueDate = 'Passport issue date is required';
+    } else {
+      const issueCheck = validatePassportIssueDate(data.issueDate, data.dateOfBirth || null);
+      if (!issueCheck.isValid) {
+        errors.issueDate = issueCheck.error;
+      }
+    }
+
+    if (!data.expiryDate) {
+      errors.expiryDate = 'Passport expiry date is required';
+    } else {
+      const reqMonths = Number(destination?.passportValidityRequiredMonths) > 0
+        ? Number(destination.passportValidityRequiredMonths)
+        : 0;
+      const expCheck = validateMinimumPassportValidity(data.expiryDate, null, reqMonths);
+      if (expCheck.isExpired) {
+        errors.expiryDate = expCheck.warning;
+      } else if (!expCheck.isValid && reqMonths > 0) {
+        errors.expiryDate = expCheck.warning;
+      }
+    }
+
+    if (data.issueDate && data.expiryDate) {
+      const dateCheck = validatePassportDates(data.issueDate, data.expiryDate);
+      if (!dateCheck.isValid) {
+        errors.dateRule = dateCheck.error;
+      }
+    }
+
+    if (!String(data.placeOfIssue || '').trim()) {
+      errors.placeOfIssue = 'Place of issue is required';
+    } else if (String(data.placeOfIssue).trim().length < 2) {
+      errors.placeOfIssue = 'Enter at least 2 characters';
+    }
+
+    return errors;
+  };
+
   const handleNameContinue = () => {
     const check = validateName(applicantFullName);
     if (!check.isValid) {
@@ -675,78 +1561,157 @@ export default function VisaApplicationPage() {
     }
     setApplicantFullName(check.normalized);
     setNameStepError('');
+    const firstId = travellersRef.current[0]?.id;
+    if (firstId) {
+      setOcrTargetTravellerId(firstId);
+      setActiveTravellerId(firstId);
+    }
     setCurrentStep('passport_upload');
   };
 
-  // STAGE 1: FRONT / PHOTO PAGE UPLOAD
+  // STAGE 1: FRONT / PHOTO PAGE UPLOAD (Isolated to targetId)
   const handlePassportFrontUpload = async (file) => {
-    if (!file) return;
+    const targetId = activeOcrTargetRef.current || effectiveOcrTargetId || travellersRef.current[0]?.id;
+    if (!file || !targetId || ocrInFlightRef.current) return;
+
     const isSupported =
       ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(file.type) ||
       /\.(jpe?g|png|webp|pdf)$/i.test(file.name);
     if (!isSupported) {
-      alert('Please upload your passport in PDF, JPG, JPEG, PNG, or WEBP format.');
+      updateTravellerOcrState(targetId, {
+        passportUploadError: {
+          type: 'format',
+          message: 'Please upload your passport in PDF, JPG, JPEG, PNG, or WEBP format.'
+        }
+      });
       return;
     }
 
-    setPassportUploadError(null);
-    setPassportFile(file);
-    const previewUrl = URL.createObjectURL(file);
-    setPassportPreviewUrl(previewUrl);
-    setCurrentStep('passport_processing');
-    setIsProcessingPassport(true);
-    setFrontDetectedSuccess(false);
+    ocrInFlightRef.current = true;
+    const runId = ++ocrRunIdRef.current;
 
-    // Initial stage states
-    setOcrStages([
-      { id: 'image_checked', label: 'Image quality checked', status: 'completed' },
-      { id: 'passport_detected', label: 'Passport detected', status: 'in_progress' },
-      { id: 'mrz_detected', label: 'Document format verified', status: 'pending' },
-      { id: 'extracting_details', label: 'Extracting details', status: 'pending' },
-      { id: 'verifying_details', label: 'Verifying information', status: 'pending' }
-    ]);
+    const urlBucket = ocrObjectUrlsRef.current[targetId] || {};
+    if (urlBucket.front) {
+      try { URL.revokeObjectURL(urlBucket.front); } catch { /* ignore */ }
+    }
+    if (urlBucket.back) {
+      try { URL.revokeObjectURL(urlBucket.back); } catch { /* ignore */ }
+    }
+    const previewUrl = URL.createObjectURL(file);
+    ocrObjectUrlsRef.current[targetId] = { ...urlBucket, front: previewUrl, back: '' };
+
+    const targetIndex = travellersRef.current.findIndex((t) => t.id === targetId);
+    const seedFullName = targetIndex === 0 && !travellerOcrMap[targetId]?.passportFile ? applicantFullName : '';
+    const seedParts = String(seedFullName || '').trim().split(/\s+/).filter(Boolean);
+    const previousStorageKey = travellerOcrMap[targetId]?.ocrUploadedDoc?.storageKey || '';
+
+    // Reset stale extracted fields for this traveller before running new OCR
+    updateTravellerOcrState(targetId, {
+      passportUploadError: null,
+      passportBackUploadError: null,
+      passportFile: file,
+      passportPreviewUrl: previewUrl,
+      passportBackFile: null,
+      passportBackPreviewUrl: '',
+      ocrBackUploadedDoc: null,
+      isProcessingPassport: true,
+      frontDetectedSuccess: false,
+      consistencyMismatches: [],
+      isOcrNameAuthoritative: false,
+      ocrEditedFields: {},
+      ocrFieldStatus: {},
+      ocrReviewErrors: {},
+      ocrBlurredFields: {},
+      ocrExtractedData: {
+        ...createEmptyTravellerOcrState().ocrExtractedData,
+        fullName: seedFullName,
+        firstName: seedParts[0] || '',
+        lastName: seedParts.slice(1).join(' ') || ''
+      },
+      ocrStages: [
+        { id: 'image_checked', label: 'Image quality checked', status: 'completed' },
+        { id: 'passport_detected', label: 'Passport detected', status: 'in_progress' },
+        { id: 'mrz_detected', label: 'Document format verified', status: 'pending' },
+        { id: 'extracting_details', label: 'Extracting details', status: 'pending' },
+        { id: 'verifying_details', label: 'Verifying information', status: 'pending' }
+      ]
+    });
+    setCurrentStep('passport_processing');
 
     const flow = determinePassportUploadFlow(file);
 
     try {
       const [result] = await Promise.all([
         applicationService.processPassportOcr(file, {
-          fullName: applicantFullName,
+          fullName: targetIndex === 0 ? applicantFullName : '',
           pageType: 'front',
-          previousStorageKey: ocrUploadedDoc?.storageKey || ''
+          previousStorageKey,
+          checkoutSessionId
         }),
-        new Promise((resolve) => setTimeout(resolve, 800))
+        new Promise((resolve) => setTimeout(resolve, 600))
       ]);
 
-      if (result?.stages) {
-        setOcrStages(result.stages);
-      } else {
-        setOcrStages((prev) => prev.map((s) => ({ ...s, status: 'completed' })));
+      // Ignore stale OCR result if user switched traveller, skipped, or started a newer scan
+      if (ocrRunIdRef.current !== runId || activeOcrTargetRef.current !== targetId) {
+        if (result?.uploadedDocument) {
+          updateTravellerOcrState(targetId, (cur) => ({
+            ...cur,
+            ocrUploadedDoc: cur.ocrUploadedDoc || result.uploadedDocument
+          }));
+        }
+        return;
       }
 
-      // Check wrong page or image quality failure
-      if (result?.wrongPage) {
-        setIsProcessingPassport(false);
-        setPassportUploadError({
-          type: 'wrong_page',
-          message: result.message || (flow === 'pdf' ? "We couldn't read this PDF. Please upload a clearer passport scan." : "We couldn't identify a passport page in this image.")
+      if (result?.uploadFailed) {
+        ocrInFlightRef.current = false;
+        updateTravellerOcrState(targetId, {
+          isProcessingPassport: false,
+          passportUploadError: {
+            type: 'upload_failed',
+            message: result.errorMessage || 'Failed to upload passport scan. Please retry or enter details manually.'
+          }
         });
         setCurrentStep('passport_upload');
         return;
       }
 
-      if (result?.qualityFailed) {
-        setIsProcessingPassport(false);
-        setPassportUploadError({
-          type: 'quality',
-          message: result.message || (flow === 'pdf' ? "We couldn't read this PDF. Please upload a clearer passport scan." : 'Image quality is too low to reliably read this passport.')
-        });
-        setCurrentStep('passport_upload');
+      if (result?.ocrUnavailable || result?.manualEntryRequired) {
+        ocrInFlightRef.current = false;
+        updateTravellerOcrState(targetId, (cur) => ({
+          ...cur,
+          uploadedDocument: undefined,
+          ocrUploadedDoc: result?.uploadedDocument || cur.ocrUploadedDoc,
+          isProcessingPassport: false,
+          frontDetectedSuccess: false,
+          passportUploadError: {
+            type: 'ocr_unavailable',
+            message: result.message || 'Automatic passport scanning is temporarily unavailable. Your passport scan is saved—please enter details manually.'
+          },
+          ocrStages: result?.stages || cur.ocrStages.map((s) => ({ ...s, status: 'completed' }))
+        }));
+        handleSkipToManualDetails({ keepUploadNotice: true, targetId });
         return;
       }
 
-      if (result?.uploadedDocument) {
-        setOcrUploadedDoc(result.uploadedDocument);
+      if (result?.wrongPage || result?.qualityFailed) {
+        ocrInFlightRef.current = false;
+        updateTravellerOcrState(targetId, (cur) => ({
+          ...cur,
+          ocrUploadedDoc: result?.uploadedDocument || cur.ocrUploadedDoc,
+          isProcessingPassport: false,
+          passportUploadError: {
+            type: result.wrongPage ? 'wrong_page' : 'quality',
+            message: result.message || (
+              flow === 'pdf'
+                ? "We couldn't read this PDF. Please upload a clearer passport scan."
+                : result.wrongPage
+                  ? "We couldn't identify a passport page in this image."
+                  : 'Image quality is too low to reliably read this passport.'
+            )
+          }
+        }));
+        setCurrentStep('passport_upload');
+        return;
       }
 
       const extracted = result?.extractedData || {};
@@ -754,397 +1719,678 @@ export default function VisaApplicationPage() {
       const ocrFullName = (extracted.fullName || '').trim();
       const hasValidOcrName = ocrFullName.length >= 2;
 
-      if (hasValidOcrName) {
-        setIsOcrNameAuthoritative(true);
+      if (hasValidOcrName && targetIndex === 0) {
         setApplicantFullName(ocrFullName);
       }
 
-      setOcrExtractedData((prev) => ({
-        ...prev,
-        fullName: hasValidOcrName ? ocrFullName : (prev.fullName || applicantFullName || ''),
-        firstName: (hasValidOcrName && extracted.firstName) ? extracted.firstName : (extracted.firstName || (applicantFullName ? applicantFullName.split(' ')[0] : prev.firstName || '')),
-        lastName: (hasValidOcrName && extracted.lastName !== undefined) ? extracted.lastName : (extracted.lastName || (applicantFullName ? applicantFullName.split(' ').slice(1).join(' ') : prev.lastName || '')),
-        passportNumber: extracted.passportNumber || prev.passportNumber || '',
-        dateOfBirth: extracted.dateOfBirth || prev.dateOfBirth || '',
-        nationality: extracted.nationality || prev.nationality || 'Indian',
-        gender: extracted.gender || prev.gender || 'Male',
-        issueDate: formatDateToISO(extracted.issueDate || extracted.passportIssuedOn) || extracted.issueDate || extracted.passportIssuedOn || prev.issueDate || '',
-        expiryDate: formatDateToISO(extracted.expiryDate) || extracted.expiryDate || prev.expiryDate || '',
-        placeOfIssue: extracted.placeOfIssue || prev.placeOfIssue || '',
-        fatherName: extracted.fatherName || prev.fatherName || '',
-        motherName: extracted.motherName || prev.motherName || '',
-        spouseName: extracted.spouseName || prev.spouseName || '',
-        address: extracted.address || prev.address || '',
-        fileNumber: extracted.fileNumber || prev.fileNumber || ''
-      }));
+      updateTravellerOcrState(targetId, (cur) => {
+        const nextFull = hasValidOcrName ? ocrFullName : (cur.ocrExtractedData.fullName || seedFullName || '');
+        const fallbackParts = String(nextFull || '').trim().split(/\s+/).filter(Boolean);
+        return {
+          ...cur,
+          ocrStages: result?.stages || cur.ocrStages.map((s) => ({ ...s, status: 'completed' })),
+          ocrUploadedDoc: result?.uploadedDocument || cur.ocrUploadedDoc,
+          isOcrNameAuthoritative: hasValidOcrName,
+          ocrEditedFields: {},
+          frontDetectedSuccess: true,
+          ocrExtractedData: {
+            fullName: nextFull,
+            firstName: (hasValidOcrName && extracted.firstName) ? extracted.firstName : (extracted.firstName || fallbackParts[0] || ''),
+            lastName: (hasValidOcrName && extracted.lastName !== undefined) ? extracted.lastName : (extracted.lastName ?? (fallbackParts.slice(1).join(' ') || '')),
+            passportNumber: extracted.passportNumber || '',
+            dateOfBirth: formatDateToISO(extracted.dateOfBirth) || extracted.dateOfBirth || '',
+            nationality: extracted.nationality || '',
+            gender: extracted.gender || '',
+            issueDate: formatDateToISO(extracted.issueDate || extracted.passportIssuedOn) || extracted.issueDate || extracted.passportIssuedOn || '',
+            expiryDate: formatDateToISO(extracted.expiryDate) || extracted.expiryDate || '',
+            placeOfIssue: extracted.placeOfIssue || '',
+            fatherName: extracted.fatherName || '',
+            motherName: extracted.motherName || '',
+            spouseName: extracted.spouseName || '',
+            address: extracted.address || '',
+            fileNumber: extracted.fileNumber || ''
+          },
+          ocrFieldStatus: {
+            ...statusMap,
+            issueDate: statusMap.issueDate || statusMap.passportIssuedOn
+          }
+        };
+      });
 
-      setOcrFieldStatus((prev) => ({
-        ...prev,
-        ...statusMap,
-        issueDate: statusMap.issueDate || statusMap.passportIssuedOn || prev.issueDate
-      }));
-      setFrontDetectedSuccess(true);
-
-      // Determine next step based on upload format (PDF -> review directly; Images -> flip passport)
       const nextStep = getNextPassportStep({ flow, ocrSuccess: true });
       setTimeout(() => {
-        setIsProcessingPassport(false);
+        if (ocrRunIdRef.current !== runId || activeOcrTargetRef.current !== targetId) return;
+        ocrInFlightRef.current = false;
+        updateTravellerOcrState(targetId, { isProcessingPassport: false, savedStep: nextStep });
         setCurrentStep(nextStep);
-      }, 1000);
+      }, 600);
     } catch (err) {
+      if (ocrRunIdRef.current !== runId || activeOcrTargetRef.current !== targetId) return;
       console.warn('OCR front processing notice:', err);
-      const fallbackStep = getNextPassportStep({ flow, ocrSuccess: false });
-      setIsProcessingPassport(false);
-      setCurrentStep(fallbackStep);
+      ocrInFlightRef.current = false;
+      updateTravellerOcrState(targetId, {
+        isProcessingPassport: false,
+        passportUploadError: {
+          type: 'error',
+          message: err?.message || 'Unable to process passport scan right now. Please retry or enter details manually.'
+        }
+      });
+      setCurrentStep('passport_upload');
     }
   };
 
-  // STAGE 2: BACK / SECOND PAGE UPLOAD
+  // STAGE 2: BACK / SECOND PAGE UPLOAD (Isolated to targetId)
   const handlePassportBackUpload = async (file) => {
-    if (!file) return;
+    const targetId = activeOcrTargetRef.current || effectiveOcrTargetId || travellersRef.current[0]?.id;
+    if (!file || !targetId || ocrInFlightRef.current) return;
+
     const isSupported =
       ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(file.type) ||
       /\.(jpe?g|png|webp|pdf)$/i.test(file.name);
     if (!isSupported) {
-      alert('Please upload your passport second page in PDF, JPG, JPEG, PNG, or WEBP format.');
+      updateTravellerOcrState(targetId, {
+        passportBackUploadError: {
+          type: 'format',
+          message: 'Please upload your passport second page in PDF, JPG, JPEG, PNG, or WEBP format.'
+        }
+      });
       return;
     }
 
-    setPassportBackUploadError(null);
-    setPassportBackFile(file);
+    ocrInFlightRef.current = true;
+    const runId = ++ocrRunIdRef.current;
+
+    const urlBucket = ocrObjectUrlsRef.current[targetId] || {};
+    if (urlBucket.back) {
+      try { URL.revokeObjectURL(urlBucket.back); } catch { /* ignore */ }
+    }
     const previewUrl = URL.createObjectURL(file);
-    setPassportBackPreviewUrl(previewUrl);
+    ocrObjectUrlsRef.current[targetId] = { ...urlBucket, back: previewUrl };
+
+    const curSnapshot = travellerOcrMap[targetId] || createEmptyTravellerOcrState();
+    const previousStorageKey = curSnapshot.ocrBackUploadedDoc?.storageKey || '';
+
+    // Clear stale back-extracted metadata before applying new back scan
+    updateTravellerOcrState(targetId, (cur) => ({
+      ...cur,
+      passportBackUploadError: null,
+      passportBackFile: file,
+      passportBackPreviewUrl: previewUrl,
+      isProcessingPassport: true,
+      consistencyMismatches: [],
+      ocrExtractedData: {
+        ...cur.ocrExtractedData,
+        fatherName: '',
+        motherName: '',
+        spouseName: '',
+        address: '',
+        fileNumber: ''
+      }
+    }));
     setCurrentStep('passport_back_processing');
-    setIsProcessingPassport(true);
 
     try {
       const [result] = await Promise.all([
         applicationService.processPassportOcr(file, {
           pageType: 'back',
-          frontExtractedData: ocrExtractedData,
-          previousStorageKey: ocrBackUploadedDoc?.storageKey || ''
+          frontExtractedData: curSnapshot.ocrExtractedData,
+          previousStorageKey,
+          checkoutSessionId
         }),
-        new Promise((resolve) => setTimeout(resolve, 800))
+        new Promise((resolve) => setTimeout(resolve, 600))
       ]);
 
-      const stagedDoc = result?.uploadedDocument || {
-        documentId: `doc_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-        name: 'Passport Back Page',
-        originalFilename: file.name,
-        fileSize: file.size,
-        mimeType: file.type || 'image/jpeg'
-      };
-      setOcrBackUploadedDoc(stagedDoc);
+      if (ocrRunIdRef.current !== runId || activeOcrTargetRef.current !== targetId) {
+        if (result?.uploadedDocument) {
+          updateTravellerOcrState(targetId, (cur) => ({
+            ...cur,
+            ocrBackUploadedDoc: cur.ocrBackUploadedDoc || result.uploadedDocument
+          }));
+        }
+        return;
+      }
+
+      if (result?.uploadFailed) {
+        ocrInFlightRef.current = false;
+        updateTravellerOcrState(targetId, {
+          isProcessingPassport: false,
+          passportBackUploadError: {
+            type: 'upload_failed',
+            message: result.errorMessage || 'Failed to upload back page scan. Please retry or enter details manually.'
+          }
+        });
+        setCurrentStep('passport_back_upload');
+        return;
+      }
+
+      if (result?.ocrUnavailable || result?.manualEntryRequired) {
+        ocrInFlightRef.current = false;
+        updateTravellerOcrState(targetId, (cur) => ({
+          ...cur,
+          ocrBackUploadedDoc: result?.uploadedDocument || cur.ocrBackUploadedDoc,
+          isProcessingPassport: false,
+          passportBackUploadError: {
+            type: 'ocr_unavailable',
+            message: result.message || 'Automatic passport scanning is temporarily unavailable. Your scan is saved—please review and enter details manually.'
+          }
+        }));
+        setCurrentStep('passport_review');
+        return;
+      }
+
+      if (result?.wrongPage || result?.qualityFailed) {
+        ocrInFlightRef.current = false;
+        updateTravellerOcrState(targetId, (cur) => ({
+          ...cur,
+          ocrBackUploadedDoc: result?.uploadedDocument || cur.ocrBackUploadedDoc,
+          isProcessingPassport: false,
+          passportBackUploadError: {
+            type: result.wrongPage ? 'wrong_page' : 'quality',
+            message: result.message || 'We could not clearly read this back page image. You can upload another scan or enter details manually.'
+          }
+        }));
+        setCurrentStep('passport_back_upload');
+        return;
+      }
 
       const backExtracted = result?.extractedData || {};
       const merged = result?.mergedData || {};
       const statusMap = result?.fieldStatus || {};
 
-      setOcrExtractedData((prev) => {
-        const rawIssue = merged.issueDate || merged.passportIssuedOn || prev.issueDate || prev.passportIssuedOn || '';
+      updateTravellerOcrState(targetId, (cur) => {
+        const prevData = cur.ocrExtractedData || createEmptyTravellerOcrState().ocrExtractedData;
+        const rawIssue = merged.issueDate || merged.passportIssuedOn || prevData.issueDate || prevData.passportIssuedOn || '';
         return {
-          ...prev,
-          ...merged,
-          issueDate: formatDateToISO(rawIssue) || rawIssue,
-          expiryDate: formatDateToISO(merged.expiryDate) || merged.expiryDate || prev.expiryDate || '',
-          dateOfBirth: merged.dateOfBirth || prev.dateOfBirth || '',
-          passportNumber: merged.passportNumber || prev.passportNumber || '',
-          placeOfIssue: merged.placeOfIssue || prev.placeOfIssue || '',
-          fatherName: backExtracted.fatherName || merged.fatherName || prev.fatherName || '',
-          motherName: backExtracted.motherName || merged.motherName || prev.motherName || '',
-          spouseName: backExtracted.spouseName || merged.spouseName || prev.spouseName || '',
-          address: backExtracted.address || merged.address || prev.address || '',
-          fileNumber: backExtracted.fileNumber || merged.fileNumber || prev.fileNumber || ''
+          ...cur,
+          savedStep: 'passport_review',
+          ocrBackUploadedDoc: result?.uploadedDocument || cur.ocrBackUploadedDoc,
+          ocrExtractedData: {
+            ...prevData,
+            ...merged,
+            nationality: merged.nationality || prevData.nationality || '',
+            gender: merged.gender || prevData.gender || '',
+            issueDate: formatDateToISO(rawIssue) || rawIssue,
+            expiryDate: formatDateToISO(merged.expiryDate) || merged.expiryDate || prevData.expiryDate || '',
+            dateOfBirth: formatDateToISO(merged.dateOfBirth) || merged.dateOfBirth || prevData.dateOfBirth || '',
+            passportNumber: merged.passportNumber || prevData.passportNumber || '',
+            placeOfIssue: merged.placeOfIssue || prevData.placeOfIssue || '',
+            fatherName: backExtracted.fatherName || merged.fatherName || '',
+            motherName: backExtracted.motherName || merged.motherName || '',
+            spouseName: backExtracted.spouseName || merged.spouseName || '',
+            address: backExtracted.address || merged.address || '',
+            fileNumber: backExtracted.fileNumber || merged.fileNumber || ''
+          },
+          ocrFieldStatus: {
+            ...cur.ocrFieldStatus,
+            ...statusMap,
+            issueDate: cur.ocrFieldStatus?.issueDate || statusMap.issueDate || statusMap.passportIssuedOn || 'MEDIUM'
+          },
+          consistencyMismatches: result?.consistency?.mismatches?.length > 0 ? result.consistency.mismatches : []
         };
       });
 
-      setOcrFieldStatus((prev) => ({
-        ...prev,
-        ...statusMap,
-        issueDate: prev.issueDate || statusMap.issueDate || statusMap.passportIssuedOn || 'MEDIUM'
-      }));
-
-      if (result?.consistency?.mismatches?.length > 0) {
-        setConsistencyMismatches(result.consistency.mismatches);
-      } else {
-        setConsistencyMismatches([]);
-      }
-
       setTimeout(() => {
-        setIsProcessingPassport(false);
+        if (ocrRunIdRef.current !== runId || activeOcrTargetRef.current !== targetId) return;
+        ocrInFlightRef.current = false;
+        updateTravellerOcrState(targetId, { isProcessingPassport: false });
         setCurrentStep('passport_review');
-      }, 500);
+      }, 400);
     } catch (err) {
+      if (ocrRunIdRef.current !== runId || activeOcrTargetRef.current !== targetId) return;
       console.warn('OCR back processing notice:', err);
-      const fallbackDoc = {
-        documentId: `doc_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-        name: 'Passport Back Page',
-        originalFilename: file.name,
-        fileSize: file.size,
-        mimeType: file.type || 'image/jpeg'
-      };
-      setOcrBackUploadedDoc(fallbackDoc);
-      setIsProcessingPassport(false);
-      setCurrentStep('passport_review');
+      ocrInFlightRef.current = false;
+      updateTravellerOcrState(targetId, {
+        isProcessingPassport: false,
+        passportBackUploadError: {
+          type: 'error',
+          message: err?.message || 'Unable to process back page scan. Please retry or skip to manual entry.'
+        }
+      });
+      setCurrentStep('passport_back_upload');
     }
   };
 
   const handleSkipBackPage = () => {
-    setIsProcessingPassport(false);
+    const targetId = activeOcrTargetRef.current || effectiveOcrTargetId;
+    ocrRunIdRef.current += 1;
+    ocrInFlightRef.current = false;
+    updateTravellerOcrState(targetId, { isProcessingPassport: false, savedStep: 'passport_review' });
     setCurrentStep('passport_review');
   };
 
-  const handleSkipToManualDetails = () => {
-    setIsProcessingPassport(false);
-    setIsOcrNameAuthoritative(false);
-    setOcrExtractedData((prev) => ({
-      ...prev,
-      fullName: prev.fullName || applicantFullName || '',
-      firstName: prev.firstName || (applicantFullName ? applicantFullName.split(' ')[0] : ''),
-      lastName: prev.lastName || (applicantFullName ? applicantFullName.split(' ').slice(1).join(' ') : '')
-    }));
+  const handleSkipToManualDetails = ({ keepUploadNotice = false, targetId: explicitTargetId } = {}) => {
+    const targetId = explicitTargetId || activeOcrTargetRef.current || effectiveOcrTargetId;
+    const targetIdx = travellersRef.current.findIndex((t) => t.id === targetId);
+    ocrRunIdRef.current += 1;
+    ocrInFlightRef.current = false;
+
+    updateTravellerOcrState(targetId, (cur) => {
+      const seedName = cur.ocrExtractedData?.fullName || (targetIdx === 0 ? applicantFullName : '') || '';
+      const seedParts = seedName.trim().split(/\s+/).filter(Boolean);
+      return {
+        ...cur,
+        isProcessingPassport: false,
+        isOcrNameAuthoritative: false,
+        savedStep: 'passport_review',
+        ...(keepUploadNotice ? {} : { passportUploadError: null, passportBackUploadError: null }),
+        ocrExtractedData: {
+          ...cur.ocrExtractedData,
+          fullName: seedName,
+          firstName: cur.ocrExtractedData?.firstName || seedParts[0] || '',
+          lastName: cur.ocrExtractedData?.lastName || seedParts.slice(1).join(' ') || ''
+        }
+      };
+    });
     setCurrentStep('passport_review');
   };
 
   const handleReviewFieldChange = (field, value) => {
-    setOcrExtractedData((prev) => ({ ...prev, [field]: value }));
-    setOcrReviewErrors((prev) => {
-      const copy = { ...prev };
-      delete copy[field];
-      delete copy.dateRule;
-      delete copy.ageRule;
-      return copy;
+    const targetId = activeOcrTargetRef.current || effectiveOcrTargetId;
+    updateTravellerOcrState(targetId, (cur) => {
+      const nextData = { ...cur.ocrExtractedData, [field]: value };
+      if (field === 'fullName') {
+        const parts = String(value || '').trim().split(/\s+/).filter(Boolean);
+        nextData.firstName = parts[0] || '';
+        nextData.lastName = parts.slice(1).join(' ') || '';
+      }
+
+      const nextErrors = { ...(cur.ocrReviewErrors || {}) };
+      if (cur.ocrBlurredFields?.[field] || nextErrors[field] || nextErrors.dateRule || nextErrors.ageRule) {
+        const recomputed = validatePassportReviewFields(nextData, targetId);
+        if (cur.ocrBlurredFields?.[field] || nextErrors[field]) {
+          if (recomputed[field]) nextErrors[field] = recomputed[field];
+          else delete nextErrors[field];
+        }
+        if (recomputed.dateRule && (nextErrors.dateRule || cur.ocrBlurredFields?.issueDate || cur.ocrBlurredFields?.expiryDate)) {
+          nextErrors.dateRule = recomputed.dateRule;
+        } else {
+          delete nextErrors.dateRule;
+        }
+        if (field === 'dateOfBirth') {
+          if (recomputed.ageRule) nextErrors.ageRule = recomputed.ageRule;
+          else delete nextErrors.ageRule;
+        }
+      }
+
+      return {
+        ...cur,
+        ocrExtractedData: nextData,
+        ocrEditedFields: { ...(cur.ocrEditedFields || {}), [field]: true },
+        ocrReviewErrors: nextErrors
+      };
+    });
+  };
+
+  const handleReviewFieldBlur = (field) => {
+    const targetId = activeOcrTargetRef.current || effectiveOcrTargetId;
+    updateTravellerOcrState(targetId, (cur) => {
+      const nextBlurred = { ...(cur.ocrBlurredFields || {}), [field]: true };
+      const allErrors = validatePassportReviewFields(cur.ocrExtractedData, targetId);
+      const nextErrors = { ...(cur.ocrReviewErrors || {}) };
+      if (allErrors[field]) nextErrors[field] = allErrors[field];
+      else delete nextErrors[field];
+      if (field === 'issueDate' || field === 'expiryDate') {
+        if (allErrors.dateRule) nextErrors.dateRule = allErrors.dateRule;
+        else delete nextErrors.dateRule;
+      }
+      if (field === 'dateOfBirth') {
+        if (allErrors.ageRule) nextErrors.ageRule = allErrors.ageRule;
+        else delete nextErrors.ageRule;
+      }
+      return {
+        ...cur,
+        ocrBlurredFields: nextBlurred,
+        ocrReviewErrors: nextErrors
+      };
     });
   };
 
   const handleConfirmPassportReview = () => {
-    const errors = {};
-    const nameCheck = validateName(ocrExtractedData.fullName);
-    if (!nameCheck.isValid) {
-      errors.fullName = nameCheck.error;
-    }
-    const cleanPass = (ocrExtractedData.passportNumber || '').replace(/[\s-]/g, '').toUpperCase();
-    if (!cleanPass || cleanPass.length < 6 || cleanPass.length > 12 || !/^[A-Z0-9]+$/.test(cleanPass) || !/\d/.test(cleanPass)) {
-      errors.passportNumber = 'Valid passport number (6–12 alphanumeric characters) is required';
-    }
-    if (!ocrExtractedData.dateOfBirth) {
-      errors.dateOfBirth = 'Date of birth is required';
-    } else {
-      const dobCheck = validateDateOfBirth(ocrExtractedData.dateOfBirth);
-      if (!dobCheck.isValid) {
-        errors.dateOfBirth = dobCheck.error;
-      } else {
-        // Age eligibility check against destination visa if configured
-        const ageCheck = validateAgeEligibility(
-          ocrExtractedData.dateOfBirth,
-          destination?.minimumAge,
-          destination?.maximumAge
-        );
-        if (!ageCheck.isValid) {
-          errors.ageRule = ageCheck.error;
-        }
-      }
-    }
-
-    if (!ocrExtractedData.expiryDate) {
-      errors.expiryDate = 'Passport expiry date is required';
-    }
-
-    if (ocrExtractedData.issueDate) {
-      const issueCheck = validatePassportIssueDate(ocrExtractedData.issueDate);
-      if (!issueCheck.isValid) {
-        errors.issueDate = issueCheck.error;
-      }
-    }
-
-    if (ocrExtractedData.issueDate && ocrExtractedData.expiryDate) {
-      const dateCheck = validatePassportDates(ocrExtractedData.issueDate, ocrExtractedData.expiryDate);
-      if (!dateCheck.isValid) {
-        errors.dateRule = dateCheck.error;
-      }
-    }
+    const targetId = activeOcrTargetRef.current || effectiveOcrTargetId;
+    const cur = travellerOcrMap[targetId] || createEmptyTravellerOcrState();
+    const errors = validatePassportReviewFields(cur.ocrExtractedData, targetId);
 
     if (Object.keys(errors).length > 0) {
-      setOcrReviewErrors(errors);
+      updateTravellerOcrState(targetId, {
+        ocrReviewErrors: errors,
+        ocrBlurredFields: {
+          fullName: true,
+          dateOfBirth: true,
+          gender: true,
+          nationality: true,
+          fatherName: true,
+          motherName: true,
+          passportNumber: true,
+          issueDate: true,
+          expiryDate: true,
+          placeOfIssue: true
+        }
+      });
       return;
     }
 
-    // Authoritative passport name is source of truth
-    const authoritativeFullName = (ocrExtractedData.fullName || '').trim();
+    const extracted = cur.ocrExtractedData;
+    const authoritativeFullName = (extracted.fullName || '').trim();
     const parts = authoritativeFullName.split(/\s+/);
-    const firstName = ocrExtractedData.firstName || parts[0] || 'Applicant';
-    const lastName = ocrExtractedData.lastName || parts.slice(1).join(' ') || '';
+    const firstName = extracted.firstName || parts[0] || '';
+    const lastName = extracted.lastName !== undefined ? extracted.lastName : parts.slice(1).join(' ');
 
-    // Synchronize applicantFullName with authoritative passport name
-    if (authoritativeFullName) {
+    const targetIndex = travellersRef.current.findIndex((t) => t.id === targetId);
+    if (targetIndex === 0 && authoritativeFullName) {
       setApplicantFullName(authoritativeFullName);
     }
 
-    // Apply auto-filled data to primary traveller & pre-attach passport document
     setTravellers((prev) =>
-      prev.map((t, idx) => {
-        if (idx === 0) {
-          const docName = passportBackFile
-            ? `${passportFile?.name || 'Passport Front'}, ${passportBackFile.name}`
-            : (passportFile?.name || 'Passport Front Page');
-          const totalSize = (passportFile?.size || 0) + (passportBackFile?.size || 0);
+      prev.map((t) => {
+        if (t.id !== targetId) return t;
+        const docName = cur.passportBackFile
+          ? `${cur.passportFile?.name || 'Passport Front'}, ${cur.passportBackFile.name}`
+          : (cur.passportFile?.name || 'Passport Front Page');
+        const totalSize = (cur.passportFile?.size || 0) + (cur.passportBackFile?.size || 0);
 
-          return {
-            ...t,
-            firstName,
-            lastName,
-            passportNumber: ocrExtractedData.passportNumber.trim(),
-            dob: ocrExtractedData.dateOfBirth,
-            gender: ocrExtractedData.gender || 'Male',
-            nationality: ocrExtractedData.nationality || 'Indian',
-            issueDate: ocrExtractedData.issueDate || '',
-            passportIssuedOn: ocrExtractedData.issueDate || '',
-            expiryDate: ocrExtractedData.expiryDate || '',
-            placeOfIssue: ocrExtractedData.placeOfIssue || t.placeOfIssue || '—',
-            fatherName: ocrExtractedData.fatherName || '',
-            motherName: ocrExtractedData.motherName || '',
-            address: ocrExtractedData.address || '',
-            docs: {
-              ...t.docs,
-              ...(passportFile || passportBackFile
-                ? {
-                    passport: {
-                      name: docName,
-                      size: formatFileSize(totalSize),
-                      uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                      storageKey: ocrUploadedDoc?.storageKey || ocrBackUploadedDoc?.storageKey || '',
-                      documentId: ocrUploadedDoc?.documentId || ocrBackUploadedDoc?.documentId || '',
-                      frontStorageKey: ocrUploadedDoc?.storageKey || '',
-                      frontDocumentId: ocrUploadedDoc?.documentId || '',
-                      backStorageKey: ocrBackUploadedDoc?.storageKey || '',
-                      backDocumentId: ocrBackUploadedDoc?.documentId || '',
-                      error: null
-                    }
+        return {
+          ...t,
+          firstName,
+          lastName,
+          passportNumber: (extracted.passportNumber || '').trim().toUpperCase(),
+          dob: extracted.dateOfBirth || '',
+          gender: extracted.gender || '',
+          nationality: (extracted.nationality || '').trim(),
+          issueDate: extracted.issueDate || '',
+          passportIssuedOn: extracted.issueDate || '',
+          expiryDate: extracted.expiryDate || '',
+          placeOfIssue: (extracted.placeOfIssue || t.placeOfIssue || '').trim(),
+          fatherName: (extracted.fatherName || '').trim(),
+          motherName: (extracted.motherName || '').trim(),
+          spouseName: (extracted.spouseName || '').trim(),
+          address: (extracted.address || '').trim(),
+          fileNumber: (extracted.fileNumber || '').trim(),
+          docs: {
+            ...t.docs,
+            ...((cur.ocrUploadedDoc?.storageKey || cur.ocrBackUploadedDoc?.storageKey)
+              ? {
+                  passport: {
+                    name: docName,
+                    size: formatFileSize(totalSize),
+                    uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                    storageKey: cur.ocrUploadedDoc?.storageKey || cur.ocrBackUploadedDoc?.storageKey || '',
+                    documentId: cur.ocrUploadedDoc?.documentId || cur.ocrBackUploadedDoc?.documentId || '',
+                    frontStorageKey: cur.ocrUploadedDoc?.storageKey || '',
+                    frontDocumentId: cur.ocrUploadedDoc?.documentId || '',
+                    backStorageKey: cur.ocrBackUploadedDoc?.storageKey || '',
+                    backDocumentId: cur.ocrBackUploadedDoc?.documentId || '',
+                    error: null
                   }
-                : {})
-            }
-          };
-        }
-        return t;
+                }
+              : {})
+          }
+        };
       })
     );
+    setActiveTravellerId(targetId);
 
-    if (destination?.passportPhotoRequired !== false) {
-      setCurrentStep('passport_photo');
-    } else {
-      setCurrentStep('travellers');
-    }
+    const nextStepAfterReview = isPhotoMandatory ? 'passport_photo' : 'travellers';
+    updateTravellerOcrState(targetId, { savedStep: nextStepAfterReview });
+    setCurrentStep(nextStepAfterReview);
   };
 
-  // Photograph Upload Handlers
+  // Photograph Upload Handlers (Isolated to targetId)
   const handlePassportPhotoUpload = async (file) => {
-    if (!file) return;
+    const targetId = activeOcrTargetRef.current || effectiveOcrTargetId || travellersRef.current[0]?.id;
+    if (!file || !targetId) return;
 
-    if (file.size > 10 * 1024 * 1024) {
-      setPassportPhotoError('Photo file size exceeds 10MB limit. Please upload a smaller image.');
+    const isPhotoAllowed =
+      ['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
+      /\.(jpe?g|png|webp)$/i.test(file.name || '');
+    if (!isPhotoAllowed) {
+      updateTravellerOcrState(targetId, {
+        passportPhotoError: 'Please upload a valid JPG, JPEG, PNG, or WEBP photograph.'
+      });
       return;
     }
 
-    setPassportPhotoFile(file);
-    setPassportPhotoError(null);
-    setIsUploadingPassportPhoto(true);
+    if (file.size === 0) {
+      updateTravellerOcrState(targetId, {
+        passportPhotoError: 'Unable to read this photograph. Please upload a valid image.'
+      });
+      return;
+    }
 
+    if (file.size > 10 * 1024 * 1024) {
+      updateTravellerOcrState(targetId, {
+        passportPhotoError: 'Photograph size exceeds the 10 MB limit. Please upload a smaller image.'
+      });
+      return;
+    }
+
+    const urlBucket = ocrObjectUrlsRef.current[targetId] || {};
+    if (urlBucket.photo) {
+      try { URL.revokeObjectURL(urlBucket.photo); } catch { /* ignore */ }
+    }
     const previewUrl = URL.createObjectURL(file);
-    setPassportPhotoPreviewUrl(previewUrl);
+    ocrObjectUrlsRef.current[targetId] = { ...urlBucket, photo: previewUrl };
+
+    const curSnapshot = travellerOcrMap[targetId] || createEmptyTravellerOcrState();
+    updateTravellerOcrState(targetId, {
+      passportPhotoFile: file,
+      passportPhotoError: null,
+      passportPhotoValidation: null,
+      isUploadingPassportPhoto: true,
+      passportPhotoPreviewUrl: previewUrl
+    });
 
     try {
       const result = await applicationService.processPassportPhoto(file, {
         visaId: destination?._id || destination?.id || '',
-        previousStorageKey: passportPhotoDoc?.storageKey || '',
-        frontStorageKey: ocrUploadedDoc?.storageKey || ''
+        previousStorageKey: curSnapshot.passportPhotoDoc?.storageKey || '',
+        frontStorageKey: curSnapshot.ocrUploadedDoc?.storageKey || '',
+        checkoutSessionId
       });
 
-      if (result) {
-        setPassportPhotoDoc(result.uploadedDocument || null);
-        const mergedVal = {
-          ...(result.validation || result),
-          faceConsistency: result.faceConsistency || null,
-          status: result.status || (result.validation?.status || 'VALID'),
-          summary: result.summary || (result.validation?.summary || 'Photo processed')
-        };
-        setPassportPhotoValidation(mergedVal);
+      const validationObj = result?.validation || result || null;
+      const isRejected =
+        !result ||
+        result.status === 'INVALID' ||
+        validationObj?.status === 'INVALID' ||
+        result.canContinue === false ||
+        validationObj?.canContinue === false ||
+        !result.uploadedDocument;
+
+      if (isRejected) {
+        const rejectionMessage =
+          validationObj?.errors?.[0] ||
+          result?.messages?.[0] ||
+          result?.message ||
+          'Unable to read this photograph. Please upload a valid image.';
+        updateTravellerOcrState(targetId, {
+          passportPhotoDoc: null,
+          passportPhotoValidation: {
+            ...(validationObj || {}),
+            status: 'INVALID',
+            canContinue: false,
+            errors: [rejectionMessage]
+          },
+          passportPhotoError: rejectionMessage,
+          isUploadingPassportPhoto: false
+        });
+        setTravellers((prev) =>
+          prev.map((t) => {
+            if (t.id !== targetId || !t.docs?.passport_photo) return t;
+            const cleaned = { ...t.docs };
+            delete cleaned.passport_photo;
+            delete cleaned.photo;
+            return { ...t, docs: cleaned };
+          })
+        );
+        return;
       }
+
+      const mergedVal = {
+        ...validationObj,
+        faceConsistency: result.faceConsistency || null,
+        status: 'VALID',
+        canContinue: true
+      };
+      updateTravellerOcrState(targetId, {
+        passportPhotoDoc: result.uploadedDocument,
+        passportPhotoValidation: mergedVal,
+        passportPhotoError: null,
+        isUploadingPassportPhoto: false
+      });
+
+      const photoEntry = {
+        name: result.uploadedDocument?.originalFilename || file.name || 'Passport Photograph',
+        size: formatFileSize(file.size || 0),
+        uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        storageKey: result.uploadedDocument?.storageKey || '',
+        documentId: result.uploadedDocument?.documentId || '',
+        mimeType: result.uploadedDocument?.mimeType || file.type || 'image/jpeg',
+        validationResult: mergedVal
+      };
+      setTravellers((prev) =>
+        prev.map((t) =>
+          t.id === targetId
+            ? { ...t, docs: { ...t.docs, passport_photo: photoEntry, photo: photoEntry } }
+            : t
+        )
+      );
     } catch (err) {
       console.warn('Passport photo upload notice:', err);
       const isAuth = err?.status === 401 || err?.message?.includes('session has expired');
+      const rawMsg = err?.response?.data?.message || err?.data?.message || err?.message || '';
       const safeMessage = isAuth
         ? 'Your session has expired. Please sign in again.'
-        : (err?.message && !err.message.includes('is not defined') && !err.message.includes('ReferenceError')
-            ? err.message
-            : 'Unable to validate photograph. You can continue or upload another photo.');
-      setPassportPhotoError(safeMessage);
-    } finally {
-      setIsUploadingPassportPhoto(false);
+        : /blur/i.test(rawMsg)
+        ? 'Your photograph appears blurry. Please upload a clearer image.'
+        : /signature|invalid|read|format|corrupt/i.test(rawMsg)
+        ? 'Unable to read this photograph. Please upload a valid image.'
+        : 'Unable to upload photograph right now. Please try again.';
+      updateTravellerOcrState(targetId, {
+        passportPhotoDoc: null,
+        passportPhotoValidation: null,
+        passportPhotoError: safeMessage,
+        isUploadingPassportPhoto: false
+      });
     }
   };
 
   const handleConfirmPassportPhoto = () => {
-    if (passportPhotoDoc || passportPhotoFile) {
+    const targetId = activeOcrTargetRef.current || effectiveOcrTargetId;
+    const cur = travellerOcrMap[targetId] || createEmptyTravellerOcrState();
+    const isRejected =
+      cur.isUploadingPassportPhoto ||
+      Boolean(cur.passportPhotoError) ||
+      cur.passportPhotoValidation?.status === 'INVALID' ||
+      cur.passportPhotoValidation?.canContinue === false;
+
+    if (isPhotoMandatory && (!cur.passportPhotoDoc || isRejected)) {
+      if (!cur.passportPhotoError) {
+        updateTravellerOcrState(targetId, {
+          passportPhotoError: 'Please upload a clear passport photograph before continuing.'
+        });
+      }
+      return;
+    }
+
+    if (cur.passportPhotoDoc && !isRejected) {
       setTravellers((prev) =>
-        prev.map((t, idx) => {
-          if (idx === 0) {
-            const photoEntry = {
-              name: passportPhotoDoc?.originalFilename || passportPhotoFile?.name || 'Passport Photograph',
-              size: formatFileSize(passportPhotoFile?.size || 0),
-              uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-              storageKey: passportPhotoDoc?.storageKey || '',
-              documentId: passportPhotoDoc?.documentId || '',
-              mimeType: passportPhotoDoc?.mimeType || 'image/jpeg',
-              validationResult: passportPhotoValidation || null
-            };
-            return {
-              ...t,
-              docs: {
-                ...t.docs,
-                passport_photo: photoEntry,
-                photo: photoEntry
-              }
-            };
-          }
-          return t;
+        prev.map((t) => {
+          if (t.id !== targetId) return t;
+          const photoEntry = {
+            name: cur.passportPhotoDoc?.originalFilename || cur.passportPhotoFile?.name || 'Passport Photograph',
+            size: formatFileSize(cur.passportPhotoFile?.size || 0),
+            uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            storageKey: cur.passportPhotoDoc?.storageKey || '',
+            documentId: cur.passportPhotoDoc?.documentId || '',
+            mimeType: cur.passportPhotoDoc?.mimeType || 'image/jpeg',
+            validationResult: cur.passportPhotoValidation || null
+          };
+          return {
+            ...t,
+            docs: {
+              ...t.docs,
+              passport_photo: photoEntry,
+              photo: photoEntry
+            }
+          };
         })
       );
     }
+    updateTravellerOcrState(targetId, { savedStep: 'travellers' });
+    setActiveTravellerId(targetId);
     setCurrentStep('travellers');
   };
 
-  const handleSkipPassportPhoto = () => {
-    setCurrentStep('travellers');
+  const startTravellerPassportFlow = (targetId) => {
+    if (!targetId) return;
+    ocrRunIdRef.current += 1;
+    ocrInFlightRef.current = false;
+    setActiveTravellerId(targetId);
+    setOcrTargetTravellerId(targetId);
+    setTravellerOcrMap((prev) => ({
+      ...prev,
+      [targetId]: {
+        ...(prev[targetId] || createEmptyTravellerOcrState()),
+        isProcessingPassport: false,
+        savedStep: 'passport_upload'
+      }
+    }));
+    setCurrentStep('passport_upload');
   };
 
-  const renderConfidenceBadge = (fieldName) => {
-    const status = ocrFieldStatus[fieldName] || 'MEDIUM';
-    const val = ocrExtractedData[fieldName];
+  const handleSelectTravellerCard = (targetTraveller) => {
+    if (!targetTraveller?.id) return;
+    const targetId = targetTraveller.id;
+    const idx = travellers.findIndex((x) => x.id === targetId);
+    const isPrimary = idx === 0;
 
-    if (!val || status === 'LOW' || status === 'MISSING') {
-      return (
-        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 bg-slate-100/90 px-2 py-0.5 rounded-full">
-          <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
-          Enter manually
-        </span>
-      );
+    // Safely invalidate any in-flight OCR request before switching traveller context
+    if (ocrInFlightRef.current || activeOcrTargetRef.current !== targetId) {
+      ocrRunIdRef.current += 1;
+      ocrInFlightRef.current = false;
+      if (activeOcrTargetRef.current) {
+        updateTravellerOcrState(activeOcrTargetRef.current, { isProcessingPassport: false });
+      }
     }
 
-    if (status === 'HIGH') {
-      return (
-        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/60 px-2 py-0.5 rounded-full">
-          <Check size={12} strokeWidth={3} className="text-emerald-600" />
-          Verified
-        </span>
-      );
+    setActiveTravellerId(targetId);
+    setOcrTargetTravellerId(targetId);
+
+    // If user is already editing details in 'travellers' or target is complete, stay cleanly in 'travellers'
+    const ocrState = travellerOcrMap[targetId] || createEmptyTravellerOcrState();
+    const passportReady = getPassportInfoStatus(targetTraveller).completed;
+    const photoReady = !isPhotoMandatory || hasValidPassportPhoto(targetTraveller);
+
+    if (isTravellerComplete(targetTraveller, isPrimary) || (passportReady && photoReady)) {
+      setCurrentStep('travellers');
+      return;
     }
 
-    return (
-      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-200/60 px-2 py-0.5 rounded-full">
-        <AlertCircle size={12} className="text-amber-600" />
-        Review
-      </span>
-    );
+    if ((passportReady || ocrState.savedStep === 'passport_photo') && isPhotoMandatory && !photoReady) {
+      setCurrentStep('passport_photo');
+      return;
+    }
+
+    if (
+      ocrState.savedStep === 'passport_review' ||
+      Boolean(ocrState.ocrExtractedData?.passportNumber) ||
+      Boolean(ocrState.passportFile)
+    ) {
+      setCurrentStep('passport_review');
+      return;
+    }
+
+    if (ocrState.savedStep === 'passport_back_upload') {
+      setCurrentStep('passport_back_upload');
+      return;
+    }
+
+    if (ocrState.savedStep === 'travellers' || currentStep === 'travellers') {
+      setCurrentStep(passportReady ? 'travellers' : 'passport_upload');
+      return;
+    }
+
+    setCurrentStep('passport_upload');
   };
 
   // ------------------------------------------------------------------
@@ -1152,14 +2398,15 @@ export default function VisaApplicationPage() {
   // ------------------------------------------------------------------
   const handleAddTraveller = () => {
     if (travellers.length >= 8) return;
-    const newId = `t_${Date.now()}_${travellers.length}`;
+    const newId = `t_${Date.now()}_${travellers.length}_${Math.random().toString(36).slice(2, 6)}`;
     const newTraveller = {
       id: newId,
+      travellerId: newId,
       firstName: '',
       lastName: '',
       dob: '',
-      gender: 'Male',
-      nationality: 'Indian',
+      gender: '',
+      nationality: '',
       email: '',
       phone: '',
       passportNumber: '',
@@ -1168,18 +2415,110 @@ export default function VisaApplicationPage() {
       placeOfIssue: '',
       docs: {}
     };
+    ocrRunIdRef.current += 1;
+    ocrInFlightRef.current = false;
     setTravellers((prev) => [...prev, newTraveller]);
+    setTravellerOcrMap((prev) => ({
+      ...prev,
+      [newId]: createEmptyTravellerOcrState()
+    }));
     setActiveTravellerId(newId);
+    setOcrTargetTravellerId(newId);
+    setSubmittedAttempted(false);
+    setCurrentStep('passport_upload');
+  };
+
+  const performRemoveTraveller = (idToRemove) => {
+    const idxToRemove = travellers.findIndex((t) => t.id === idToRemove);
+    if (travellers.length <= 1 || idxToRemove <= 0) return;
+    const remaining = travellers.filter((t) => t.id !== idToRemove);
+    setTravellers(remaining);
+
+    // Clean up isolated OCR state, blob URLs, blur markers, and upload progress for the removed traveller
+    const urlBucket = ocrObjectUrlsRef.current[idToRemove];
+    if (urlBucket) {
+      Object.values(urlBucket).forEach((u) => {
+        if (u) {
+          try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+        }
+      });
+      delete ocrObjectUrlsRef.current[idToRemove];
+    }
+    setTravellerOcrMap((prev) => {
+      if (!prev[idToRemove]) return prev;
+      const next = { ...prev };
+      delete next[idToRemove];
+      return next;
+    });
+    setBlurredTravellerFields((prev) => {
+      const next = { ...prev };
+      Object.keys(next).forEach((k) => {
+        if (k.startsWith(`${idToRemove}_`)) delete next[k];
+      });
+      return next;
+    });
+    setUploadingProgress((prev) => {
+      const next = { ...prev };
+      Object.keys(next).forEach((k) => {
+        if (k.startsWith(`${idToRemove}_`)) delete next[k];
+      });
+      return next;
+    });
+
+    const fallbackId = remaining[0]?.id || '';
+    if (activeTravellerId === idToRemove) {
+      setActiveTravellerId(fallbackId);
+    }
+    if (ocrTargetTravellerId === idToRemove) {
+      ocrRunIdRef.current += 1;
+      ocrInFlightRef.current = false;
+      setOcrTargetTravellerId(fallbackId);
+      if (['passport_upload', 'passport_processing', 'passport_back_upload', 'passport_back_processing', 'passport_review', 'passport_photo'].includes(currentStep)) {
+        setCurrentStep('travellers');
+      }
+    }
+  };
+
+  const hasTravellerEnteredData = (t, ocrState) => {
+    if (!t) return false;
+    const hasFields = Boolean(
+      (t.firstName || '').trim() ||
+      (t.lastName || '').trim() ||
+      (t.dob || '').trim() ||
+      (t.gender || '').trim() ||
+      (t.nationality || '').trim() ||
+      (t.passportNumber || '').trim() ||
+      (t.issueDate || '').trim() ||
+      (t.expiryDate || '').trim() ||
+      (t.placeOfIssue || '').trim()
+    );
+    const hasDocs = Object.values(t.docs || {}).some((d) => d && !d.error);
+    const hasOcr = Boolean(
+      ocrState?.passportFile ||
+      ocrState?.passportBackFile ||
+      ocrState?.passportPhotoFile ||
+      ocrState?.ocrUploadedDoc ||
+      ocrState?.ocrExtractedData?.passportNumber ||
+      ocrState?.ocrExtractedData?.fullName
+    );
+    return hasFields || hasDocs || hasOcr;
   };
 
   const handleRemoveTraveller = (e, idToRemove) => {
     e.stopPropagation();
-    if (travellers.length <= 1) return;
-    setTravellers((prev) => prev.filter((t) => t.id !== idToRemove));
-    if (activeTravellerId === idToRemove) {
-      const remaining = travellers.filter((t) => t.id !== idToRemove);
-      setActiveTravellerId(remaining[0]?.id || '');
+    const idxToRemove = travellers.findIndex((t) => t.id === idToRemove);
+    if (travellers.length <= 1 || idxToRemove <= 0) return;
+
+    const target = travellers[idxToRemove];
+    const ocrState = travellerOcrMap[idToRemove];
+    if (hasTravellerEnteredData(target, ocrState)) {
+      const label = (target.firstName || '').trim()
+        ? `${target.firstName} ${target.lastName || ''}`.trim()
+        : `Traveller ${idxToRemove + 1}`;
+      setTravellerToRemove({ id: idToRemove, label });
+      return;
     }
+    performRemoveTraveller(idToRemove);
   };
 
   const handleFieldChange = (field, value) => {
@@ -1221,97 +2560,99 @@ export default function VisaApplicationPage() {
 
   // Helper to format file sizes
   const formatFileSize = (bytes) => {
-    if (!bytes || bytes === 0) return '1.2 MB';
+    if (!bytes || bytes <= 0) return '0 B';
     const mb = bytes / (1024 * 1024);
     if (mb >= 1) return `${mb.toFixed(1)} MB`;
     const kb = bytes / 1024;
-    return `${Math.round(kb)} KB`;
+    if (kb >= 1) return `${Math.round(kb)} KB`;
+    return `${bytes} B`;
   };
 
   // Handle real document upload with strict format, size validation, and backend R2 persistence
   const handleProcessSelectedFile = async (travellerId, docId, file) => {
     if (!file) return;
 
+    const docDef = requiredDocs.find((d) => d.id === docId);
+    const isSharedDoc = Boolean(docDef?.isShared);
+
+    const setDocErrorState = (errorMessage) => {
+      if (isSharedDoc) {
+        setSharedDocs((prev) => ({
+          ...prev,
+          [docId]: { name: file.name, error: errorMessage }
+        }));
+      } else {
+        setTravellers((all) =>
+          all.map((t) => (t.id === travellerId ? {
+            ...t,
+            docs: {
+              ...t.docs,
+              [docId]: { name: file.name, error: errorMessage }
+            }
+          } : t))
+        );
+      }
+    };
+
     if (file.size === 0) {
-      setTravellers((all) =>
-        all.map((t) => (t.id === travellerId ? {
-          ...t,
-          docs: {
-            ...t.docs,
-            [docId]: { name: file.name, error: 'The selected file is empty (0 bytes). Please upload a valid document.' }
-          }
-        } : t))
-      );
+      setDocErrorState('The selected file is empty (0 bytes). Please upload a valid document.');
       return;
     }
 
-    const docDef = requiredDocs.find((d) => d.id === docId);
-    const maxMb = docDef?.maxSize || docDef?.maxFileSize || 15;
+    const maxMb = docDef?.maxSizeMb || docDef?.maxSize || docDef?.maxFileSize || 15;
     const maxSizeBytes = maxMb * 1024 * 1024;
     const isTooLarge = file.size > maxSizeBytes;
 
-    // Get accepted formats for this specific doc, or fall back to defaults
     const acceptedFormats = (docDef?.acceptedFormats && docDef.acceptedFormats.length > 0)
       ? docDef.acceptedFormats.map((f) => f.toUpperCase())
       : ['PDF', 'JPG', 'PNG', 'WEBP'];
     const extMatch = file.name.match(/\.([a-zA-Z0-9]+)$/);
     const fileExt = extMatch ? extMatch[1].toUpperCase() : '';
-    const isAllowedExt = acceptedFormats.some((fmt) => {
+    const isPdfMimeFallback = !fileExt && file.type === 'application/pdf' && acceptedFormats.includes('PDF');
+    const isAllowedExt = isPdfMimeFallback || acceptedFormats.some((fmt) => {
       const f = fmt.toUpperCase();
       if (f === fileExt) return true;
       if ((f === 'JPG' || f === 'JPEG') && (fileExt === 'JPG' || fileExt === 'JPEG')) return true;
       return false;
     });
 
-    const readableFormats = acceptedFormats.length === 1
-      ? acceptedFormats[0]
-      : `${acceptedFormats.slice(0, -1).join(', ')} or ${acceptedFormats[acceptedFormats.length - 1]}`;
-
     if (isTooLarge || !isAllowedExt) {
-      setTravellers((all) =>
-        all.map((t) => {
-          if (t.id === travellerId) {
-            return {
-              ...t,
-              docs: {
-                ...t.docs,
-                [docId]: {
-                  name: file.name,
-                  error: isTooLarge
-                    ? `File too large. Maximum allowed size is ${maxMb} MB.`
-                    : `Please upload a ${readableFormats} file.`
-                }
-              }
-            };
-          }
-          return t;
-        })
+      setDocErrorState(
+        isTooLarge
+          ? `File too large. Maximum allowed size is ${maxMb} MB.`
+          : 'Please upload a supported file format.'
       );
       return;
     }
 
-    const key = `${travellerId}_${docId}`;
+    const effectiveScopeId = isSharedDoc ? 'SHARED' : travellerId;
+    const key = `${effectiveScopeId}_${docId}`;
     setUploadingProgress((prev) => ({ ...prev, [key]: 20 }));
 
     try {
-      // Find any previously uploaded document for this traveller/doc to clean up old files in R2
+      // Find any previously uploaded document for this scope/doc to clean up old files in R2
       const currentTraveller = travellers.find((t) => t.id === travellerId);
-      const existingDoc = currentTraveller?.docs?.[docId];
+      const existingDoc = isSharedDoc ? sharedDocs?.[docId] : currentTraveller?.docs?.[docId];
 
       const formData = new FormData();
       formData.append('file', file);
       formData.append('documentType', docDef?.title || docDef?.name || docId);
-      formData.append('travellerId', travellerId);
+      formData.append('travellerId', effectiveScopeId);
+      formData.append('documentCategory', isSharedDoc ? 'SHARED_APPLICATION' : 'TRAVELLER');
+      formData.append('requirementKey', docDef?.id || docId);
       if (existingDoc?.storageKey) {
         formData.append('previousStorageKey', existingDoc.storageKey);
       }
       if (destination?._id || destination?.id) {
         formData.append('visaId', destination._id || destination.id);
       }
+      if (checkoutSessionId) {
+        formData.append('checkoutSessionId', checkoutSessionId);
+      }
 
       setUploadingProgress((prev) => ({ ...prev, [key]: 55 }));
 
-      const uploadResult = await documentService.uploadDocumentDirect(formData);
+      const uploadResult = await documentService.uploadDocumentDirect(formData, '', { checkoutSessionId });
 
       setUploadingProgress((prev) => ({ ...prev, [key]: 100 }));
 
@@ -1332,32 +2673,46 @@ export default function VisaApplicationPage() {
         storageKey: uploadResult?.storageKey || '',
         documentId: uploadResult?.documentId || uploadResult?.id || `doc_${Date.now()}`,
         signedUrl: uploadResult?.signedUrl || uploadResult?.fileUrl || '',
+        requirementKey: docDef?.id || docId,
+        documentCategory: isSharedDoc ? 'SHARED_APPLICATION' : 'TRAVELLER',
+        travellerId: effectiveScopeId,
         uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         error: null
       };
 
-      setTravellers((all) =>
-        all.map((t) => {
-          if (t.id === travellerId) {
-            const updatedDocs = {
-              ...t.docs,
-              [docId]: newDocEntry
-            };
-            if (docDef?.isPhoto || docId === 'photo' || docId === 'passport_photo') {
-              updatedDocs.passport_photo = newDocEntry;
-              updatedDocs.photo = newDocEntry;
+      if (isSharedDoc) {
+        setSharedDocs((prev) => ({ ...prev, [docId]: newDocEntry }));
+      } else {
+        setTravellers((all) =>
+          all.map((t) => {
+            if (t.id === travellerId) {
+              const updatedDocs = {
+                ...t.docs,
+                [docId]: newDocEntry
+              };
+              if (docDef?.isPhoto || docId === 'photo' || docId === 'passport_photo') {
+                updatedDocs.passport_photo = newDocEntry;
+                updatedDocs.photo = newDocEntry;
+              }
+              if (docDef?.isPassport || docId === 'passport') {
+                updatedDocs.passport = newDocEntry;
+              }
+              return {
+                ...t,
+                docs: updatedDocs
+              };
             }
-            if (docDef?.isPassport || docId === 'passport') {
-              updatedDocs.passport = newDocEntry;
-            }
-            return {
-              ...t,
-              docs: updatedDocs
-            };
-          }
-          return t;
-        })
-      );
+            return t;
+          })
+        );
+        if (docDef?.isPhoto || docId === 'photo' || docId === 'passport_photo') {
+          updateTravellerOcrState(travellerId, {
+            passportPhotoDoc: uploadResult,
+            passportPhotoValidation: null,
+            passportPhotoError: null
+          });
+        }
+      }
     } catch (err) {
       console.error(`Document upload failed for ${docId}:`, err);
       setUploadingProgress((prev) => {
@@ -1366,43 +2721,27 @@ export default function VisaApplicationPage() {
         return copy;
       });
 
-      const errorMessage =
+      const rawErrMsg =
         err?.response?.data?.message ||
         err?.data?.message ||
         err?.message ||
-        'Upload failed. Please check file format and try again.';
+        '';
+      const isPdfCandidate = /\.pdf$/i.test(file.name || '') || file.type === 'application/pdf';
+      let customerMessage = 'Upload failed. Please try again.';
+      if (/unable to read this pdf|expected valid pdf|%pdf|malicious/i.test(rawErrMsg)) {
+        customerMessage = 'Unable to read this PDF. Please upload a valid PDF document.';
+      } else if (/signature mismatch|magic byte/i.test(rawErrMsg)) {
+        customerMessage = isPdfCandidate
+          ? 'Unable to read this PDF. Please upload a valid PDF document.'
+          : 'Please upload a supported file format.';
+      } else if (/format|extension|mime|not allowed|not permitted|unsupported/i.test(rawErrMsg)) {
+        customerMessage = 'Please upload a supported file format.';
+      } else if (/size|exceed|limit|large|mb/i.test(rawErrMsg)) {
+        customerMessage = rawErrMsg;
+      }
 
-      setTravellers((all) =>
-        all.map((t) => {
-          if (t.id === travellerId) {
-            return {
-              ...t,
-              docs: {
-                ...t.docs,
-                [docId]: {
-                  name: file.name,
-                  error: errorMessage
-                }
-              }
-            };
-          }
-          return t;
-        })
-      );
+      setDocErrorState(customerMessage);
     }
-  };
-
-  // Quick simulation / sample document helper
-  const handleSimulateUpload = (travellerId, docId) => {
-    const docDef = requiredDocs.find((d) => d.id === docId);
-    let sampleName = `${(docDef?.name || docId).replace(/[^a-zA-Z0-9]/g, '_')}.pdf`;
-    if (docDef?.isPhoto) sampleName = 'Passport_Photograph.jpg';
-    else if (docDef?.isPassport) sampleName = 'Passport_Scan.pdf';
-    const mockFile = {
-      name: sampleName,
-      size: 1420000 // ~1.4 MB
-    };
-    handleProcessSelectedFile(travellerId, docId, mockFile);
   };
 
   const handleTriggerFileSelect = (travellerId, docId) => {
@@ -1414,6 +2753,14 @@ export default function VisaApplicationPage() {
 
   const handleRemoveDoc = (travellerId, docId) => {
     const docDef = requiredDocs.find((d) => d.id === docId);
+    if (docDef?.isShared || travellerId === 'SHARED') {
+      setSharedDocs((prev) => {
+        const next = { ...prev };
+        delete next[docId];
+        return next;
+      });
+      return;
+    }
     setTravellers((prev) =>
       prev.map((t) => {
         if (t.id === travellerId) {
@@ -1423,6 +2770,13 @@ export default function VisaApplicationPage() {
             delete updatedDocs.passport_photo;
             delete updatedDocs.photo;
             delete updatedDocs.photograph;
+            updateTravellerOcrState(travellerId, {
+              passportPhotoDoc: null,
+              passportPhotoFile: null,
+              passportPhotoPreviewUrl: '',
+              passportPhotoValidation: null,
+              passportPhotoError: null
+            });
           }
           if (docDef?.isPassport || docId === 'passport') {
             delete updatedDocs.passport;
@@ -1441,8 +2795,10 @@ export default function VisaApplicationPage() {
   // Step continuation: User CAN press Continue even if incomplete!
   const handleContinueClick = () => {
     if (currentStep === 'travellers') {
-      // Validate all traveller fields across all travellers
-      const hasErrors = totalStepErrors > 0;
+      // Validate all traveller fields across all travellers and previous refusal explanation
+      const refusalMissing = previousVisaRefusal && !previousVisaRefusalReason.trim();
+      setPreviousRefusalError(refusalMissing ? 'Please provide details about the previous visa refusal.' : '');
+      const hasErrors = totalStepErrors > 0 || refusalMissing;
       if (hasErrors) {
         setSubmittedAttempted(true);
 
@@ -1455,7 +2811,7 @@ export default function VisaApplicationPage() {
           setActiveTravellerId(firstTravellerWithError.id);
           const isPrimary = travellers[0].id === firstTravellerWithError.id;
           const fields = [
-            'firstName', 'lastName', 'dob',
+            'firstName', 'lastName', 'dob', 'gender', 'nationality',
             ...(isPrimary ? ['email', 'phone'] : []),
             'passportNumber', 'placeOfIssue', 'issueDate', 'expiryDate'
           ];
@@ -1465,6 +2821,21 @@ export default function VisaApplicationPage() {
           }
         }
         return;
+      }
+
+      // Enforce mandatory photograph independently per traveller before allowing continuation from Travellers step
+      if (isPhotoMandatory) {
+        const missingPhotoTraveller = travellers.find((t) => !hasValidPassportPhoto(t));
+        if (missingPhotoTraveller) {
+          setActiveTravellerId(missingPhotoTraveller.id);
+          setOcrTargetTravellerId(missingPhotoTraveller.id);
+          updateTravellerOcrState(missingPhotoTraveller.id, {
+            savedStep: 'passport_photo',
+            passportPhotoError: 'Please upload a clear passport photograph before continuing.'
+          });
+          setCurrentStep('passport_photo');
+          return;
+        }
       }
 
       setSubmittedAttempted(false);
@@ -1486,7 +2857,8 @@ export default function VisaApplicationPage() {
           setActiveTravellerId(firstTravellerWithDocError.id);
 
           // Find first missing or errored mandatory doc for this traveller
-          const firstMissingDoc = requiredDocs.find((d) => {
+          const activeRequiredDocs = requiredDocs.filter((d) => d.isConditionallyActive !== false);
+          const firstMissingDoc = activeRequiredDocs.find((d) => {
             if (d.required === false) return false;
             const docData = getDocForRequirement(firstTravellerWithDocError, d);
             return !docData || docData.error;
@@ -1494,7 +2866,8 @@ export default function VisaApplicationPage() {
 
           if (firstMissingDoc) {
             setTimeout(() => {
-              const el = docCardRefs.current[`${firstTravellerWithDocError.id}_${firstMissingDoc.id}`];
+              const scopeKey = firstMissingDoc.isShared ? 'SHARED' : firstTravellerWithDocError.id;
+              const el = docCardRefs.current[`${scopeKey}_${firstMissingDoc.id}`];
               if (el) {
                 el.scrollIntoView({ behavior: 'smooth', block: 'center' });
               }
@@ -1534,8 +2907,13 @@ export default function VisaApplicationPage() {
       return;
     }
 
-    // If mobile number has ALREADY been verified in this session and hasn't changed, advance to payment directly!
-    if (isPhoneVerified && phoneVerificationToken && otpSessionPhone === primaryPhone) {
+    // If mobile number has ALREADY been verified in this session (or app was resumed) and hasn't changed, advance to payment directly!
+    if (
+      otpSessionPhone === primaryPhone &&
+      ((isPhoneVerified && phoneVerificationToken) ||
+        createdAppRefStore.current ||
+        createdApplicationRef)
+    ) {
       setCurrentStep('payment');
       return;
     }
@@ -1550,20 +2928,31 @@ export default function VisaApplicationPage() {
     }
 
     setIsSendingOtp(true);
+    setOtpSuccessMsg('');
     try {
       const res = await authService.sendVerificationOtp({
         target: primaryPhone,
-        type: 'PHONE'
+        type: 'PHONE',
+        purpose: 'CHECKOUT_OTP',
+        checkoutSessionId
       });
-      setOtpSuccessMsg(res.message || `Verification code sent to +91 ${primaryPhone}`);
-      setOtpCooldown(res.cooldownSeconds || 60);
+      const isSimulated = Boolean(res?.simulated || res?.deliveryMode === 'SIMULATION');
+      setOtpDeliverySimulated(isSimulated);
+      setOtpSuccessMsg(
+        isSimulated
+          ? (res?.message || 'Verification code generated in simulation mode (no SMS dispatched).')
+          : (res?.message || '')
+      );
+      setOtpCooldown(res?.cooldownSeconds || 60);
       setOtpSessionPhone(primaryPhone);
     } catch (err) {
+      setOtpDeliverySimulated(false);
+      setOtpSuccessMsg('');
       const msg =
         err?.response?.data?.message ||
         err?.data?.message ||
         err?.message ||
-        'Failed to dispatch mobile verification OTP. Please try again.';
+        'Unable to send verification code. Please try again.';
       setOtpError(msg);
     } finally {
       setIsSendingOtp(false);
@@ -1583,21 +2972,32 @@ export default function VisaApplicationPage() {
 
     setIsSendingOtp(true);
     setOtpError('');
+    setOtpSuccessMsg('');
     try {
       const res = await authService.sendVerificationOtp({
         target: primaryPhone,
-        type: 'PHONE'
+        type: 'PHONE',
+        purpose: 'CHECKOUT_OTP',
+        checkoutSessionId
       });
-      setOtpSuccessMsg(res.message || `New code sent to +91 ${primaryPhone}`);
-      setOtpCooldown(res.cooldownSeconds || 60);
+      const isSimulated = Boolean(res?.simulated || res?.deliveryMode === 'SIMULATION');
+      setOtpDeliverySimulated(isSimulated);
+      setOtpSuccessMsg(
+        isSimulated
+          ? (res?.message || 'Verification code generated in simulation mode (no SMS dispatched).')
+          : (res?.message || '')
+      );
+      setOtpCooldown(res?.cooldownSeconds || 60);
       setOtpAttempts((prev) => prev + 1);
       setOtpSessionPhone(primaryPhone);
     } catch (err) {
+      setOtpDeliverySimulated(false);
+      setOtpSuccessMsg('');
       const msg =
         err?.response?.data?.message ||
         err?.data?.message ||
         err?.message ||
-        'Failed to resend code. Please try again.';
+        'Unable to resend verification code. Please try again.';
       setOtpError(msg);
     } finally {
       setIsSendingOtp(false);
@@ -1615,6 +3015,12 @@ export default function VisaApplicationPage() {
 
     const primaryTraveller = travellers[0] || {};
     const primaryPhone = (primaryTraveller.phone || '').trim();
+    const primaryFullName =
+      `${primaryTraveller.firstName || ''} ${primaryTraveller.lastName || ''}`.trim() ||
+      primaryTraveller.name ||
+      applicantFullName ||
+      '';
+    const primaryEmail = (primaryTraveller.email || '').trim();
 
     setIsVerifyingOtp(true);
     setOtpError('');
@@ -1623,7 +3029,11 @@ export default function VisaApplicationPage() {
       const res = await authService.verifyOtp({
         target: primaryPhone,
         type: 'PHONE',
-        code: cleanOtp
+        code: cleanOtp,
+        purpose: 'CHECKOUT_OTP',
+        checkoutSessionId,
+        applicantName: primaryFullName,
+        applicantEmail: primaryEmail
       });
 
       const token = res.verificationToken || res.data?.verificationToken || '';
@@ -1636,8 +3046,14 @@ export default function VisaApplicationPage() {
       setOtpSessionPhone(primaryPhone);
       setShowOtpModal(false);
       setOtpError('');
-      // Successfully verified! Now proceed to the existing Payment step
+      // Transfer guest draft ownership to newly authenticated customer session before finalizing
+      await applicationService.claimApplicationDraft({
+        checkoutSessionId,
+        visaSlug: destination?.slug || ''
+      }).catch(() => {});
+      // Successfully verified! Now proceed to Payment step & immediately open Razorpay Checkout!
       setCurrentStep('payment');
+      await handleProceedToPayment(token);
     } catch (err) {
       const msg =
         err?.response?.data?.message ||
@@ -1650,113 +3066,316 @@ export default function VisaApplicationPage() {
     }
   };
 
-  // Stage E: On Payment step, validate payment method, ensure OTP was verified, and execute final submission
-  const handleProceedToPayment = async () => {
-    if (!selectedPaymentMethod) {
-      setPaymentErrors({ method: 'Please select a payment method.' });
-      return;
-    }
+  // Stage E: On Payment step, ensure OTP was verified, create backend application & initiate Razorpay payment directly
+  const handleProceedToPayment = async (tokenOverride = null) => {
+    if (isSubmitting) return;
     setPaymentErrors({});
 
     const primaryTraveller = travellers[0] || {};
     const primaryPhone = (primaryTraveller.phone || '').trim();
+    const effectiveToken = tokenOverride || phoneVerificationToken;
+    const existingFinalRef = createdAppRefStore.current || createdApplicationRef;
 
-    // Security check: Ensure mobile has been verified before completing payment & submission
-    if (!isPhoneVerified || !phoneVerificationToken || otpSessionPhone !== primaryPhone) {
+    // Security check: Ensure mobile OTP has been verified & customer authenticated before submission
+    if (!existingFinalRef && (!effectiveToken || (otpSessionPhone && otpSessionPhone !== primaryPhone))) {
       setCurrentStep('review');
       handleContinueToPaymentFromReview();
       return;
     }
 
     setIsSubmitting(true);
+    setPaymentStatus('order_creating');
+
     try {
-      const newApp = {
-        id: applicationId,
-        applicationId: applicationId,
-        userId: 'usr_mock_01',
-        visaId: destination.id,
-        countryId: destination.countryId || destination.id,
-        countryName: displayName,
-        destination: displayName,
-        flagEmoji: flagEmoji || '✈️',
-        visaType: visaType,
-        travellerCount: travellers.length,
-        travellers: travellers.map((t, idx) => ({
-          id: t.id || `trav_${idx + 1}`,
-          travellerId: t.id || `trav_${idx + 1}`,
-          name: `${t.firstName} ${t.lastName}`.trim() || 'Applicant',
-          firstName: t.firstName,
-          lastName: t.lastName,
-          email: t.email || (idx === 0 ? primaryTraveller.email : ''),
-          phone: t.phone || (idx === 0 ? primaryTraveller.phone : ''),
-          passportNumber: t.passportNumber || 'Pending',
-          placeOfIssue: t.placeOfIssue || '—',
-          issueDate: t.issueDate || '—',
-          expiryDate: t.expiryDate || '—',
-          nationality: t.nationality || 'Indian',
-          dob: t.dob || '—',
-          dateOfBirth: t.dob || '—',
-          gender: t.gender || '—',
-          docs: t.docs || {}
-        })),
-        documents: requiredDocs.map((d, idx) => {
-          const docData = getDocForRequirement(primaryTraveller, d);
-          const isUploaded = Boolean(docData && !docData.error);
-          return {
-            id: `doc_${idx + 1}`,
-            documentId: `doc_${idx + 1}`,
-            name: d.title,
-            documentType: d.title,
-            storageKey: docData?.storageKey || '',
-            status: isUploaded ? 'Verified' : 'Pending',
-            verificationStatus: isUploaded ? 'Verified' : 'Pending'
-          };
-        }),
-        passportOcr: {
-          frontStorageKey: ocrUploadedDoc?.storageKey || '',
-          backStorageKey: ocrBackUploadedDoc?.storageKey || '',
-          extractedData: ocrExtractedData,
-          fieldsConfirmed: true,
-          photoStorageKey: passportPhotoDoc?.storageKey || '',
-          photoValidationResult: passportPhotoValidation || null
-        },
-        passportPhoto: passportPhotoDoc ? {
-          documentId: passportPhotoDoc.documentId,
-          storageKey: passportPhotoDoc.storageKey,
-          originalFilename: passportPhotoDoc.originalFilename,
-          fileSize: passportPhotoDoc.fileSize || (passportPhotoFile?.size || 0),
-          mimeType: passportPhotoDoc.mimeType || 'image/jpeg',
-          validationResult: passportPhotoValidation || null
-        } : null,
-        submittedDate: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
-        status: APPLICATION_STATUS.APPLICATION_RECEIVED,
-        requiredAction: REQUIRED_ACTION.NONE,
-        adminMessage: 'Application received and securely registered with consulate queue.',
-        expectedDate: guaranteedDate,
-        expectedCompletion: guaranteedDate,
-        amountPaid: `₹${totalFee.toLocaleString('en-IN')}`,
-        amount: `₹${totalFee.toLocaleString('en-IN')}`,
-        additionalInformation: additionalInformation.trim(),
-        previousVisaRefusal: !!previousVisaRefusal,
-        previousVisaRefusalCountry: displayName,
-        previousVisaRefusalReason: previousVisaRefusal ? previousVisaRefusalReason.trim() : '',
-        verificationToken: phoneVerificationToken,
-        paymentMethod: selectedPaymentMethod.toUpperCase()
-      };
+      // 1. Resolve or create Application record with initial PENDING payment state
+      let finalRef = createdAppRefStore.current || createdApplicationRef;
 
-      const result = await applicationService.createApplication(newApp);
-      const finalRef = result?.referenceNumber || result?.data?.referenceNumber || applicationId;
+      if (!finalRef) {
+        const activeRequiredDocs = requiredDocs.filter((d) => d.isConditionallyActive !== false);
+        const aggregatedDocuments = [];
+        const seenDocKeys = new Set();
 
-      setReferenceId(finalRef);
-      setIsSubmitted(true);
+        // Shared application documents
+        activeRequiredDocs
+          .filter((d) => d.isShared)
+          .forEach((d) => {
+            const docData = sharedDocs?.[d.id];
+            if (docData && !docData.error && (docData.storageKey || docData.documentId)) {
+              const uniqueKey = `SHARED_${d.id}_${docData.storageKey || docData.documentId}`;
+              if (!seenDocKeys.has(uniqueKey)) {
+                seenDocKeys.add(uniqueKey);
+                aggregatedDocuments.push({
+                  id: docData.documentId || `shared_${d.id}`,
+                  documentId: docData.documentId || `shared_${d.id}`,
+                  travellerId: 'SHARED',
+                  documentCategory: 'SHARED_APPLICATION',
+                  requirementKey: d.id,
+                  name: docData.originalFilename || docData.name || d.title,
+                  documentType: d.title || d.name,
+                  storageKey: docData.storageKey || '',
+                  status: 'PENDING',
+                  verificationStatus: 'PENDING'
+                });
+              }
+            }
+          });
+
+        // Traveller-specific required and supplementary documents across ALL travellers (1..8)
+        travellers.forEach((t, tIdx) => {
+          const tId = t.id || `trav_${tIdx + 1}`;
+          activeRequiredDocs
+            .filter((d) => !d.isShared)
+            .forEach((d) => {
+              const docData = getDocForRequirement(t, d);
+              if (docData && !docData.error && (docData.storageKey || docData.documentId)) {
+                const uniqueKey = `${tId}_${d.id}_${docData.storageKey || docData.documentId}`;
+                if (!seenDocKeys.has(uniqueKey)) {
+                  seenDocKeys.add(uniqueKey);
+                  aggregatedDocuments.push({
+                    id: docData.documentId || `doc_${tId}_${d.id}`,
+                    documentId: docData.documentId || `doc_${tId}_${d.id}`,
+                    travellerId: tId,
+                    documentCategory: 'TRAVELLER',
+                    requirementKey: d.id,
+                    name: docData.originalFilename || docData.name || d.title,
+                    documentType: d.title || d.name,
+                    storageKey: docData.storageKey || '',
+                    status: 'PENDING',
+                    verificationStatus: 'PENDING'
+                  });
+                }
+              }
+            });
+        });
+
+        const newApp = {
+          id: applicationId,
+          applicationId: applicationId,
+          visaId: destination?._id || destination?.id || destination?.slug,
+          countryId: destination?.countryId || destination?.countrySlug || destination?.country || '',
+          countryName: displayName,
+          destination: displayName,
+          flagEmoji: flagEmoji || '✈️',
+          visaType: visaType,
+          travellerCount: travellers.length,
+          applicantName: `${primaryTraveller.firstName || ''} ${primaryTraveller.lastName || ''}`.trim() || primaryTraveller.name || 'Applicant',
+          applicantEmail: primaryTraveller.email || '',
+          applicantPhone: primaryPhone || '',
+          travellers: travellers.map((t, idx) => ({
+            id: t.id || `trav_${idx + 1}`,
+            travellerId: t.id || `trav_${idx + 1}`,
+            name: `${t.firstName || ''} ${t.lastName || ''}`.trim() || t.name || 'Applicant',
+            firstName: t.firstName || '',
+            lastName: t.lastName || '',
+            email: t.email || (idx === 0 ? primaryTraveller.email : ''),
+            phone: t.phone || (idx === 0 ? primaryTraveller.phone : ''),
+            passportNumber: (t.passportNumber && t.passportNumber !== 'Pending' && t.passportNumber !== '—') ? t.passportNumber.trim() : '',
+            placeOfIssue: (t.placeOfIssue && t.placeOfIssue !== '—') ? t.placeOfIssue.trim() : '',
+            issueDate: (t.issueDate && t.issueDate !== '—') ? t.issueDate.trim() : '',
+            expiryDate: (t.expiryDate && t.expiryDate !== '—') ? t.expiryDate.trim() : '',
+            nationality: t.nationality || '',
+            dob: (t.dob && t.dob !== '—') ? t.dob.trim() : '',
+            dateOfBirth: (t.dob && t.dob !== '—') ? t.dob.trim() : '',
+            gender: (t.gender && t.gender !== '—') ? t.gender : '',
+            fatherName: t.fatherName || '',
+            motherName: t.motherName || '',
+            spouseName: t.spouseName || '',
+            address: t.address || '',
+            fileNumber: t.fileNumber || '',
+            docs: t.docs || {}
+          })),
+          documents: aggregatedDocuments,
+          passportOcr: (() => {
+            const primaryOcr = travellerOcrMap[travellers[0]?.id] || currentOcr;
+            return {
+              frontStorageKey: primaryOcr.ocrUploadedDoc?.storageKey || '',
+              backStorageKey: primaryOcr.ocrBackUploadedDoc?.storageKey || '',
+              extractedData: primaryOcr.ocrExtractedData || ocrExtractedData,
+              fieldsConfirmed: true,
+              photoStorageKey: primaryOcr.passportPhotoDoc?.storageKey || '',
+              photoValidationResult: primaryOcr.passportPhotoValidation || null
+            };
+          })(),
+          passportPhoto: (() => {
+            const primaryOcr = travellerOcrMap[travellers[0]?.id] || currentOcr;
+            return primaryOcr.passportPhotoDoc ? {
+              documentId: primaryOcr.passportPhotoDoc.documentId,
+              storageKey: primaryOcr.passportPhotoDoc.storageKey,
+              originalFilename: primaryOcr.passportPhotoDoc.originalFilename,
+              fileSize: primaryOcr.passportPhotoDoc.fileSize || (primaryOcr.passportPhotoFile?.size || 0),
+              mimeType: primaryOcr.passportPhotoDoc.mimeType || 'image/jpeg',
+              validationResult: primaryOcr.passportPhotoValidation || null
+            } : null;
+          })(),
+          submittedDate: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
+          status: APPLICATION_STATUS.APPLICATION_RECEIVED,
+          requiredAction: REQUIRED_ACTION.NONE,
+          adminMessage: 'Application submitted.',
+          expectedDate: guaranteedDate,
+          expectedCompletion: guaranteedDate,
+          amountPaid: `₹${totalEmbassyFee.toLocaleString('en-IN')}`,
+          amount: `₹${totalFee.toLocaleString('en-IN')}`,
+          additionalInformation: additionalInformation.trim(),
+          previousVisaRefusal: !!previousVisaRefusal,
+          previousVisaRefusalCountry: displayName,
+          previousVisaRefusalReason: previousVisaRefusal ? previousVisaRefusalReason.trim() : '',
+          verificationToken: effectiveToken,
+          checkoutSessionId,
+          paymentMethod: 'UPI'
+        };
+
+        const result = await applicationService.createApplication(newApp);
+        finalRef = result?.referenceNumber || result?.data?.referenceNumber;
+        if (!finalRef) {
+          throw new Error('Server failed to allocate an application reference.');
+        }
+        createdAppRefStore.current = finalRef;
+        setCreatedApplicationRef(finalRef);
+        draftRevisionRef.current = null;
+        applicationService.deleteApplicationDraft({
+          visaSlug: destination?.slug || '',
+          countrySlug: destination?.countryId || ''
+        }).catch(() => {});
+        try {
+          if (typeof window !== 'undefined' && window.history?.replaceState) {
+            const nextUrl = new URL(window.location.href);
+            if (nextUrl.searchParams.get('resumeRef') !== finalRef) {
+              nextUrl.searchParams.set('resumeRef', finalRef);
+              window.history.replaceState(window.history.state, '', `${nextUrl.pathname}${nextUrl.search}`);
+            }
+          }
+        } catch {
+          // ignore
+        }
+
+        if (result?.governmentPaymentStatus === 'NO_PAYMENT_REQUIRED') {
+          clearCheckoutContinuity();
+          setPaymentStatus('success');
+          setReferenceId(finalRef);
+          setIsSubmitted(true);
+          setIsSubmitting(false);
+          return;
+        }
+      }
+
+      // 2. Request backend order creation (Authoritative amount from pricing snapshot)
+      const orderData = await paymentService.createPaymentOrder({
+        applicationId: finalRef,
+        paymentMethod: 'UPI',
+        paymentStage: 'GOVERNMENT_FEE'
+      });
+
+      if (orderData?.noPaymentRequired || orderData?.governmentPaymentStatus === 'NO_PAYMENT_REQUIRED') {
+        clearCheckoutContinuity();
+        setPaymentStatus('success');
+        setReferenceId(finalRef);
+        setIsSubmitted(true);
+        setIsSubmitting(false);
+        return;
+      }
+
+      // 3. Handle Gateway Checkout or Dev Mock
+      if (orderData.provider === 'RAZORPAY') {
+        const isLoaded = await paymentService.loadRazorpayScript();
+        if (!isLoaded || typeof window === 'undefined' || !window.Razorpay) {
+          throw new Error('Razorpay Checkout SDK failed to load. Please check your internet connection and try again.');
+        }
+
+        setPaymentStatus('awaiting_payment');
+
+        const razorpayOptions = {
+          key: orderData.keyId || import.meta.env.VITE_RAZORPAY_KEY_ID,
+          amount: Math.round(orderData.amount * 100),
+          currency: orderData.currency || 'INR',
+          name: 'NimuFly',
+          description: `Government / Embassy Fee - ${displayName} (${visaType})`,
+          order_id: orderData.orderId,
+          prefill: {
+            name: primaryTraveller.name || `${primaryTraveller.firstName} ${primaryTraveller.lastName}`.trim(),
+            email: primaryTraveller.email,
+            contact: primaryTraveller.phone
+          },
+          theme: {
+            color: '#082B61'
+          },
+          modal: {
+            ondismiss: () => {
+              setIsSubmitting(false);
+              setPaymentStatus('cancelled');
+              setPaymentErrors({ submit: 'Payment checkout was dismissed. You can retry whenever you are ready.' });
+            }
+          },
+          handler: async (response) => {
+            try {
+              setIsSubmitting(true);
+              setPaymentStatus('verifying');
+
+              const verifyResult = await paymentService.verifyPayment({
+                orderId: response.razorpay_order_id || orderData.orderId,
+                paymentId: response.razorpay_payment_id,
+                signature: response.razorpay_signature,
+                applicationId: finalRef
+              });
+
+              if (verifyResult?.success || verifyResult?.payment?.status === 'SUCCESS') {
+                clearCheckoutContinuity();
+                setPaymentStatus('success');
+                setReferenceId(finalRef);
+                setIsSubmitted(true);
+              } else {
+                throw new Error(verifyResult?.message || 'Payment verification failed at server.');
+              }
+            } catch (verifyErr) {
+              setIsSubmitting(false);
+              setPaymentStatus('failed');
+              const msg =
+                verifyErr?.response?.data?.message ||
+                verifyErr?.data?.message ||
+                verifyErr?.message ||
+                'Payment verification failed. Please contact support.';
+              setPaymentErrors({ submit: msg });
+            }
+          }
+        };
+
+        const rzp = new window.Razorpay(razorpayOptions);
+        rzp.on('payment.failed', (failedRes) => {
+          setIsSubmitting(false);
+          setPaymentStatus('failed');
+          const reason =
+            failedRes?.error?.description ||
+            failedRes?.error?.reason ||
+            'Payment failed at the gateway. You can retry safely.';
+          setPaymentErrors({ submit: reason });
+        });
+        rzp.open();
+      } else {
+        // Development Mock Payment verification
+        setPaymentStatus('verifying');
+        const verifyResult = await paymentService.verifyPayment({
+          orderId: orderData.orderId,
+          paymentId: `pay_mock_${Date.now()}`,
+          signature: `mock_sig_${Date.now()}`,
+          applicationId: finalRef
+        });
+
+        if (verifyResult?.success || verifyResult?.payment?.status === 'SUCCESS') {
+          clearCheckoutContinuity();
+          setPaymentStatus('success');
+          setReferenceId(finalRef);
+          setIsSubmitted(true);
+        } else {
+          throw new Error(verifyResult?.message || 'Payment verification failed.');
+        }
+      }
     } catch (err) {
       const msg =
         err?.response?.data?.message ||
         err?.data?.message ||
         err?.message ||
         'Submission or payment processing failed. Please try again.';
+      setPaymentStatus('failed');
       setPaymentErrors({ submit: msg });
-    } finally {
       setIsSubmitting(false);
     }
   };
@@ -1766,10 +3385,9 @@ export default function VisaApplicationPage() {
     if (feedbackRating < 1 || feedbackRating > 5) return;
     setFeedbackSubmitting(true);
     try {
-      await applicationService.submitFeedback(referenceId || applicationId, {
+      await applicationService.submitFeedback(referenceId || createdApplicationRef || applicationId, {
         rating: feedbackRating,
-        comment: feedbackComment.trim(),
-        userId: 'usr_mock_01'
+        comment: feedbackComment.trim()
       });
       setFeedbackSubmitted(true);
     } catch (e) {
@@ -1780,30 +3398,16 @@ export default function VisaApplicationPage() {
     }
   };
 
-  const handlePhoneMockUpload = () => {
-    setPhoneUploadSuccess(true);
-    requiredDocs.forEach((d) => {
-      handleSimulateUpload(effectiveActiveId, d.id);
-    });
-    setTimeout(() => {
-      setShowPhoneUploadModal(false);
-      setPhoneUploadSuccess(false);
-    }, 1200);
-  };
-
-  // Helper to determine field styling state
+  // Helper to determine field styling state (minimal: neutral default, red border only on error)
   const getFieldStyleClass = (t, field, isPrimary = false) => {
     const error = getFieldError(t, field, isPrimary);
-    const valid = isFieldValid(t, field, isPrimary);
     const isBlurred =
+      Boolean(blurredTravellerFields[`${t.id}_${field}`]) ||
       (field === 'email' && blurredEmailMap[effectiveActiveId]) ||
       (field === 'phone' && blurredPhoneMap[effectiveActiveId]);
 
     if ((submittedAttempted || isBlurred) && error) {
       return 'border-red-400 bg-red-50/15 focus:border-red-500 focus:ring-2 focus:ring-red-100';
-    }
-    if (valid) {
-      return 'border-emerald-300 bg-emerald-50/15 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15';
     }
     return 'border-slate-200 bg-white hover:border-slate-300 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15';
   };
@@ -1831,8 +3435,11 @@ export default function VisaApplicationPage() {
                 aria-label="NimuFly Home"
               >
                 <img
-                  src="/mrvisa-mascot.png"
+                  src="/mrvisa-mascot.webp"
                   alt="NimuFly Mascot"
+                  width={44}
+                  height={52}
+                  decoding="async"
                   className="h-10 sm:h-11 w-auto object-contain flex-shrink-0 transition-all duration-300 group-hover:scale-[1.03]"
                 />
                 <div className="flex flex-col justify-center select-none">
@@ -1857,22 +3464,13 @@ export default function VisaApplicationPage() {
               ) : currentStep === 'passport_upload' ? (
                 <button
                   type="button"
-                  onClick={() => setCurrentStep('name')}
+                  onClick={() => setCurrentStep(ocrTargetIndex > 0 ? 'travellers' : 'name')}
                   className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors py-1 px-2 rounded-lg hover:bg-slate-100/70 cursor-pointer"
                 >
                   <ArrowLeft size={14} />
                   <span>Back</span>
                 </button>
-              ) : currentStep === 'passport_processing' ? (
-                <button
-                  type="button"
-                  onClick={() => setCurrentStep('passport_upload')}
-                  className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors py-1 px-2 rounded-lg hover:bg-slate-100/70 cursor-pointer"
-                >
-                  <ArrowLeft size={14} />
-                  <span>Back</span>
-                </button>
-              ) : currentStep === 'passport_review' ? (
+              ) : ['passport_processing', 'passport_back_upload', 'passport_back_processing', 'passport_review'].includes(currentStep) ? (
                 <button
                   type="button"
                   onClick={() => setCurrentStep('passport_upload')}
@@ -1893,7 +3491,11 @@ export default function VisaApplicationPage() {
               ) : currentStep === 'travellers' ? (
                 <button
                   type="button"
-                  onClick={() => setCurrentStep(destination?.passportPhotoRequired !== false ? 'passport_photo' : 'passport_review')}
+                  onClick={() => {
+                    const lastOcrTargetId = activeTraveller?.id || travellers[0]?.id;
+                    if (lastOcrTargetId) setOcrTargetTravellerId(lastOcrTargetId);
+                    setCurrentStep(destination?.passportPhotoRequired !== false ? 'passport_photo' : 'passport_review');
+                  }}
                   className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors py-1 px-2 rounded-lg hover:bg-slate-100/70 cursor-pointer"
                 >
                   <ArrowLeft size={14} />
@@ -1941,8 +3543,14 @@ export default function VisaApplicationPage() {
               </div>
             </div>
 
-            {/* Right: Calculated Progress Indicator */}
+            {/* Right: Draft Status & Calculated Progress Indicator */}
             <div className="flex items-center gap-3">
+              {!isSubmitted && !createdApplicationRef && draftStatus === 'saved' && (
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200/70 px-2.5 py-0.5 rounded-full">
+                  <Check size={11} strokeWidth={2.5} />
+                  <span>Draft saved</span>
+                </span>
+              )}
               <span className="text-[11px] font-black tracking-wider text-[#2563EB] uppercase">
                 {progressPercentage}% COMPLETED
               </span>
@@ -2001,8 +3609,8 @@ export default function VisaApplicationPage() {
                     <span className="font-bold text-[#082B61]">{displayName} ({visaType})</span>
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[11px]">Amount Paid</span>
-                    <span className="font-bold text-[#082B61]">₹{totalFee.toLocaleString('en-IN')}</span>
+                    <span className="text-slate-400 block text-[11px]">Government Fee Paid</span>
+                    <span className="font-bold text-[#082B61]">₹{totalEmbassyFee.toLocaleString('en-IN')}</span>
                   </div>
                 </div>
               </div>
@@ -2109,7 +3717,7 @@ export default function VisaApplicationPage() {
 
               <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
                 <Link
-                  to={`/account?appId=${applicationId}`}
+                  to={`/account?appId=${referenceId || applicationId}`}
                   className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-full bg-[#2563EB] hover:bg-[#123B7A] text-white text-xs font-extrabold transition-all shadow-sm cursor-pointer"
                 >
                   <span>Track in My Account</span>
@@ -2144,7 +3752,10 @@ export default function VisaApplicationPage() {
               <button
                 type="button"
                 onClick={() => {
-                  if (ocrExtractedData.passportNumber || travellers[0]?.passportNumber) {
+                  const firstId = travellers[0]?.id;
+                  const firstOcr = travellerOcrMap[firstId];
+                  if (firstId) setOcrTargetTravellerId(firstId);
+                  if (firstOcr?.ocrExtractedData?.passportNumber || travellers[0]?.passportNumber) {
                     setCurrentStep('passport_review');
                   } else {
                     setCurrentStep('name');
@@ -2182,7 +3793,7 @@ export default function VisaApplicationPage() {
                     : 'text-slate-500 hover:text-[#082B61]'
                 } ${ocrExtractedData.passportNumber || travellers[0]?.passportNumber ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}
               >
-                {travellers.every((t, i) => getPersonalInfoStatus(t, i === 0).completed && getPassportInfoStatus(t).completed) ? (
+                {travellers.every((t, i) => isTravellerComplete(t, i === 0)) ? (
                   <span className="w-5 h-5 rounded-full bg-emerald-50 text-emerald-600 border border-emerald-200 flex items-center justify-center">
                     <Check size={12} strokeWidth={3} />
                   </span>
@@ -2198,7 +3809,7 @@ export default function VisaApplicationPage() {
               <button
                 type="button"
                 onClick={() => {
-                  if (travellers.every((t, i) => getPersonalInfoStatus(t, i === 0).completed && getPassportInfoStatus(t).completed)) {
+                  if (travellers.every((t, i) => isTravellerComplete(t, i === 0))) {
                     setCurrentStep('documents');
                   }
                 }}
@@ -2206,7 +3817,7 @@ export default function VisaApplicationPage() {
                   currentStep === 'documents'
                     ? 'text-[#2563EB] font-black'
                     : 'text-slate-500 hover:text-[#082B61]'
-                } ${travellers.every((t, i) => getPersonalInfoStatus(t, i === 0).completed && getPassportInfoStatus(t).completed) ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}
+                } ${travellers.every((t, i) => isTravellerComplete(t, i === 0)) ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}
               >
                 {travellers.every((t) => getDocsStatus(t).completed) ? (
                   <span className="w-5 h-5 rounded-full bg-emerald-50 text-emerald-600 border border-emerald-200 flex items-center justify-center">
@@ -2275,6 +3886,48 @@ export default function VisaApplicationPage() {
                 <span>Payment</span>
               </button>
             </div>
+
+            {/* ====================================================
+                HOSTED TESTING RESTRICTION & DRAFT RECOVERY BANNERS
+                ==================================================== */}
+            {hostedTestingStatus?.hostedTestingEnabled && !hostedTestingStatus?.unlocked && (
+              <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold">
+                  <AlertCircle size={15} className="text-amber-600 flex-shrink-0" />
+                  <span>
+                    NimuFly is currently in restricted owner testing mode. Public submissions and payments are temporarily paused.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {draftNotice && (
+              <div className="mb-4 p-3 rounded-2xl bg-blue-50 border border-blue-200 text-[#082B61] text-xs flex items-center justify-between gap-3">
+                <span className="font-medium">{draftNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setDraftNotice('')}
+                  className="text-slate-500 hover:text-[#082B61] font-bold cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {restoredFromDraft && !createdApplicationRef && !isSubmitted && (
+              <div className="mb-4 px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs flex items-center justify-between gap-3">
+                <span className="font-semibold text-[#082B61]">
+                  Resumed your saved visa application draft.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleDiscardDraftAndRestart}
+                  className="text-xs font-bold text-slate-500 hover:text-red-600 transition-colors cursor-pointer"
+                >
+                  Start fresh
+                </button>
+              </div>
+            )}
 
             {/* ====================================================
                 STEP 1: FULL NAME (Simple & Minimal)
@@ -2359,6 +4012,115 @@ export default function VisaApplicationPage() {
               </div>
             )}
 
+            {/* Persistent Multi-Traveller Navigation Bar across Passport & Traveller Steps */}
+            {['passport_upload', 'passport_processing', 'passport_back_upload', 'passport_back_processing', 'passport_review', 'passport_photo', 'travellers'].includes(currentStep) && (
+              <div className="flex overflow-x-auto sm:flex-wrap items-stretch gap-2.5 sm:gap-3 pb-1">
+                {travellers.map((t, index) => {
+                  const isPassportWorkflow = currentStep !== 'travellers';
+                  const isSelected = isPassportWorkflow
+                    ? t.id === effectiveOcrTargetId
+                    : t.id === effectiveActiveId;
+                  const hasName = (t.firstName || '').trim().length > 0;
+                  const label = hasName ? `${t.firstName} ${t.lastName || ''}`.trim() : `Traveller ${index + 1}`;
+                  const isPrimary = index === 0;
+                  const pDone = isTravellerComplete(t, isPrimary);
+                  const errorCount = getTravellerErrorsCount(t, isPrimary, 'travellers');
+                  const hasErrors = currentStep === 'travellers' && submittedAttempted && errorCount > 0;
+
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => handleSelectTravellerCard(t)}
+                      className={`flex-shrink-0 flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-left transition-all cursor-pointer select-none min-w-[185px] sm:min-w-[210px] ${
+                        isSelected
+                          ? 'bg-white border-[#2563EB] ring-2 ring-[#2563EB]/20 shadow-xs'
+                          : hasErrors
+                          ? 'bg-red-50/20 border-red-300 hover:border-red-400'
+                          : pDone
+                          ? 'bg-emerald-50/20 border-emerald-300/80 hover:border-emerald-400'
+                          : 'bg-white/80 border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                          {isPrimary ? 'Primary Traveller' : `Traveller ${index + 1}`}
+                        </span>
+                        <span className={`text-xs font-black truncate max-w-[120px] ${isSelected ? 'text-[#2563EB]' : 'text-[#082B61]'}`}>
+                          {label}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        {hasErrors ? (
+                          <span className="text-red-600 bg-red-50 px-2 py-0.5 rounded-full text-[10px] font-bold border border-red-200/60 flex items-center gap-0.5">
+                            <AlertCircle size={11} />
+                            <span>{errorCount} {errorCount === 1 ? 'error' : 'errors'}</span>
+                          </span>
+                        ) : pDone ? (
+                          <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full text-[10px] font-bold border border-emerald-200/60 flex items-center gap-0.5">
+                            <Check size={11} strokeWidth={3} />
+                            <span>Complete</span>
+                          </span>
+                        ) : (
+                          <span className="text-slate-400 bg-slate-50 px-2 py-0.5 rounded-full text-[10px] font-medium border border-slate-200/60">
+                            Incomplete
+                          </span>
+                        )}
+
+                        {travellers.length > 1 && !isPrimary && (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => handleRemoveTraveller(e, t.id)}
+                            className="text-slate-300 hover:text-red-500 p-1 rounded-md transition-colors ml-0.5 cursor-pointer"
+                            title="Remove traveller"
+                          >
+                            <X size={13} />
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+
+                {travellers.length < 8 && (
+                  <button
+                    type="button"
+                    onClick={handleAddTraveller}
+                    className="flex-shrink-0 inline-flex items-center justify-center gap-1.5 px-4 py-3 rounded-2xl border border-dashed border-slate-300 hover:border-[#2563EB] hover:bg-blue-50/30 text-xs font-bold text-[#2563EB] transition-all cursor-pointer whitespace-nowrap min-h-[54px]"
+                  >
+                    <Plus size={15} />
+                    <span>Add another traveller</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Always-mounted hidden file inputs so Change Front / Back buttons on passport_review work reliably */}
+            <input
+              type="file"
+              ref={passportFileInputRef}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handlePassportFrontUpload(file);
+                e.target.value = '';
+              }}
+              accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf"
+              className="hidden"
+            />
+            <input
+              type="file"
+              ref={passportBackInputRef}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handlePassportBackUpload(file);
+                e.target.value = '';
+              }}
+              accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf"
+              className="hidden"
+            />
+
             {/* ====================================================
                 STEP 2: PASSPORT UPLOAD
                 ==================================================== */}
@@ -2370,13 +4132,17 @@ export default function VisaApplicationPage() {
                 <div className="bg-white rounded-3xl p-8 sm:p-10 border border-slate-200/90 shadow-sm text-center space-y-6">
                   <div className="space-y-2">
                     <span className="text-[11px] font-extrabold tracking-wider uppercase text-[#2563EB] bg-[#2563EB]/10 px-3 py-1 rounded-full">
-                      Step 2 of 5 — Front Page
+                      {ocrTargetIndex > 0 || travellers.length > 1
+                        ? `Traveller ${ocrTargetIndex + 1} of ${travellers.length} — Front Page`
+                        : 'Step 2 of 5 — Front Page'}
                     </span>
                     <h1 className="text-2xl sm:text-3xl font-black text-[#082B61] tracking-tight leading-tight">
                       Passport,<br />photo page up
                     </h1>
                     <p className="text-sm sm:text-base text-slate-500 font-medium max-w-sm mx-auto">
-                      Upload the front photo page of your passport to begin verification.
+                      {ocrTargetIndex > 0
+                        ? `Upload the front photo page of Traveller ${ocrTargetIndex + 1}'s passport.`
+                        : 'Upload the front photo page of your passport to begin verification.'}
                     </p>
                   </div>
 
@@ -2406,18 +4172,6 @@ export default function VisaApplicationPage() {
                     </div>
                   )}
 
-                  {/* Hidden file input for front */}
-                  <input
-                    type="file"
-                    ref={passportFileInputRef}
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) handlePassportFrontUpload(file);
-                    }}
-                    accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf"
-                    className="hidden"
-                  />
-
                   {/* Upload Dropzone */}
                   <div
                     onClick={() => passportFileInputRef.current?.click()}
@@ -2445,12 +4199,21 @@ export default function VisaApplicationPage() {
                     </div>
                   </div>
 
-                  {/* Fallback to manual entry */}
-                  <div className="pt-2 text-center">
+                  {/* Back & Manual Fallback Footer */}
+                  <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
                     <button
                       type="button"
-                      onClick={handleSkipToManualDetails}
-                      className="text-xs font-semibold text-slate-400 hover:text-[#2563EB] transition-colors cursor-pointer inline-flex items-center gap-1"
+                      onClick={() => setCurrentStep(ocrTargetIndex > 0 ? 'travellers' : 'name')}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-slate-200 hover:border-slate-300 text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors cursor-pointer"
+                    >
+                      <ArrowLeft size={14} />
+                      <span>{ocrTargetIndex > 0 ? 'Back to Travellers' : 'Back'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSkipToManualDetails()}
+                      className="text-xs font-semibold text-slate-500 hover:text-[#2563EB] transition-colors cursor-pointer inline-flex items-center gap-1"
                     >
                       Having trouble? <span className="underline">Enter details manually</span>
                     </button>
@@ -2509,8 +4272,8 @@ export default function VisaApplicationPage() {
                         <h2 className="text-lg sm:text-xl font-black text-[#082B61] tracking-tight">
                           {isPdfPassport(passportFile) ? 'Reading passport document...' : 'Reading passport photo page...'}
                         </h2>
-                        <p className="text-xs text-slate-400 font-medium">
-                          Verifying passport details...
+                        <p className="text-xs text-slate-500 font-medium">
+                          Scanning passport fields (typically takes 10–20 seconds)...
                         </p>
                       </>
                     )}
@@ -2546,8 +4309,8 @@ export default function VisaApplicationPage() {
                   <div className="pt-2">
                     <button
                       type="button"
-                      onClick={handleSkipToManualDetails}
-                      className="text-xs font-semibold text-slate-400 hover:text-[#2563EB] transition-colors cursor-pointer"
+                      onClick={() => handleSkipToManualDetails()}
+                      className="text-xs font-semibold text-slate-500 hover:text-[#2563EB] transition-colors cursor-pointer"
                     >
                       Taking too long? <span className="underline">Enter details manually</span>
                     </button>
@@ -2567,7 +4330,9 @@ export default function VisaApplicationPage() {
                   <div className="space-y-2">
                     <div className="flex items-center justify-center gap-2">
                       <span className="text-[11px] font-extrabold tracking-wider uppercase text-[#2563EB] bg-[#2563EB]/10 px-3 py-1 rounded-full">
-                        Step 2 of 5 — Flip Passport
+                        {ocrTargetIndex > 0 || travellers.length > 1
+                          ? `Traveller ${ocrTargetIndex + 1} of ${travellers.length} — Flip Passport`
+                          : 'Step 2 of 5 — Flip Passport'}
                       </span>
                       {passportFile && (
                         <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2.5 py-0.5 rounded-full inline-flex items-center gap-1">
@@ -2577,7 +4342,7 @@ export default function VisaApplicationPage() {
                       )}
                     </div>
                     <h1 className="text-2xl sm:text-3xl font-black text-[#082B61] tracking-tight">
-                      Now flip your passport
+                      Now flip {ocrTargetIndex > 0 ? `Traveller ${ocrTargetIndex + 1}'s` : 'your'} passport
                     </h1>
                     <p className="text-sm sm:text-base text-slate-500 font-medium">
                       Upload the back side / second page
@@ -2610,18 +4375,6 @@ export default function VisaApplicationPage() {
                     </div>
                   )}
 
-                  {/* Hidden file input for back */}
-                  <input
-                    type="file"
-                    ref={passportBackInputRef}
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) handlePassportBackUpload(file);
-                    }}
-                    accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf"
-                    className="hidden"
-                  />
-
                   {/* Dropzone for Back Page */}
                   <div
                     onClick={() => passportBackInputRef.current?.click()}
@@ -2649,12 +4402,21 @@ export default function VisaApplicationPage() {
                     </div>
                   </div>
 
-                  {/* Skip back page fallback */}
-                  <div className="pt-2 text-center">
+                  {/* Back & Skip Footer */}
+                  <div className="pt-4 border-t border-slate-100 flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setCurrentStep('passport_upload')}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-slate-200 hover:border-slate-300 text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors cursor-pointer"
+                    >
+                      <ArrowLeft size={14} />
+                      <span>Back</span>
+                    </button>
+
                     <button
                       type="button"
                       onClick={handleSkipBackPage}
-                      className="text-xs font-semibold text-slate-400 hover:text-[#2563EB] transition-colors cursor-pointer inline-flex items-center gap-1"
+                      className="text-xs font-semibold text-slate-500 hover:text-[#2563EB] transition-colors cursor-pointer inline-flex items-center gap-1"
                     >
                       Skip this step
                     </button>
@@ -2720,13 +4482,21 @@ export default function VisaApplicationPage() {
                 STEP 4: REVIEW AUTO-FILLED PASSPORT DETAILS
                 ==================================================== */}
             {currentStep === 'passport_review' && (() => {
-              const validityReqMonths = destination?.passportValidityRequiredMonths || 6;
+              const reqMonths = Number(destination?.passportValidityRequiredMonths) > 0
+                ? Number(destination.passportValidityRequiredMonths)
+                : 0;
               const validityCheck = validateMinimumPassportValidity(
                 ocrExtractedData.expiryDate,
                 null,
-                validityReqMonths
+                reqMonths
               );
               const applicantAge = calculateAge(ocrExtractedData.dateOfBirth);
+              const reviewInputCls = (hasErr, extra = '') =>
+                `w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-semibold text-[#082B61] focus:outline-none transition-all ${
+                  hasErr
+                    ? 'border-red-400 bg-red-50/15 focus:border-red-500 focus:ring-2 focus:ring-red-100'
+                    : 'border-slate-200 bg-white focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20'
+                } ${extra}`;
 
               return (
                 <div className="max-w-4xl mx-auto py-8 sm:py-10">
@@ -2735,16 +4505,31 @@ export default function VisaApplicationPage() {
                     {/* Header */}
                     <div className="text-left space-y-1.5">
                       <span className="text-[11px] font-extrabold tracking-wider uppercase text-[#2563EB] bg-[#2563EB]/10 px-3 py-1 rounded-full">
-                        Step 3 of 5
+                        {ocrTargetIndex > 0 || travellers.length > 1
+                          ? `Traveller ${ocrTargetIndex + 1} of ${travellers.length} — Passport Review`
+                          : 'Step 3 of 5'}
                       </span>
                       <h1 className="text-2xl sm:text-3xl font-black text-[#082B61] tracking-tight">
-                        Review your passport details
+                        {ocrTargetIndex > 0 ? `Passport details — Traveller ${ocrTargetIndex + 1}` : 'Passport details'}
                       </h1>
                       <p className="text-xs sm:text-sm text-slate-500 font-medium">
-                        We've filled these details from your passport. Please check them carefully before continuing.
+                        Please review your passport details and complete any missing information.
                       </p>
                     </div>
 
+
+                    {/* Degraded / Manual Fallback Notice inside Passport Review */}
+                    {(passportUploadError?.type === 'ocr_unavailable' || passportBackUploadError?.type === 'ocr_unavailable') && (
+                      <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-left flex items-start gap-3">
+                        <AlertCircle size={18} className="text-amber-600 flex-shrink-0 mt-0.5" />
+                        <div className="text-xs text-amber-900 space-y-0.5">
+                          <span className="font-bold block">Automatic scanning paused — scan saved safely</span>
+                          <p className="font-medium text-amber-800">
+                            {passportUploadError?.message || passportBackUploadError?.message}
+                          </p>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Front + Back Consistency Mismatch Warning (Requirement 2) */}
                     {consistencyMismatches.length > 0 && (
@@ -2788,7 +4573,13 @@ export default function VisaApplicationPage() {
                             </span>
                           </div>
                           <div className="w-full aspect-[16/10] rounded-xl overflow-hidden border border-slate-200 bg-slate-900 shadow-2xs">
-                            {passportPreviewUrl ? (
+                            {isPdfPassport(passportFile) ? (
+                              <div className="w-full h-full flex flex-col items-center justify-center text-white gap-1.5 p-3">
+                                <FileText size={28} className="text-[#3B82F6]" />
+                                <span className="text-[11px] font-bold">PDF Passport Attached</span>
+                                <span className="text-[10px] text-slate-400 truncate max-w-[170px]">{passportFile?.name}</span>
+                              </div>
+                            ) : passportPreviewUrl ? (
                               <img src={passportPreviewUrl} alt="Passport Front" className="w-full h-full object-cover" />
                             ) : (
                               <div className="w-full h-full flex items-center justify-center text-slate-500 text-xs">No preview</div>
@@ -2799,7 +4590,7 @@ export default function VisaApplicationPage() {
                             onClick={() => passportFileInputRef.current?.click()}
                             className="w-full py-1.5 px-3 rounded-xl bg-white border border-slate-200 hover:border-[#2563EB] text-xs font-bold text-slate-600 hover:text-[#2563EB] transition-colors cursor-pointer shadow-2xs"
                           >
-                            Change Front Photo
+                            Change Front Document
                           </button>
                         </div>
 
@@ -2818,7 +4609,13 @@ export default function VisaApplicationPage() {
                             )}
                           </div>
                           <div className="w-full aspect-[16/10] rounded-xl overflow-hidden border border-slate-200 bg-slate-900 shadow-2xs">
-                            {passportBackPreviewUrl ? (
+                            {isPdfPassport(passportBackFile) ? (
+                              <div className="w-full h-full flex flex-col items-center justify-center text-white gap-1.5 p-3">
+                                <FileText size={26} className="text-[#3B82F6]" />
+                                <span className="text-[11px] font-bold">PDF Back Page</span>
+                                <span className="text-[10px] text-slate-400 truncate max-w-[170px]">{passportBackFile?.name}</span>
+                              </div>
+                            ) : passportBackPreviewUrl ? (
                               <img src={passportBackPreviewUrl} alt="Passport Back" className="w-full h-full object-cover" />
                             ) : (
                               <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 text-xs gap-1">
@@ -2832,7 +4629,7 @@ export default function VisaApplicationPage() {
                             onClick={() => passportBackInputRef.current?.click()}
                             className="w-full py-1.5 px-3 rounded-xl bg-white border border-slate-200 hover:border-[#2563EB] text-xs font-bold text-slate-600 hover:text-[#2563EB] transition-colors cursor-pointer shadow-2xs"
                           >
-                            {passportBackFile ? 'Change Back Photo' : '+ Upload Back Page'}
+                            {passportBackFile ? 'Change Back Document' : '+ Upload Back Page'}
                           </button>
                         </div>
                       </div>
@@ -2849,122 +4646,118 @@ export default function VisaApplicationPage() {
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                             {/* Full Name */}
                             <div className="sm:col-span-2 space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Full name *</label>
-                                {isOcrNameAuthoritative ? (
-                                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200/60 px-2 py-0.5 rounded-full">
-                                    <Check size={12} strokeWidth={3} className="text-emerald-600" />
-                                    Passport verified
-                                  </span>
-                                ) : (
-                                  renderConfidenceBadge('fullName')
-                                )}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Full name<span className="text-rose-500 ml-0.5">*</span>
+                              </label>
                               <input
                                 type="text"
                                 value={ocrExtractedData.fullName}
-                                onChange={(e) => {
-                                  if (!isOcrNameAuthoritative) {
-                                    handleReviewFieldChange('fullName', e.target.value);
-                                  }
-                                }}
-                                readOnly={isOcrNameAuthoritative}
+                                onChange={(e) => handleReviewFieldChange('fullName', e.target.value)}
+                                onBlur={() => handleReviewFieldBlur('fullName')}
                                 placeholder="e.g. Rahul Sharma"
-                                className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-semibold transition-all ${
-                                  isOcrNameAuthoritative
-                                    ? 'bg-slate-50/80 border-slate-200 text-[#082B61] select-none cursor-default'
-                                    : 'border-slate-200 text-[#082B61] focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none'
-                                }`}
+                                className={reviewInputCls(Boolean(ocrReviewErrors.fullName))}
                               />
                               {ocrReviewErrors.fullName && (
-                                <p className="text-[11px] font-semibold text-rose-600">{ocrReviewErrors.fullName}</p>
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.fullName}</p>
                               )}
                             </div>
 
                             {/* Date of Birth with Calculated Age */}
                             <div className="space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">
-                                  Date of birth *
-                                  {applicantAge !== null && (
-                                    <span className="text-[11px] font-semibold text-slate-500 ml-1.5 font-normal">
-                                      ({applicantAge} yrs old)
-                                    </span>
-                                  )}
-                                </label>
-                                {renderConfidenceBadge('dateOfBirth')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Date of birth<span className="text-rose-500 ml-0.5">*</span>
+                                {applicantAge !== null && (
+                                  <span className="text-[11px] font-semibold text-slate-500 ml-1.5 font-normal">
+                                    ({applicantAge} yrs old)
+                                  </span>
+                                )}
+                              </label>
                               <input
                                 type="date"
+                                max={new Date().toISOString().split('T')[0]}
                                 value={ocrExtractedData.dateOfBirth}
                                 onChange={(e) => handleReviewFieldChange('dateOfBirth', e.target.value)}
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none"
+                                onBlur={() => handleReviewFieldBlur('dateOfBirth')}
+                                className={reviewInputCls(Boolean(ocrReviewErrors.dateOfBirth))}
                               />
                               {ocrReviewErrors.dateOfBirth && (
-                                <p className="text-[11px] font-semibold text-rose-600">{ocrReviewErrors.dateOfBirth}</p>
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.dateOfBirth}</p>
                               )}
                             </div>
 
                             {/* Gender */}
                             <div className="space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Gender *</label>
-                                {renderConfidenceBadge('gender')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Gender<span className="text-rose-500 ml-0.5">*</span>
+                              </label>
                               <select
-                                value={ocrExtractedData.gender || 'Male'}
+                                value={ocrExtractedData.gender || ''}
                                 onChange={(e) => handleReviewFieldChange('gender', e.target.value)}
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] bg-white focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none cursor-pointer"
+                                onBlur={() => handleReviewFieldBlur('gender')}
+                                className={reviewInputCls(Boolean(ocrReviewErrors.gender), 'cursor-pointer')}
                               >
+                                <option value="">Select gender</option>
                                 <option value="Male">Male</option>
                                 <option value="Female">Female</option>
                                 <option value="Other">Other</option>
                               </select>
+                              {ocrReviewErrors.gender && (
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.gender}</p>
+                              )}
                             </div>
 
                             {/* Nationality */}
                             <div className="sm:col-span-2 space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Nationality *</label>
-                                {renderConfidenceBadge('nationality')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Nationality<span className="text-rose-500 ml-0.5">*</span>
+                              </label>
                               <input
                                 type="text"
-                                value={ocrExtractedData.nationality}
+                                value={ocrExtractedData.nationality || ''}
                                 onChange={(e) => handleReviewFieldChange('nationality', e.target.value)}
+                                onBlur={() => handleReviewFieldBlur('nationality')}
                                 placeholder="e.g. Indian"
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none"
+                                className={reviewInputCls(Boolean(ocrReviewErrors.nationality))}
                               />
+                              {ocrReviewErrors.nationality && (
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.nationality}</p>
+                              )}
                             </div>
 
-                            {/* Father's Name */}
+                            {/* Father's Name (Optional) */}
                             <div className="space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Father's / Guardian's Name</label>
-                                {renderConfidenceBadge('fatherName')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Father&apos;s / Guardian&apos;s Name
+                              </label>
                               <input
                                 type="text"
                                 value={ocrExtractedData.fatherName}
                                 onChange={(e) => handleReviewFieldChange('fatherName', e.target.value)}
-                                placeholder="e.g. Suresh Sharma"
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none"
+                                onBlur={() => handleReviewFieldBlur('fatherName')}
+                                placeholder="Optional"
+                                className={reviewInputCls(Boolean(ocrReviewErrors.fatherName))}
                               />
+                              {ocrReviewErrors.fatherName && (
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.fatherName}</p>
+                              )}
                             </div>
 
-                            {/* Mother's Name */}
+                            {/* Mother's Name (Optional) */}
                             <div className="space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Mother's Name</label>
-                                {renderConfidenceBadge('motherName')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Mother&apos;s Name
+                              </label>
                               <input
                                 type="text"
                                 value={ocrExtractedData.motherName}
                                 onChange={(e) => handleReviewFieldChange('motherName', e.target.value)}
-                                placeholder="e.g. Sunita Sharma"
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none"
+                                onBlur={() => handleReviewFieldBlur('motherName')}
+                                placeholder="Optional"
+                                className={reviewInputCls(Boolean(ocrReviewErrors.motherName))}
                               />
+                              {ocrReviewErrors.motherName && (
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.motherName}</p>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -2978,138 +4771,125 @@ export default function VisaApplicationPage() {
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                             {/* Passport Number */}
                             <div className="sm:col-span-2 space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Passport number *</label>
-                                {renderConfidenceBadge('passportNumber')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Passport number<span className="text-rose-500 ml-0.5">*</span>
+                              </label>
                               <input
                                 type="text"
                                 value={ocrExtractedData.passportNumber}
                                 onChange={(e) => handleReviewFieldChange('passportNumber', e.target.value.toUpperCase())}
+                                onBlur={() => handleReviewFieldBlur('passportNumber')}
                                 placeholder="e.g. Z9876543"
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] uppercase focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none"
+                                className={reviewInputCls(Boolean(ocrReviewErrors.passportNumber), 'uppercase')}
                               />
                               {ocrReviewErrors.passportNumber && (
-                                <p className="text-[11px] font-semibold text-rose-600">{ocrReviewErrors.passportNumber}</p>
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.passportNumber}</p>
                               )}
                             </div>
 
                             {/* Date of Issue */}
                             <div className="space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Date of issue</label>
-                                {renderConfidenceBadge('issueDate')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Date of issue<span className="text-rose-500 ml-0.5">*</span>
+                              </label>
                               <input
                                 type="date"
+                                max={new Date().toISOString().split('T')[0]}
                                 value={ocrExtractedData.issueDate}
                                 onChange={(e) => handleReviewFieldChange('issueDate', e.target.value)}
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none"
+                                onBlur={() => handleReviewFieldBlur('issueDate')}
+                                className={reviewInputCls(Boolean(ocrReviewErrors.issueDate))}
                               />
                               {ocrReviewErrors.issueDate && (
-                                <p className="text-[11px] font-semibold text-rose-600">{ocrReviewErrors.issueDate}</p>
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.issueDate}</p>
                               )}
                             </div>
 
                             {/* Date of Expiry */}
                             <div className="space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Date of expiry *</label>
-                                {renderConfidenceBadge('expiryDate')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Date of expiry<span className="text-rose-500 ml-0.5">*</span>
+                              </label>
                               <input
                                 type="date"
                                 value={ocrExtractedData.expiryDate}
                                 onChange={(e) => handleReviewFieldChange('expiryDate', e.target.value)}
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none"
+                                onBlur={() => handleReviewFieldBlur('expiryDate')}
+                                className={reviewInputCls(Boolean(ocrReviewErrors.expiryDate))}
                               />
                               {ocrReviewErrors.expiryDate && (
-                                <p className="text-[11px] font-semibold text-rose-600">{ocrReviewErrors.expiryDate}</p>
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.expiryDate}</p>
                               )}
                             </div>
 
                             {/* Place of Issue */}
                             <div className="sm:col-span-2 space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Place of issue</label>
-                                {renderConfidenceBadge('placeOfIssue')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Place of issue<span className="text-rose-500 ml-0.5">*</span>
+                              </label>
                               <input
                                 type="text"
                                 value={ocrExtractedData.placeOfIssue || ''}
                                 onChange={(e) => handleReviewFieldChange('placeOfIssue', e.target.value)}
+                                onBlur={() => handleReviewFieldBlur('placeOfIssue')}
                                 placeholder="e.g. Amritsar"
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none"
+                                className={reviewInputCls(Boolean(ocrReviewErrors.placeOfIssue))}
                               />
+                              {ocrReviewErrors.placeOfIssue && (
+                                <p className="text-[11px] font-semibold text-red-600">{ocrReviewErrors.placeOfIssue}</p>
+                              )}
                             </div>
 
-                            {/* Permanent Address */}
+                            {/* Permanent Address (Optional) */}
                             <div className="sm:col-span-2 space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-[#082B61]">Permanent Address</label>
-                                {renderConfidenceBadge('address')}
-                              </div>
+                              <label className="text-xs font-bold text-[#082B61] block">
+                                Permanent Address
+                              </label>
                               <textarea
                                 rows={2}
                                 value={ocrExtractedData.address || ''}
                                 onChange={(e) => handleReviewFieldChange('address', e.target.value)}
-                                placeholder="e.g. Flat 101, Palm Street, Amritsar, Punjab"
+                                placeholder="Optional"
                                 className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-[#082B61] focus:border-[#2563EB] focus:ring-1 focus:ring-[#2563EB]/20 focus:outline-none resize-none"
                               />
                             </div>
                           </div>
                         </div>
 
-                        {/* Strict 10-year rule warning banner */}
+                        {/* Cross-field date rule error */}
                         {ocrReviewErrors.dateRule && (
-                          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700 flex items-center gap-2">
+                          <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700 flex items-center gap-2">
                             <AlertCircle size={16} className="flex-shrink-0" />
                             <span>{ocrReviewErrors.dateRule}</span>
                           </div>
                         )}
 
-                        {/* Age eligibility restriction error */}
-                        {ocrReviewErrors.ageRule && (
-                          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700 flex items-center gap-2">
-                            <AlertCircle size={16} className="flex-shrink-0" />
-                            <span>{ocrReviewErrors.ageRule}</span>
-                          </div>
-                        )}
-
-                        {/* Minimum Passport Validity Warning (Requirement 4) */}
-                        {!validityCheck.isValid && ocrExtractedData.expiryDate && (
+                        {/* Minimum Passport Validity Warning */}
+                        {!validityCheck.isValid && ocrExtractedData.expiryDate && !ocrReviewErrors.expiryDate && (
                           <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800 flex items-center gap-2.5">
                             <AlertCircle size={16} className="flex-shrink-0 text-amber-600" />
                             <span>{validityCheck.warning}</span>
                           </div>
                         )}
 
-                        {/* Minimal Verified State */}
-                        <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200/80 flex items-center justify-between text-left">
-                          <div className="flex items-center gap-2 text-emerald-800 text-xs font-bold">
-                            <CheckCircle2 size={16} className="text-emerald-600 flex-shrink-0" />
-                            <span>Passport details verified</span>
-                          </div>
-                          <span className="text-[11px] text-emerald-700 font-medium">Ready to continue</span>
-                        </div>
-
                       </div>
                     </div>
 
                     {/* Actions */}
-                    <div className="pt-4 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-100">
+                    <div className="pt-4 flex items-center justify-between gap-3 border-t border-slate-100">
                       <button
                         type="button"
                         onClick={() => setCurrentStep('passport_upload')}
-                        className="text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors py-2 px-3 rounded-xl hover:bg-slate-100 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-slate-200 hover:border-slate-300 text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors cursor-pointer"
                       >
-                        Change Passport Photo
+                        <ArrowLeft size={14} />
+                        <span>Back</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={handleConfirmPassportReview}
-                        className="w-full sm:w-auto py-3.5 px-8 rounded-full bg-[#2563EB] hover:bg-[#1d4ed8] text-white font-bold text-sm shadow-md hover:shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2"
+                        className="py-3 px-7 sm:px-8 rounded-full bg-[#2563EB] hover:bg-[#1d4ed8] text-white font-bold text-xs sm:text-sm shadow-md hover:shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2"
                       >
                         <span>Looks correct — Continue</span>
                         <ArrowRight size={16} />
@@ -3129,11 +4909,16 @@ export default function VisaApplicationPage() {
             })()}
 
             {/* ====================================================
-                STEP 1.5: PASSPORT-SIZE PHOTOGRAPH (Quality & Compliance)
+                STEP 1.5: PASSPORT-SIZE PHOTOGRAPH (Simplified Mandatory Upload)
                 ==================================================== */}
             {currentStep === 'passport_photo' && (
               <PassportPhotoUploadCard
-                destination={destination}
+                travellerLabel={
+                  ocrTargetIndex > 0 || travellers.length > 1
+                    ? `Traveller ${ocrTargetIndex + 1} of ${travellers.length} — Photograph`
+                    : ''
+                }
+                isMandatory={isPhotoMandatory}
                 photoFile={passportPhotoFile}
                 previewUrl={passportPhotoPreviewUrl}
                 isUploading={isUploadingPassportPhoto}
@@ -3142,7 +4927,6 @@ export default function VisaApplicationPage() {
                 error={passportPhotoError}
                 onUpload={handlePassportPhotoUpload}
                 onConfirm={handleConfirmPassportPhoto}
-                onSkip={handleSkipPassportPhoto}
                 onBack={() => setCurrentStep('passport_review')}
               />
             )}
@@ -3163,95 +4947,11 @@ export default function VisaApplicationPage() {
                   </p>
                 </div>
 
-                {/* Traveller Switcher Cards */}
-                <div className="flex flex-wrap items-stretch gap-3">
-                  {travellers.map((t, index) => {
-                    const isSelected = t.id === effectiveActiveId;
-                    const hasName = t.firstName.trim().length > 0;
-                    const label = hasName ? `${t.firstName} ${t.lastName || ''}`.trim() : `Traveller ${index + 1}`;
-                    const isPrimary = index === 0;
-                    const pDone = getPersonalInfoStatus(t, isPrimary).completed && getPassportInfoStatus(t).completed;
-                    const errorCount = getTravellerErrorsCount(t, isPrimary, 'travellers');
-                    const hasErrors = submittedAttempted && errorCount > 0;
-
-                    return (
-                      <button
-                        key={t.id}
-                        type="button"
-                        onClick={() => setActiveTravellerId(t.id)}
-                        className={`flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-left transition-all cursor-pointer select-none min-w-[190px] sm:min-w-[210px] ${
-                          isSelected
-                            ? 'bg-white border-[#2563EB] ring-2 ring-[#2563EB]/20 shadow-xs'
-                            : hasErrors
-                            ? 'bg-red-50/20 border-red-300 hover:border-red-400'
-                            : pDone
-                            ? 'bg-emerald-50/20 border-emerald-300/80 hover:border-emerald-400'
-                            : 'bg-white/80 border-slate-200 hover:border-slate-300'
-                        }`}
-                      >
-                        <div className="flex flex-col min-w-0">
-                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
-                            {isPrimary ? 'Primary Traveller' : `Traveller ${index + 1}`}
-                          </span>
-                          <span className={`text-xs font-black truncate max-w-[120px] ${isSelected ? 'text-[#2563EB]' : 'text-[#082B61]'}`}>
-                            {label}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 flex-shrink-0">
-                          {hasErrors ? (
-                            <span className="text-red-600 bg-red-50 px-2 py-0.5 rounded-full text-[10px] font-bold border border-red-200/60 flex items-center gap-0.5">
-                              <AlertCircle size={11} />
-                              <span>{errorCount} {errorCount === 1 ? 'error' : 'errors'}</span>
-                            </span>
-                          ) : pDone ? (
-                            <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full text-[10px] font-bold border border-emerald-200/60 flex items-center gap-0.5">
-                              <Check size={11} strokeWidth={3} />
-                              <span>Complete</span>
-                            </span>
-                          ) : (
-                            <span className="text-slate-400 bg-slate-50 px-2 py-0.5 rounded-full text-[10px] font-medium border border-slate-200/60">
-                              Incomplete
-                            </span>
-                          )}
-
-                          {travellers.length > 1 && (
-                            <span
-                              role="button"
-                              tabIndex={0}
-                              onClick={(e) => handleRemoveTraveller(e, t.id)}
-                              className="text-slate-300 hover:text-red-500 p-1 rounded-md transition-colors ml-0.5 cursor-pointer"
-                              title="Remove traveller"
-                            >
-                              <X size={13} />
-                            </span>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-
-                  {travellers.length < 8 && (
-                    <button
-                      type="button"
-                      onClick={handleAddTraveller}
-                      className="inline-flex items-center justify-center gap-1.5 px-4 py-3 rounded-2xl border border-dashed border-slate-300 hover:border-[#2563EB] hover:bg-blue-50/30 text-xs font-bold text-[#2563EB] transition-all cursor-pointer whitespace-nowrap min-h-[54px]"
-                    >
-                      <Plus size={15} />
-                      <span>Add another traveller</span>
-                    </button>
-                  )}
-                </div>
-
                 {/* Central Traveller Card */}
-                <div className={`bg-white rounded-3xl p-6 sm:p-8 border shadow-xs space-y-7 transition-all ${
-                  personalStatus.completed && passportStatus.completed
-                    ? 'border-emerald-300/80 ring-1 ring-emerald-300/40'
-                    : 'border-slate-200/80'
-                }`}>
+                <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200/80 shadow-xs space-y-7 transition-all">
                   
                   {/* Card Header */}
-                  <div className="flex items-center justify-between pb-4 border-b border-slate-100">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
                     <div>
                       <span className="text-[10px] font-extrabold text-[#2563EB] uppercase tracking-wider block">
                         {activeIndex === 0 ? 'Primary Applicant' : `Applicant ${activeIndex + 1}`}
@@ -3261,65 +4961,43 @@ export default function VisaApplicationPage() {
                         {activeTraveller.firstName && ` — ${activeTraveller.firstName} ${activeTraveller.lastName || ''}`}
                       </h2>
                     </div>
-                    {personalStatus.completed && passportStatus.completed && (
-                      <span className="inline-flex items-center gap-1.5 text-emerald-700 bg-emerald-50 px-3 py-1 rounded-full text-xs font-bold border border-emerald-200/60">
-                        <Check size={13} strokeWidth={3} />
-                        <span>All Details Verified</span>
-                      </span>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => startTravellerPassportFlow(activeTraveller.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 hover:border-[#2563EB] bg-slate-50 hover:bg-blue-50/40 text-xs font-bold text-[#2563EB] transition-colors cursor-pointer"
+                    >
+                      <Upload size={13} />
+                      <span>{activeTraveller.docs?.passport || activeTraveller.passportNumber ? 'Re-scan Passport' : 'Upload Passport'}</span>
+                    </button>
                   </div>
 
                   {/* Section 1: Personal Information */}
                   <div className="space-y-4">
                     <div className="flex items-center justify-between pb-2 border-b border-slate-100/70">
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-sm font-black text-[#082B61]">Personal Information</h3>
-                        {personalStatus.completed && (
-                          <span className="text-emerald-600 flex items-center gap-0.5 text-xs font-bold">
-                            <Check size={13} strokeWidth={3} />
-                          </span>
-                        )}
-                      </div>
+                      <h3 className="text-sm font-black text-[#082B61]">Personal Information</h3>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-5">
                       {/* First Name */}
                       <div>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <label className="text-xs font-bold text-[#082B61] block leading-none">
-                            First Name *
-                          </label>
-                          {activeIndex === 0 && isOcrNameAuthoritative && (
-                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200/60">
-                              Passport verified
-                            </span>
-                          )}
-                        </div>
+                        <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
+                          First Name<span className="text-rose-500 ml-0.5">*</span>
+                        </label>
                         <div className="relative">
                           <input
                             ref={(el) => (fieldRefs.current[`${effectiveActiveId}_firstName`] = el)}
                             type="text"
                             placeholder=""
                             value={activeTraveller.firstName}
-                            onChange={(e) => {
-                              if (!(activeIndex === 0 && isOcrNameAuthoritative)) {
-                                handleFieldChange('firstName', e.target.value);
-                              }
-                            }}
-                            readOnly={activeIndex === 0 && isOcrNameAuthoritative}
-                            className={`w-full px-3.5 py-2.5 pr-9 rounded-xl border text-xs sm:text-sm font-medium transition-all focus:outline-none ${
-                              activeIndex === 0 && isOcrNameAuthoritative
-                                ? 'bg-slate-50/80 border-slate-200 text-[#082B61] select-none cursor-default'
-                                : getFieldStyleClass(activeTraveller, 'firstName', activeIndex === 0)
-                            }`}
+                            onChange={(e) => handleFieldChange('firstName', e.target.value)}
+                            onBlur={() => setBlurredTravellerFields((prev) => ({ ...prev, [`${effectiveActiveId}_firstName`]: true }))}
+                            className={`w-full px-3.5 py-2.5 pr-9 rounded-xl border text-xs sm:text-sm font-medium transition-all focus:outline-none ${getFieldStyleClass(activeTraveller, 'firstName', activeIndex === 0)}`}
                           />
-                          {isFieldValid(activeTraveller, 'firstName', activeIndex === 0) ? (
-                            <Check size={14} className="text-emerald-600 stroke-[3] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : submittedAttempted && getFieldError(activeTraveller, 'firstName', activeIndex === 0) ? (
+                          {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_firstName`]) && getFieldError(activeTraveller, 'firstName', activeIndex === 0) && (
                             <AlertCircle size={15} className="text-red-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : null}
+                          )}
                         </div>
-                        {submittedAttempted && getFieldError(activeTraveller, 'firstName', activeIndex === 0) && (
+                        {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_firstName`]) && getFieldError(activeTraveller, 'firstName', activeIndex === 0) && (
                           <span className="text-[11px] font-medium text-red-600 mt-1 block">
                             {getFieldError(activeTraveller, 'firstName', activeIndex === 0)}
                           </span>
@@ -3328,41 +5006,24 @@ export default function VisaApplicationPage() {
 
                       {/* Last Name */}
                       <div>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <label className="text-xs font-bold text-[#082B61] block leading-none">
-                            Last Name *
-                          </label>
-                          {activeIndex === 0 && isOcrNameAuthoritative && (
-                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200/60">
-                              Passport verified
-                            </span>
-                          )}
-                        </div>
+                        <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
+                          Last Name
+                        </label>
                         <div className="relative">
                           <input
                             ref={(el) => (fieldRefs.current[`${effectiveActiveId}_lastName`] = el)}
                             type="text"
                             placeholder=""
                             value={activeTraveller.lastName}
-                            onChange={(e) => {
-                              if (!(activeIndex === 0 && isOcrNameAuthoritative)) {
-                                handleFieldChange('lastName', e.target.value);
-                              }
-                            }}
-                            readOnly={activeIndex === 0 && isOcrNameAuthoritative}
-                            className={`w-full px-3.5 py-2.5 pr-9 rounded-xl border text-xs sm:text-sm font-medium transition-all focus:outline-none ${
-                              activeIndex === 0 && isOcrNameAuthoritative
-                                ? 'bg-slate-50/80 border-slate-200 text-[#082B61] select-none cursor-default'
-                                : getFieldStyleClass(activeTraveller, 'lastName', activeIndex === 0)
-                            }`}
+                            onChange={(e) => handleFieldChange('lastName', e.target.value)}
+                            onBlur={() => setBlurredTravellerFields((prev) => ({ ...prev, [`${effectiveActiveId}_lastName`]: true }))}
+                            className={`w-full px-3.5 py-2.5 pr-9 rounded-xl border text-xs sm:text-sm font-medium transition-all focus:outline-none ${getFieldStyleClass(activeTraveller, 'lastName', activeIndex === 0)}`}
                           />
-                          {isFieldValid(activeTraveller, 'lastName', activeIndex === 0) ? (
-                            <Check size={14} className="text-emerald-600 stroke-[3] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : submittedAttempted && getFieldError(activeTraveller, 'lastName', activeIndex === 0) ? (
+                          {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_lastName`]) && getFieldError(activeTraveller, 'lastName', activeIndex === 0) && (
                             <AlertCircle size={15} className="text-red-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : null}
+                          )}
                         </div>
-                        {submittedAttempted && getFieldError(activeTraveller, 'lastName', activeIndex === 0) && (
+                        {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_lastName`]) && getFieldError(activeTraveller, 'lastName', activeIndex === 0) && (
                           <span className="text-[11px] font-medium text-red-600 mt-1 block">
                             {getFieldError(activeTraveller, 'lastName', activeIndex === 0)}
                           </span>
@@ -3372,7 +5033,7 @@ export default function VisaApplicationPage() {
                       {/* Date of Birth */}
                       <div>
                         <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
-                          Date of Birth *
+                          Date of Birth<span className="text-rose-500 ml-0.5">*</span>
                         </label>
                         <div className="relative">
                           <input
@@ -3382,19 +5043,18 @@ export default function VisaApplicationPage() {
                             max={new Date().toISOString().split('T')[0]}
                             value={activeTraveller.dob}
                             onChange={(e) => handleFieldChange('dob', e.target.value)}
+                            onBlur={() => setBlurredTravellerFields((prev) => ({ ...prev, [`${effectiveActiveId}_dob`]: true }))}
                             className={`w-full px-3.5 py-2.5 pr-9 rounded-xl border text-xs sm:text-sm font-medium text-[#082B61] transition-all focus:outline-none ${getFieldStyleClass(
                               activeTraveller,
                               'dob',
                               activeIndex === 0
                             )}`}
                           />
-                          {isFieldValid(activeTraveller, 'dob', activeIndex === 0) ? (
-                            <Check size={14} className="text-emerald-600 stroke-[3] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : submittedAttempted && getFieldError(activeTraveller, 'dob', activeIndex === 0) ? (
+                          {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_dob`]) && getFieldError(activeTraveller, 'dob', activeIndex === 0) && (
                             <AlertCircle size={15} className="text-red-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : null}
+                          )}
                         </div>
-                        {submittedAttempted && getFieldError(activeTraveller, 'dob', activeIndex === 0) && (
+                        {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_dob`]) && getFieldError(activeTraveller, 'dob', activeIndex === 0) && (
                           <span className="text-[11px] font-medium text-red-600 mt-1 block">
                             {getFieldError(activeTraveller, 'dob', activeIndex === 0)}
                           </span>
@@ -3404,40 +5064,68 @@ export default function VisaApplicationPage() {
                       {/* Gender */}
                       <div>
                         <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
-                          Gender *
+                          Gender<span className="text-rose-500 ml-0.5">*</span>
                         </label>
                         <select
-                          value={activeTraveller.gender}
+                          ref={(el) => (fieldRefs.current[`${effectiveActiveId}_gender`] = el)}
+                          value={activeTraveller.gender || ''}
                           onChange={(e) => handleFieldChange('gender', e.target.value)}
-                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm font-medium text-[#082B61] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 transition-all"
+                          onBlur={() => setBlurredTravellerFields((prev) => ({ ...prev, [`${effectiveActiveId}_gender`]: true }))}
+                          className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium text-[#082B61] focus:outline-none transition-all ${getFieldStyleClass(
+                            activeTraveller,
+                            'gender',
+                            activeIndex === 0
+                          )}`}
                         >
+                          <option value="">Select gender</option>
                           <option value="Male">Male</option>
                           <option value="Female">Female</option>
                           <option value="Other">Other</option>
                         </select>
+                        {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_gender`]) && getFieldError(activeTraveller, 'gender', activeIndex === 0) && (
+                          <span className="text-[11px] font-medium text-red-600 mt-1 block">
+                            {getFieldError(activeTraveller, 'gender', activeIndex === 0)}
+                          </span>
+                        )}
                       </div>
 
                       {/* Nationality */}
                       <div className="sm:col-span-2">
                         <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
-                          Nationality *
+                          Nationality<span className="text-rose-500 ml-0.5">*</span>
                         </label>
                         <select
-                          value={activeTraveller.nationality || 'Indian'}
+                          ref={(el) => (fieldRefs.current[`${effectiveActiveId}_nationality`] = el)}
+                          value={activeTraveller.nationality || ''}
                           onChange={(e) => handleFieldChange('nationality', e.target.value)}
-                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm font-medium text-[#082B61] focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 transition-all"
+                          onBlur={() => setBlurredTravellerFields((prev) => ({ ...prev, [`${effectiveActiveId}_nationality`]: true }))}
+                          className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium text-[#082B61] focus:outline-none transition-all ${getFieldStyleClass(
+                            activeTraveller,
+                            'nationality',
+                            activeIndex === 0
+                          )}`}
                         >
-                          <option value="Indian">Indian (🇮🇳)</option>
-                          <option value="Emirati">Emirati (🇦🇪)</option>
-                          <option value="British">British (🇬🇧)</option>
-                          <option value="American">American (🇺🇸)</option>
-                          <option value="Canadian">Canadian (🇨🇦)</option>
-                          <option value="Australian">Australian (🇦🇺)</option>
-                          <option value="Singaporean">Singaporean (🇸🇬)</option>
-                          <option value="German">German (🇩🇪)</option>
-                          <option value="French">French (🇫🇷)</option>
+                          <option value="">Select nationality</option>
+                          <option value="Indian">Indian</option>
+                          <option value="Emirati">Emirati</option>
+                          <option value="British">British</option>
+                          <option value="American">American</option>
+                          <option value="Canadian">Canadian</option>
+                          <option value="Australian">Australian</option>
+                          <option value="Singaporean">Singaporean</option>
+                          <option value="German">German</option>
+                          <option value="French">French</option>
+                          {activeTraveller.nationality &&
+                            !['Indian', 'Emirati', 'British', 'American', 'Canadian', 'Australian', 'Singaporean', 'German', 'French', 'Other'].includes(activeTraveller.nationality) && (
+                              <option value={activeTraveller.nationality}>{activeTraveller.nationality}</option>
+                            )}
                           <option value="Other">Other Nationality</option>
                         </select>
+                        {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_nationality`]) && getFieldError(activeTraveller, 'nationality', activeIndex === 0) && (
+                          <span className="text-[11px] font-medium text-red-600 mt-1 block">
+                            {getFieldError(activeTraveller, 'nationality', activeIndex === 0)}
+                          </span>
+                        )}
                       </div>
 
                       {/* Contact details if Primary Traveller */}
@@ -3446,7 +5134,7 @@ export default function VisaApplicationPage() {
                           <div>
                             <div className="flex items-center justify-between mb-1.5">
                               <label className="text-xs font-bold text-[#082B61] block leading-none">
-                                Email Address *
+                                Email Address<span className="text-rose-500 ml-0.5">*</span>
                               </label>
                             </div>
                             <div className="relative">
@@ -3467,11 +5155,9 @@ export default function VisaApplicationPage() {
                                   true
                                 )}`}
                               />
-                              {validateEmail(activeTraveller.email).isValid ? (
-                                <Check size={14} className="text-emerald-600 stroke-[3] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                              ) : (submittedAttempted || blurredEmailMap[effectiveActiveId]) && getFieldError(activeTraveller, 'email', true) ? (
+                              {(submittedAttempted || blurredEmailMap[effectiveActiveId]) && getFieldError(activeTraveller, 'email', true) && (
                                 <AlertCircle size={15} className="text-red-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                              ) : null}
+                              )}
                             </div>
                             {(submittedAttempted || blurredEmailMap[effectiveActiveId]) && getFieldError(activeTraveller, 'email', true) && (
                               <span className="text-[11px] font-medium text-red-600 mt-1 block">
@@ -3482,7 +5168,7 @@ export default function VisaApplicationPage() {
 
                           <div>
                             <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
-                              Phone Number *
+                              Phone Number<span className="text-rose-500 ml-0.5">*</span>
                             </label>
                             <div className="relative">
                               <input
@@ -3511,9 +5197,9 @@ export default function VisaApplicationPage() {
                                   true
                                 )}`}
                               />
-                              {(submittedAttempted || blurredPhoneMap[effectiveActiveId]) && getFieldError(activeTraveller, 'phone', true) ? (
+                              {(submittedAttempted || blurredPhoneMap[effectiveActiveId]) && getFieldError(activeTraveller, 'phone', true) && (
                                 <AlertCircle size={15} className="text-red-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                              ) : null}
+                              )}
                             </div>
                             {(submittedAttempted || blurredPhoneMap[effectiveActiveId]) && getFieldError(activeTraveller, 'phone', true) && (
                               <span className="text-[11px] font-medium text-red-600 mt-1 block">
@@ -3529,16 +5215,11 @@ export default function VisaApplicationPage() {
                   {/* Section 2: Passport Information */}
                   <div className="space-y-4 pt-6 border-t border-slate-100">
                     <div className="flex items-center justify-between pb-2 border-b border-slate-100/70">
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-sm font-black text-[#082B61]">Passport Information</h3>
-                        {passportStatus.completed && (
-                          <span className="text-emerald-600 flex items-center gap-0.5 text-xs font-bold">
-                            <Check size={13} strokeWidth={3} />
-                          </span>
-                        )}
-                      </div>
+                      <h3 className="text-sm font-black text-[#082B61]">Passport Information</h3>
                       <span className="text-[11px] text-slate-400 font-medium hidden sm:inline">
-                        Passport must be valid for at least 6 months
+                        {Number(destination?.passportValidityRequiredMonths) > 0
+                          ? `Passport must be valid for at least ${destination.passportValidityRequiredMonths} months`
+                          : 'Passport must be valid for travel'}
                       </span>
                     </div>
 
@@ -3546,7 +5227,7 @@ export default function VisaApplicationPage() {
                       {/* Passport Number */}
                       <div>
                         <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
-                          Passport Number *
+                          Passport Number<span className="text-rose-500 ml-0.5">*</span>
                         </label>
                         <div className="relative">
                           <input
@@ -3557,19 +5238,18 @@ export default function VisaApplicationPage() {
                             onChange={(e) =>
                               handleFieldChange('passportNumber', e.target.value.toUpperCase())
                             }
+                            onBlur={() => setBlurredTravellerFields((prev) => ({ ...prev, [`${effectiveActiveId}_passportNumber`]: true }))}
                             className={`w-full px-3.5 py-2.5 pr-9 rounded-xl border text-xs sm:text-sm font-mono font-bold uppercase text-[#082B61] transition-all focus:outline-none ${getFieldStyleClass(
                               activeTraveller,
                               'passportNumber',
                               false
                             )}`}
                           />
-                          {isFieldValid(activeTraveller, 'passportNumber', false) ? (
-                            <Check size={14} className="text-emerald-600 stroke-[3] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : submittedAttempted && getFieldError(activeTraveller, 'passportNumber', false) ? (
+                          {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_passportNumber`]) && getFieldError(activeTraveller, 'passportNumber', false) && (
                             <AlertCircle size={15} className="text-red-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : null}
+                          )}
                         </div>
-                        {submittedAttempted && getFieldError(activeTraveller, 'passportNumber', false) && (
+                        {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_passportNumber`]) && getFieldError(activeTraveller, 'passportNumber', false) && (
                           <span className="text-[11px] font-medium text-red-600 mt-1 block">
                             {getFieldError(activeTraveller, 'passportNumber', false)}
                           </span>
@@ -3579,7 +5259,7 @@ export default function VisaApplicationPage() {
                       {/* Place of Issue */}
                       <div>
                         <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
-                          Place of Issue *
+                          Place of Issue<span className="text-rose-500 ml-0.5">*</span>
                         </label>
                         <div className="relative">
                           <input
@@ -3588,19 +5268,18 @@ export default function VisaApplicationPage() {
                             placeholder=""
                             value={activeTraveller.placeOfIssue}
                             onChange={(e) => handleFieldChange('placeOfIssue', e.target.value)}
+                            onBlur={() => setBlurredTravellerFields((prev) => ({ ...prev, [`${effectiveActiveId}_placeOfIssue`]: true }))}
                             className={`w-full px-3.5 py-2.5 pr-9 rounded-xl border text-xs sm:text-sm font-medium text-[#082B61] transition-all focus:outline-none ${getFieldStyleClass(
                               activeTraveller,
                               'placeOfIssue',
                               false
                             )}`}
                           />
-                          {isFieldValid(activeTraveller, 'placeOfIssue', false) ? (
-                            <Check size={14} className="text-emerald-600 stroke-[3] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : submittedAttempted && getFieldError(activeTraveller, 'placeOfIssue', false) ? (
+                          {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_placeOfIssue`]) && getFieldError(activeTraveller, 'placeOfIssue', false) && (
                             <AlertCircle size={15} className="text-red-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : null}
+                          )}
                         </div>
-                        {submittedAttempted && getFieldError(activeTraveller, 'placeOfIssue', false) && (
+                        {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_placeOfIssue`]) && getFieldError(activeTraveller, 'placeOfIssue', false) && (
                           <span className="text-[11px] font-medium text-red-600 mt-1 block">
                             {getFieldError(activeTraveller, 'placeOfIssue', false)}
                           </span>
@@ -3610,7 +5289,7 @@ export default function VisaApplicationPage() {
                       {/* Issue Date */}
                       <div>
                         <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
-                          Passport Issue Date *
+                          Passport Issue Date<span className="text-rose-500 ml-0.5">*</span>
                         </label>
                         <div className="relative">
                           <input
@@ -3620,19 +5299,18 @@ export default function VisaApplicationPage() {
                             max={new Date().toISOString().split('T')[0]}
                             value={activeTraveller.issueDate}
                             onChange={(e) => handleFieldChange('issueDate', e.target.value)}
+                            onBlur={() => setBlurredTravellerFields((prev) => ({ ...prev, [`${effectiveActiveId}_issueDate`]: true }))}
                             className={`w-full px-3.5 py-2.5 pr-9 rounded-xl border text-xs sm:text-sm font-medium text-[#082B61] transition-all focus:outline-none ${getFieldStyleClass(
                               activeTraveller,
                               'issueDate',
                               false
                             )}`}
                           />
-                          {isFieldValid(activeTraveller, 'issueDate', false) ? (
-                            <Check size={14} className="text-emerald-600 stroke-[3] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : submittedAttempted && getFieldError(activeTraveller, 'issueDate', false) ? (
+                          {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_issueDate`]) && getFieldError(activeTraveller, 'issueDate', false) && (
                             <AlertCircle size={15} className="text-red-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : null}
+                          )}
                         </div>
-                        {submittedAttempted && getFieldError(activeTraveller, 'issueDate', false) && (
+                        {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_issueDate`]) && getFieldError(activeTraveller, 'issueDate', false) && (
                           <span className="text-[11px] font-medium text-red-600 mt-1 block">
                             {getFieldError(activeTraveller, 'issueDate', false)}
                           </span>
@@ -3642,29 +5320,27 @@ export default function VisaApplicationPage() {
                       {/* Expiry Date */}
                       <div>
                         <label className="text-xs font-bold text-[#082B61] block leading-none mb-1.5">
-                          Passport Expiry Date *
+                          Passport Expiry Date<span className="text-rose-500 ml-0.5">*</span>
                         </label>
                         <div className="relative">
                           <input
                             ref={(el) => (fieldRefs.current[`${effectiveActiveId}_expiryDate`] = el)}
                             type="date"
                             placeholder=""
-                            min={new Date().toISOString().split('T')[0]}
                             value={activeTraveller.expiryDate}
                             onChange={(e) => handleFieldChange('expiryDate', e.target.value)}
+                            onBlur={() => setBlurredTravellerFields((prev) => ({ ...prev, [`${effectiveActiveId}_expiryDate`]: true }))}
                             className={`w-full px-3.5 py-2.5 pr-9 rounded-xl border text-xs sm:text-sm font-medium text-[#082B61] transition-all focus:outline-none ${getFieldStyleClass(
                               activeTraveller,
                               'expiryDate',
                               false
                             )}`}
                           />
-                          {isFieldValid(activeTraveller, 'expiryDate', false) ? (
-                            <Check size={14} className="text-emerald-600 stroke-[3] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : submittedAttempted && getFieldError(activeTraveller, 'expiryDate', false) ? (
+                          {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_expiryDate`]) && getFieldError(activeTraveller, 'expiryDate', false) && (
                             <AlertCircle size={15} className="text-red-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          ) : null}
+                          )}
                         </div>
-                        {submittedAttempted && getFieldError(activeTraveller, 'expiryDate', false) && (
+                        {(submittedAttempted || blurredTravellerFields[`${effectiveActiveId}_expiryDate`]) && getFieldError(activeTraveller, 'expiryDate', false) && (
                           <span className="text-[11px] font-medium text-red-600 mt-1 block">
                             {getFieldError(activeTraveller, 'expiryDate', false)}
                           </span>
@@ -3744,10 +5420,20 @@ export default function VisaApplicationPage() {
                         <textarea
                           rows={3}
                           value={previousVisaRefusalReason}
-                          onChange={(e) => setPreviousVisaRefusalReason(e.target.value)}
+                          onChange={(e) => {
+                            setPreviousVisaRefusalReason(e.target.value);
+                            if (previousRefusalError) setPreviousRefusalError('');
+                          }}
                           placeholder="Provide details about the previous refusal..."
-                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-medium text-[#082B61] focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 focus:outline-none resize-none"
+                          className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-medium text-[#082B61] focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 focus:outline-none resize-none ${
+                            previousRefusalError ? 'border-red-400 bg-red-50/20' : 'border-slate-200'
+                          }`}
                         />
+                        {previousRefusalError && (
+                          <span className="text-[11px] font-medium text-red-600 block">
+                            {previousRefusalError}
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3881,6 +5567,128 @@ export default function VisaApplicationPage() {
                       </div>
                     )}
 
+                    {/* Shared Application Documents (uploaded once for all travellers) */}
+                    {requiredDocs.some((d) => d.isShared && d.isConditionallyActive !== false) && (
+                      <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200/80 shadow-xs space-y-4">
+                        <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                          <div>
+                            <span className="text-[10px] font-extrabold text-[#2563EB] uppercase tracking-wider block">
+                              Application-Wide Documents
+                            </span>
+                            <h2 className="text-base sm:text-lg font-black text-[#082B61] tracking-tight mt-0.5">
+                              Shared Documents (Applies to all travellers)
+                            </h2>
+                          </div>
+                        </div>
+
+                        <div className="space-y-4">
+                          {requiredDocs
+                            .filter((d) => d.isShared && d.isConditionallyActive !== false)
+                            .map((doc) => {
+                              const docData = sharedDocs?.[doc.id] || null;
+                              const isUploading = uploadingProgress[`SHARED_${doc.id}`] !== undefined;
+                              const uploadPct = uploadingProgress[`SHARED_${doc.id}`] || 0;
+                              const isError = Boolean(docData?.error);
+                              const isUploaded = Boolean(docData?.name && !docData?.error && !isUploading);
+                              const isRequired = doc.required !== false;
+                              const hasFieldError = submittedAttempted && isRequired && (!docData || isError);
+
+                              return (
+                                <div
+                                  key={`shared_${doc.id}`}
+                                  ref={(el) => (docCardRefs.current[`SHARED_${doc.id}`] = el)}
+                                  className={`rounded-2xl p-5 border transition-all ${
+                                    isError || hasFieldError
+                                      ? 'border-red-400 bg-red-50/15 ring-1 ring-red-300/40'
+                                      : isUploaded
+                                      ? 'border-emerald-300 bg-emerald-50/15 ring-1 ring-emerald-300/40'
+                                      : isUploading
+                                      ? 'border-[#2563EB]/40 bg-[#F5F9FF]'
+                                      : 'border-slate-200/90 bg-white hover:border-slate-300'
+                                  }`}
+                                >
+                                  <input
+                                    type="file"
+                                    ref={(el) => (docInputRefs.current[`SHARED_${doc.id}`] = el)}
+                                    accept={doc.acceptedFormats?.map((f) => '.' + f.toLowerCase()).join(',') || '.pdf,.jpg,.jpeg,.png'}
+                                    className="hidden"
+                                    onChange={(e) => {
+                                      const file = e.target.files?.[0];
+                                      if (file) {
+                                        handleProcessSelectedFile(effectiveActiveId, doc.id, file);
+                                      }
+                                      e.target.value = '';
+                                    }}
+                                  />
+
+                                  {isUploading ? (
+                                    <div className="space-y-2 py-2 text-center">
+                                      <div className="flex items-center justify-center gap-2 text-xs font-bold text-[#2563EB]">
+                                        <RefreshCw size={15} className="animate-spin" />
+                                        <span>Uploading {doc.title}... {uploadPct}%</span>
+                                      </div>
+                                    </div>
+                                  ) : isUploaded ? (
+                                    <div className="flex items-center justify-between gap-3">
+                                      <div className="flex items-center gap-2.5 min-w-0">
+                                        <FileText size={18} className="text-emerald-600 flex-shrink-0" />
+                                        <div className="min-w-0">
+                                          <span className="text-xs font-black text-[#082B61] block">{doc.title}</span>
+                                          <span className="text-[11px] text-slate-500 truncate block">
+                                            {docData.name} • {docData.size} • {docData.uploadedAt || 'Uploaded'}
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <div className="flex items-center gap-2 flex-shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleTriggerFileSelect('SHARED', doc.id)}
+                                          className="px-3 py-1.5 rounded-lg border border-slate-200 hover:border-[#2563EB] bg-white text-xs font-bold text-[#2563EB] cursor-pointer"
+                                        >
+                                          Replace
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRemoveDoc('SHARED', doc.id)}
+                                          className="text-slate-400 hover:text-red-500 p-1.5 rounded-lg cursor-pointer"
+                                          title="Remove file"
+                                        >
+                                          <Trash2 size={14} />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                      <div>
+                                        <div className="flex items-center gap-2">
+                                          <h4 className="text-xs sm:text-sm font-black text-[#082B61]">{doc.title}</h4>
+                                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                            isRequired ? 'text-red-600 bg-red-50 border-red-200/80' : 'text-slate-500 bg-slate-100 border-slate-200'
+                                          }`}>
+                                            {isRequired ? 'Required' : 'Optional'}
+                                          </span>
+                                        </div>
+                                        <p className="text-[11px] text-slate-400 font-medium mt-0.5">{doc.subtitle}</p>
+                                        {isError && (
+                                          <p className="text-[11px] font-semibold text-red-600 mt-1">{docData.error}</p>
+                                        )}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleTriggerFileSelect('SHARED', doc.id)}
+                                        className="px-4 py-2 rounded-xl bg-white border border-slate-200 hover:border-[#2563EB] hover:text-[#2563EB] text-xs font-bold text-[#082B61] shadow-2xs transition-all cursor-pointer flex-shrink-0"
+                                      >
+                                        {isError ? 'Replace' : 'Choose File'}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+
                     {/* Central Document Card for Active Traveller */}
                     <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200/80 shadow-xs space-y-6">
                       
@@ -3911,15 +5719,17 @@ export default function VisaApplicationPage() {
                       </div>
 
                       {/* Document Upload Cards */}
-                      {requiredDocs.length === 0 ? (
+                      {requiredDocs.filter((d) => !d.isShared && d.isConditionallyActive !== false).length === 0 ? (
                         <div className="text-center py-10 px-4 bg-slate-50/60 rounded-2xl border border-dashed border-slate-200">
                           <Check className="mx-auto text-emerald-600 mb-2" size={32} />
-                          <h4 className="text-sm font-bold text-[#082B61]">No Documents Required</h4>
-                          <p className="text-xs text-slate-500 mt-1">This visa offering does not require any document uploads. You may proceed directly to review.</p>
+                          <h4 className="text-sm font-bold text-[#082B61]">No Individual Documents Required</h4>
+                          <p className="text-xs text-slate-500 mt-1">No per-traveller documents are required for this visa. You may continue to review.</p>
                         </div>
                       ) : (
                         <div className="space-y-4">
-                          {requiredDocs.map((doc) => {
+                          {requiredDocs
+                            .filter((d) => !d.isShared && d.isConditionallyActive !== false)
+                            .map((doc) => {
                             const docData = getDocForRequirement(activeTraveller, doc);
                             const isUploading = uploadingProgress[`${effectiveActiveId}_${doc.id}`] !== undefined;
                             const uploadPct = uploadingProgress[`${effectiveActiveId}_${doc.id}`] || 0;
@@ -3990,7 +5800,7 @@ export default function VisaApplicationPage() {
                                         </span>
                                       </div>
                                       <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200/60 flex items-center gap-1">
-                                        <span>Already uploaded</span>
+                                        <span>Uploaded</span>
                                         <Check size={12} strokeWidth={3} />
                                       </span>
                                     </div>
@@ -4003,7 +5813,7 @@ export default function VisaApplicationPage() {
                                             {docData.name}
                                           </span>
                                           <span className="text-[10px] text-slate-400 font-medium block">
-                                            {docData.size} • {docData.uploadedAt || 'Verified'}
+                                            {docData.size} • {docData.uploadedAt || 'Uploaded'}
                                           </span>
                                         </div>
                                       </div>
@@ -4088,7 +5898,7 @@ export default function VisaApplicationPage() {
                                           )}
                                         </div>
                                         <p className="text-[11px] text-slate-400 font-medium mt-0.5">
-                                          {doc.subtitle || `${doc.formatsLabel || 'PDF, JPG or PNG'} (Max 5 MB)`}
+                                          {doc.subtitle || `${doc.formatsLabel || 'PDF, JPG or PNG'} (Max ${doc.maxSizeMb || 15} MB)`}
                                         </p>
                                       </div>
                                       {doc.guidance && (
@@ -4125,7 +5935,7 @@ export default function VisaApplicationPage() {
                                           Upload {doc.title}
                                         </span>
                                         <span className="text-[10px] text-slate-400 font-medium block">
-                                          {doc.formatsLabel || 'PDF, JPG or PNG'} (Max 5 MB)
+                                          {doc.formatsLabel || 'PDF, JPG or PNG'} (Max {doc.maxSizeMb || 15} MB)
                                         </span>
                                       </div>
 
@@ -4136,15 +5946,6 @@ export default function VisaApplicationPage() {
                                           className="px-4 py-2 rounded-xl bg-white border border-slate-200 hover:border-[#2563EB] hover:text-[#2563EB] text-xs font-bold text-[#082B61] shadow-2xs transition-all cursor-pointer"
                                         >
                                           Choose File
-                                        </button>
-
-                                        <button
-                                          type="button"
-                                          onClick={() => handleSimulateUpload(effectiveActiveId, doc.id)}
-                                          className="text-[11px] font-bold text-[#2563EB] hover:underline px-2 py-1 cursor-pointer"
-                                          title="Simulate sample document upload"
-                                        >
-                                          Use sample
                                         </button>
                                       </div>
                                     </div>
@@ -4169,25 +5970,6 @@ export default function VisaApplicationPage() {
                           })}
                         </div>
                       )}
-
-                      {/* Optional "Upload from phone" button */}
-                      <div className="pt-2 text-center space-y-3">
-                        <div className="relative flex items-center justify-center">
-                          <div className="border-t border-slate-200 w-full" />
-                          <span className="bg-white px-3 text-[11px] font-extrabold text-slate-400 uppercase tracking-widest absolute">
-                            OR
-                          </span>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => setShowPhoneUploadModal(true)}
-                          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-2xl border border-slate-200 hover:border-[#2563EB] hover:bg-[#F5F9FF]/60 text-xs font-bold text-[#082B61] transition-all cursor-pointer"
-                        >
-                          <Smartphone size={15} className="text-[#2563EB]" />
-                          <span>Upload from phone</span>
-                        </button>
-                      </div>
 
                     </div>
 
@@ -4257,9 +6039,9 @@ export default function VisaApplicationPage() {
                           </div>
                         </div>
                         <div className="flex items-center gap-2 self-start sm:self-auto">
-                          <span className="text-xs font-bold text-emerald-700 bg-emerald-50 px-3 py-1 rounded-full border border-emerald-200/60 flex items-center gap-1.5">
+                          <span className="text-xs font-bold text-blue-700 bg-blue-50 px-3 py-1 rounded-full border border-blue-200/60 flex items-center gap-1.5">
                             <CheckCircle2 size={13} />
-                            <span>100% Online Verified</span>
+                            <span>Ready for Submission</span>
                           </span>
                         </div>
                       </div>
@@ -4280,7 +6062,7 @@ export default function VisaApplicationPage() {
                         </div>
                         <div className="p-3 rounded-2xl bg-slate-50 border border-slate-100">
                           <span className="text-slate-400 block text-[10px] font-bold uppercase tracking-wider">Reference ID</span>
-                          <span className="font-mono font-black text-[#2563EB] mt-0.5 block">{applicationId}</span>
+                          <span className="font-mono font-black text-[#2563EB] mt-0.5 block">{createdApplicationRef || applicationId}</span>
                         </div>
                       </div>
                     </div>
@@ -4303,7 +6085,14 @@ export default function VisaApplicationPage() {
 
                       {travellers.map((t, idx) => {
                         const isPrimary = idx === 0;
-                        const docEntries = Object.entries(t.docs || {}).filter(([, d]) => d && !d.error);
+                        const seenKeys = new Set();
+                        const docEntries = Object.entries(t.docs || {}).filter(([, d]) => {
+                          if (!d || d.error) return false;
+                          const dedupId = d.storageKey || d.documentId || d.name;
+                          if (!dedupId || seenKeys.has(dedupId)) return false;
+                          seenKeys.add(dedupId);
+                          return true;
+                        });
 
                         return (
                           <div
@@ -4350,7 +6139,7 @@ export default function VisaApplicationPage() {
                               </div>
                               <div>
                                 <span className="text-slate-400 block text-[11px]">Nationality</span>
-                                <span className="font-bold text-[#082B61] mt-0.5 block">{t.nationality || 'Indian'}</span>
+                                <span className="font-bold text-[#082B61] mt-0.5 block">{t.nationality || '—'}</span>
                               </div>
                               <div>
                                 <span className="text-slate-400 block text-[11px]">Passport Number</span>
@@ -4371,11 +6160,11 @@ export default function VisaApplicationPage() {
                               </div>
                             )}
 
-                            {/* Documents Verified Box */}
+                            {/* Documents Attached Box */}
                             <div className="pt-3 border-t border-slate-100">
                               <div className="flex items-center justify-between mb-2">
                                 <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                                  Verified Documents ({docEntries.length})
+                                  Attached Documents ({docEntries.length})
                                 </span>
                                 <button
                                   type="button"
@@ -4409,6 +6198,38 @@ export default function VisaApplicationPage() {
                         );
                       })}
                     </div>
+
+                    {/* Shared Application Documents Review Card */}
+                    {Object.values(sharedDocs || {}).some((d) => d && !d.error) && (
+                      <div className="bg-white rounded-3xl p-5 sm:p-6 border border-slate-200/80 shadow-xs space-y-3">
+                        <div className="flex items-center justify-between pb-2.5 border-b border-slate-100">
+                          <h3 className="text-sm font-black text-[#082B61] uppercase tracking-wider">
+                            Shared Application Documents
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => setCurrentStep('documents')}
+                            className="inline-flex items-center gap-1 text-xs font-bold text-[#2563EB] hover:text-[#123B7A] transition-colors cursor-pointer"
+                          >
+                            <Edit3 size={13} />
+                            <span>Edit Docs</span>
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {Object.entries(sharedDocs)
+                            .filter(([, d]) => d && !d.error)
+                            .map(([docKey, docData]) => (
+                              <span
+                                key={docKey}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200/80 text-[11px] font-bold text-emerald-800"
+                              >
+                                <CheckCircle2 size={12} className="text-emerald-600 flex-shrink-0" />
+                                <span className="truncate max-w-[180px]">{docData.originalFilename || docData.name || docKey}</span>
+                              </span>
+                            ))}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Declarations & Additional Information Review Card */}
                     <div className="bg-white rounded-3xl p-5 sm:p-6 border border-slate-200/80 shadow-xs space-y-4">
@@ -4520,7 +6341,7 @@ export default function VisaApplicationPage() {
                         </div>
                         <div>
                           <span className="text-slate-400 block text-[10px] font-bold uppercase tracking-wider">Application ID</span>
-                          <span className="font-mono font-bold text-[#082B61] mt-0.5 block">{applicationId}</span>
+                          <span className="font-mono font-bold text-[#082B61] mt-0.5 block">{createdApplicationRef || applicationId}</span>
                         </div>
                       </div>
                     </div>
@@ -4529,7 +6350,7 @@ export default function VisaApplicationPage() {
                     <div className="bg-white rounded-3xl p-5 sm:p-6 border border-slate-200/80 shadow-xs space-y-4">
                       <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                         <h3 className="text-xs font-black text-[#082B61] uppercase tracking-wider">
-                          Fee Summary
+                          Fee Summary — Stage 1 Payment
                         </h3>
                         <span className="text-[11px] font-bold text-slate-400">
                           {travellers.length} {travellers.length === 1 ? 'Applicant' : 'Applicants'}
@@ -4538,203 +6359,70 @@ export default function VisaApplicationPage() {
 
                       <div className="space-y-3 text-xs sm:text-sm">
                         <div className="flex items-center justify-between text-slate-600">
-                          <span>Visa / Embassy Fee</span>
+                          <div>
+                            <span className="font-semibold text-slate-800 block">Government / Embassy Fee</span>
+                            <span className="text-[11px] text-slate-400 font-medium">₹{embassyFeePerPerson.toLocaleString('en-IN')} × {travellers.length} {travellers.length === 1 ? 'traveller' : 'travellers'}</span>
+                          </div>
                           <span className="font-bold text-[#082B61]">₹{totalEmbassyFee.toLocaleString('en-IN')}</span>
                         </div>
-                        <div className="flex items-center justify-between text-slate-600">
-                          <span>Service Fee</span>
-                          <span className="font-bold text-[#082B61]">₹{totalServiceFee.toLocaleString('en-IN')}</span>
+
+                        <div className="flex items-center justify-between text-slate-500 bg-slate-50/80 p-3 rounded-2xl border border-slate-100">
+                          <div>
+                            <span className="font-semibold text-slate-700 block">NimuFly Service Fee</span>
+                            <span className="text-[11px] text-slate-400 font-medium">Payable only after your visa is issued</span>
+                          </div>
+                          <div className="text-right">
+                            <span className="font-bold text-slate-400 block line-through text-[11px]">₹{totalServiceFee.toLocaleString('en-IN')}</span>
+                            <span className="font-bold text-emerald-600 text-xs">₹0 due now</span>
+                          </div>
                         </div>
 
-                        {/* Strong Visual Hierarchy for Total */}
+                        {/* Strong Visual Hierarchy for Total Government Fee Payable Now */}
                         <div className="pt-3 border-t border-slate-200/90 flex items-center justify-between">
                           <div>
-                            <span className="text-sm font-black text-[#082B61] block">Total</span>
-                            <span className="text-[11px] text-slate-400 font-medium">All taxes and fees included</span>
+                            <span className="text-sm font-black text-[#082B61] block">Total Government Fee Payable Now</span>
+                            <span className="text-[11px] text-slate-400 font-medium">Authoritative consulate submission charge</span>
                           </div>
                           <span className="text-xl sm:text-2xl font-black text-[#2563EB]">
-                            ₹{totalFee.toLocaleString('en-IN')}
+                            ₹{totalEmbassyFee.toLocaleString('en-IN')}
                           </span>
                         </div>
                       </div>
                     </div>
 
-                    {/* Payment Method Selection */}
-                    <div
-                      className={`bg-white rounded-3xl p-5 sm:p-6 border transition-all space-y-4 ${
-                        paymentErrors.method
-                          ? 'border-red-400 ring-2 ring-red-100 bg-red-50/10'
-                          : 'border-slate-200/80 shadow-xs'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-                        <div>
-                          <h3 className="text-xs font-black text-[#082B61] uppercase tracking-wider">
-                            Payment Method
-                          </h3>
-                          <p className="text-[11px] text-slate-400 font-medium mt-0.5">
-                            Select your preferred payment method to proceed
-                          </p>
+                    {/* Payment Failure or Cancellation Notification */}
+                    {paymentErrors.submit && (
+                      <div
+                        className={`p-4 rounded-2xl border text-xs sm:text-sm font-medium flex items-start gap-3 transition-all ${
+                          paymentStatus === 'cancelled'
+                            ? 'bg-amber-50 border-amber-200 text-amber-900'
+                            : 'bg-red-50 border-red-200 text-red-900'
+                        }`}
+                      >
+                        <AlertCircle
+                          size={18}
+                          className={`flex-shrink-0 mt-0.5 ${
+                            paymentStatus === 'cancelled' ? 'text-amber-600' : 'text-red-600'
+                          }`}
+                        />
+                        <div className="flex-1">
+                          <span className="font-bold block">
+                            {paymentStatus === 'cancelled' ? 'Payment Cancelled' : 'Payment Incomplete'}
+                          </span>
+                          <p className="mt-0.5">{paymentErrors.submit}</p>
                         </div>
-                        {paymentErrors.method && (
-                          <span className="text-xs font-bold text-red-600 flex items-center gap-1">
-                            <AlertCircle size={13} />
-                            <span>{paymentErrors.method}</span>
-                          </span>
-                        )}
                       </div>
+                    )}
 
-                      {/* Selectable Options: UPI, Credit / Debit Card, Net Banking */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        
-                        {/* Option 1: UPI */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedPaymentMethod('upi');
-                            if (paymentErrors.method) {
-                              setPaymentErrors((prev) => {
-                                const next = { ...prev };
-                                delete next.method;
-                                return next;
-                              });
-                            }
-                          }}
-                          className={`p-4 rounded-2xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-3 ${
-                            selectedPaymentMethod === 'upi'
-                              ? 'border-[#2563EB] bg-[#F5F9FF] ring-2 ring-[#2563EB]/20 shadow-xs'
-                              : 'border-slate-200 hover:border-slate-300 bg-white'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-2.5">
-                              <div className={`w-4 h-4 rounded-full border flex items-center justify-center transition-all ${
-                                selectedPaymentMethod === 'upi'
-                                  ? 'border-[#2563EB] bg-[#2563EB]'
-                                  : 'border-slate-300 bg-white'
-                              }`}>
-                                {selectedPaymentMethod === 'upi' && (
-                                  <div className="w-1.5 h-1.5 rounded-full bg-white" />
-                                )}
-                              </div>
-                              <span className="text-xs sm:text-sm font-extrabold text-[#082B61]">
-                                UPI
-                              </span>
-                            </div>
-                            <QrCode size={16} className={selectedPaymentMethod === 'upi' ? 'text-[#2563EB]' : 'text-slate-400'} />
-                          </div>
-                          <span className="text-[11px] text-slate-400 font-medium leading-tight">
-                            Google Pay, PhonePe, Paytm, QR & BHIM
-                          </span>
-                        </button>
-
-                        {/* Option 2: Credit / Debit Card */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedPaymentMethod('card');
-                            if (paymentErrors.method) {
-                              setPaymentErrors((prev) => {
-                                const next = { ...prev };
-                                delete next.method;
-                                return next;
-                              });
-                            }
-                          }}
-                          className={`p-4 rounded-2xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-3 ${
-                            selectedPaymentMethod === 'card'
-                              ? 'border-[#2563EB] bg-[#F5F9FF] ring-2 ring-[#2563EB]/20 shadow-xs'
-                              : 'border-slate-200 hover:border-slate-300 bg-white'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-2.5">
-                              <div className={`w-4 h-4 rounded-full border flex items-center justify-center transition-all ${
-                                selectedPaymentMethod === 'card'
-                                  ? 'border-[#2563EB] bg-[#2563EB]'
-                                  : 'border-slate-300 bg-white'
-                              }`}>
-                                {selectedPaymentMethod === 'card' && (
-                                  <div className="w-1.5 h-1.5 rounded-full bg-white" />
-                                )}
-                              </div>
-                              <span className="text-xs sm:text-sm font-extrabold text-[#082B61]">
-                                Credit / Debit Card
-                              </span>
-                            </div>
-                            <CreditCard size={16} className={selectedPaymentMethod === 'card' ? 'text-[#2563EB]' : 'text-slate-400'} />
-                          </div>
-                          <span className="text-[11px] text-slate-400 font-medium leading-tight">
-                            Visa, Mastercard, RuPay & International Cards
-                          </span>
-                        </button>
-
-                        {/* Option 3: Net Banking */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedPaymentMethod('netbanking');
-                            if (paymentErrors.method) {
-                              setPaymentErrors((prev) => {
-                                const next = { ...prev };
-                                delete next.method;
-                                return next;
-                              });
-                            }
-                          }}
-                          className={`p-4 rounded-2xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-3 ${
-                            selectedPaymentMethod === 'netbanking'
-                              ? 'border-[#2563EB] bg-[#F5F9FF] ring-2 ring-[#2563EB]/20 shadow-xs'
-                              : 'border-slate-200 hover:border-slate-300 bg-white'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-2.5">
-                              <div className={`w-4 h-4 rounded-full border flex items-center justify-center transition-all ${
-                                selectedPaymentMethod === 'netbanking'
-                                  ? 'border-[#2563EB] bg-[#2563EB]'
-                                  : 'border-slate-300 bg-white'
-                              }`}>
-                                {selectedPaymentMethod === 'netbanking' && (
-                                  <div className="w-1.5 h-1.5 rounded-full bg-white" />
-                                )}
-                              </div>
-                              <span className="text-xs sm:text-sm font-extrabold text-[#082B61]">
-                                Net Banking
-                              </span>
-                            </div>
-                            <Building2 size={16} className={selectedPaymentMethod === 'netbanking' ? 'text-[#2563EB]' : 'text-slate-400'} />
-                          </div>
-                          <span className="text-[11px] text-slate-400 font-medium leading-tight">
-                            HDFC, ICICI, SBI, Axis & 50+ Indian Banks
-                          </span>
-                        </button>
-
-                      </div>
-
-                      {/* Subtle helper note when a method is selected */}
-                      {selectedPaymentMethod && (
-                        <div className="p-3.5 rounded-2xl bg-[#F5F9FF] border border-[#2563EB]/15 text-xs text-[#082B61] flex items-center gap-2 animate-in fade-in duration-150">
-                          <CheckCircle2 size={15} className="text-[#2563EB] flex-shrink-0" />
-                          <span>
-                            {selectedPaymentMethod === 'upi' && 'Instant payment via any UPI app or QR code upon proceeding.'}
-                            {selectedPaymentMethod === 'card' && 'All major credit and debit cards (Visa, Mastercard, RuPay) supported.'}
-                            {selectedPaymentMethod === 'netbanking' && 'Direct net banking across all major Indian banks supported.'}
-                          </span>
-                        </div>
-                      )}
-
-                    </div>
-
-                    {/* Security / Trust area (Extremely subtle, as requested) */}
+                    {/* Security / Trust area */}
                     <div className="flex items-center justify-center gap-2 text-slate-400 text-xs font-medium py-1">
                       <Lock size={13} className="text-slate-400" />
                       <span>
-                        <strong className="text-slate-600 font-bold">Secure Payment</strong> — Your payment information is securely processed.
+                        <strong className="text-slate-600 font-bold">Secure Checkout</strong> — All payment options (UPI, Cards, Net Banking) are provided directly via encrypted Razorpay gateway.
                       </span>
                     </div>
 
-                    {/* In-page Bottom Navigation */}
+                    {/* In-page Action Buttons */}
                     <div className="flex items-center justify-between pt-4 border-t border-slate-200/80">
                       <button
                         type="button"
@@ -4747,10 +6435,10 @@ export default function VisaApplicationPage() {
 
                       <button
                         type="button"
-                        onClick={handleProceedToPayment}
-                        disabled={!selectedPaymentMethod || isSubmitting}
+                        onClick={() => handleProceedToPayment()}
+                        disabled={isSubmitting}
                         className={`inline-flex items-center gap-2 px-7 py-2.5 rounded-full text-xs sm:text-sm font-extrabold transition-all cursor-pointer ${
-                          !selectedPaymentMethod
+                          isSubmitting
                             ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
                             : 'bg-[#2563EB] hover:bg-[#123B7A] text-white shadow-md shadow-[#2563EB]/25 active:scale-98'
                         }`}
@@ -4758,11 +6446,22 @@ export default function VisaApplicationPage() {
                         {isSubmitting ? (
                           <>
                             <Clock size={15} className="animate-spin" />
-                            <span>Processing Payment...</span>
+                            <span>
+                              {paymentStatus === 'order_creating' && 'Initializing Gateway...'}
+                              {paymentStatus === 'awaiting_payment' && 'Awaiting Payment...'}
+                              {paymentStatus === 'verifying' && 'Verifying Payment...'}
+                              {!['order_creating', 'awaiting_payment', 'verifying'].includes(paymentStatus) && 'Processing Payment...'}
+                            </span>
                           </>
                         ) : (
                           <>
-                            <span>Proceed to Payment</span>
+                            <span>
+                              {isZeroEmbassyFee
+                                ? 'Confirm & Submit Application (₹0 Govt. Fee)'
+                                : (paymentStatus === 'failed' || paymentStatus === 'cancelled')
+                                ? `Retry Government Fee Payment (₹${totalEmbassyFee.toLocaleString('en-IN')})`
+                                : `Pay Government Fee (₹${totalEmbassyFee.toLocaleString('en-IN')}) with Razorpay`}
+                            </span>
                             <ArrowRight size={15} strokeWidth={2.5} />
                           </>
                         )}
@@ -4835,14 +6534,6 @@ export default function VisaApplicationPage() {
                 </div>
               )}
 
-              {/* Notice on payment step if no payment method selected */}
-              {paymentErrors.method && currentStep === 'payment' && (
-                <div className="flex items-center gap-1.5 text-xs font-bold text-red-600 bg-red-50 px-3 py-1.5 rounded-full border border-red-200">
-                  <AlertCircle size={14} className="text-red-500" />
-                  <span>Please select a payment method</span>
-                </div>
-              )}
-
               {/* Step 1: Continue */}
               {currentStep === 'travellers' && (
                 <button
@@ -4883,10 +6574,10 @@ export default function VisaApplicationPage() {
               {currentStep === 'payment' && (
                 <button
                   type="button"
-                  onClick={handleProceedToPayment}
+                  onClick={() => handleProceedToPayment()}
                   disabled={isSubmitting}
                   className={`inline-flex items-center gap-2 px-7 sm:px-8 py-2.5 sm:py-3 rounded-full text-xs sm:text-sm font-extrabold transition-all shadow-md ${
-                    !selectedPaymentMethod
+                    isSubmitting
                       ? 'bg-slate-300 text-slate-500 cursor-not-allowed'
                       : 'bg-[#2563EB] hover:bg-[#123B7A] text-white shadow-[#2563EB]/30 active:scale-98 cursor-pointer'
                   }`}
@@ -4894,11 +6585,22 @@ export default function VisaApplicationPage() {
                   {isSubmitting ? (
                     <>
                       <Clock size={16} className="animate-spin" />
-                      <span>Processing Payment...</span>
+                      <span>
+                        {paymentStatus === 'order_creating' && 'Initializing Gateway...'}
+                        {paymentStatus === 'awaiting_payment' && 'Awaiting Payment...'}
+                        {paymentStatus === 'verifying' && 'Verifying Payment...'}
+                        {!['order_creating', 'awaiting_payment', 'verifying'].includes(paymentStatus) && 'Processing Payment...'}
+                      </span>
                     </>
                   ) : (
                     <>
-                      <span>Proceed to Payment</span>
+                      <span>
+                        {isZeroEmbassyFee
+                          ? 'Confirm & Submit Application (₹0 Govt. Fee)'
+                          : (paymentStatus === 'failed' || paymentStatus === 'cancelled')
+                          ? `Retry Government Fee Payment (₹${totalEmbassyFee.toLocaleString('en-IN')})`
+                          : `Pay Government Fee (₹${totalEmbassyFee.toLocaleString('en-IN')}) with Razorpay`}
+                      </span>
                       <ArrowRight size={15} strokeWidth={2.5} />
                     </>
                   )}
@@ -4937,7 +6639,7 @@ export default function VisaApplicationPage() {
               <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-100 flex items-center justify-between">
                 <div>
                   <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Reference ID</span>
-                  <span className="font-mono font-black text-[#082B61] text-sm">{applicationId}</span>
+                  <span className="font-mono font-black text-[#082B61] text-sm">{createdApplicationRef || applicationId}</span>
                 </div>
                 <span className="text-xs font-bold text-[#2563EB] bg-blue-50 px-2.5 py-1 rounded-full border border-blue-200/60">
                   {displayName} • {visaType}
@@ -4986,79 +6688,68 @@ export default function VisaApplicationPage() {
       )}
 
       {/* ========================================================
-          UPLOAD FROM PHONE MODAL
+          STAGE C & D: FINAL CONFIRMATION MOBILE OTP MODAL
           ======================================================== */}
-      {showPhoneUploadModal && (
+      {/* Additional Traveller Removal Confirmation Dialog */}
+      {travellerToRemove && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-md rounded-3xl p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-5 animate-in fade-in zoom-in-95 duration-150 relative">
-            
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <Smartphone size={18} className="text-[#2563EB]" />
-                <h3 className="text-sm font-black text-[#082B61]">
-                  Upload from Phone
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowPhoneUploadModal(false)}
-                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="text-center space-y-3">
-              <div className="w-36 h-36 mx-auto bg-slate-50 border border-slate-200 rounded-2xl flex flex-col items-center justify-center p-3 shadow-inner">
-                <QrCode size={90} className="text-[#082B61]" />
-                <span className="text-[10px] font-bold text-slate-400 mt-1">Scan to capture</span>
-              </div>
-
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="remove-traveller-title"
+            className="bg-white w-full max-w-sm rounded-3xl p-5 sm:p-6 shadow-2xl border border-slate-100 space-y-4"
+          >
+            <div className="space-y-1.5">
+              <h3 id="remove-traveller-title" className="text-base font-black text-[#082B61]">
+                Remove traveller?
+              </h3>
               <p className="text-xs text-slate-500 font-medium leading-relaxed">
-                Scan this QR code with your phone camera to snap photos of your passport and photograph.
+                Are you sure you want to remove <strong className="text-[#082B61]">{travellerToRemove.label}</strong>? Entered details and uploaded documents for this traveller will be removed.
               </p>
             </div>
-
-            <div className="pt-2">
+            <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={handlePhoneMockUpload}
-                disabled={phoneUploadSuccess}
-                className="w-full py-2.5 rounded-full bg-[#2563EB] hover:bg-[#123B7A] text-white text-xs font-bold transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-sm"
+                onClick={() => setTravellerToRemove(null)}
+                className="px-4 py-2 rounded-full border border-slate-200 hover:border-slate-300 text-xs font-bold text-slate-600 cursor-pointer"
               >
-                {phoneUploadSuccess ? (
-                  <>
-                    <Check size={15} />
-                    <span>Documents Received from Phone!</span>
-                  </>
-                ) : (
-                  <span>Simulate Instant Phone Upload</span>
-                )}
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = travellerToRemove.id;
+                  setTravellerToRemove(null);
+                  performRemoveTraveller(id);
+                }}
+                className="px-4 py-2 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Remove
               </button>
             </div>
-
           </div>
         </div>
       )}
 
-      {/* ========================================================
-          STAGE C & D: FINAL CONFIRMATION MOBILE OTP MODAL
-          ======================================================== */}
       {showOtpModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-md rounded-3xl p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-5 animate-in fade-in zoom-in-95 duration-150 relative">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-full bg-blue-50 text-[#2563EB] flex items-center justify-center">
-                  <Smartphone size={17} />
-                </div>
-                <div>
-                  <h3 className="text-sm font-black text-[#082B61]">
-                    Verify Mobile Number
-                  </h3>
-                  <span className="text-[11px] text-slate-400 font-medium">Verification Required Before Payment</span>
-                </div>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="otp-modal-heading"
+            className="bg-white w-full max-w-sm sm:max-w-md rounded-3xl p-5 sm:p-6 shadow-2xl border border-slate-100 space-y-4 animate-in fade-in zoom-in-95 duration-150 relative"
+          >
+            {/* 1. Heading + 2. Short Description */}
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h3 id="otp-modal-heading" className="text-base sm:text-lg font-black text-[#082B61] leading-snug">
+                  Verify mobile number
+                </h3>
+                <p className="text-xs text-slate-500 font-medium leading-relaxed">
+                  {otpDeliverySimulated
+                    ? (otpSuccessMsg || 'Verification code ready in simulation mode (no SMS dispatched).')
+                    : 'Enter the 6-digit code sent to your mobile number.'}
+                </p>
               </div>
               <button
                 type="button"
@@ -5066,118 +6757,126 @@ export default function VisaApplicationPage() {
                   setShowOtpModal(false);
                   setOtpError('');
                 }}
-                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg cursor-pointer transition-colors"
+                className="text-slate-400 hover:text-slate-600 p-1 -mr-1 rounded-lg cursor-pointer transition-colors"
                 aria-label="Close OTP modal"
               >
                 <X size={18} />
               </button>
             </div>
 
-            {/* Explanation */}
-            <div className="space-y-1.5">
-              <p className="text-xs text-slate-600 font-medium leading-relaxed">
-                To confirm your mobile number before proceeding to payment, we sent a 6-digit verification code to:
-              </p>
-              <div className="flex items-center justify-between bg-slate-50 border border-slate-200/80 rounded-2xl px-3.5 py-2">
-                <span className="font-mono font-bold text-xs sm:text-sm text-[#082B61]">
-                  +91 {travellers[0]?.phone}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowOtpModal(false);
-                    setCurrentStep('travellers');
-                  }}
-                  className="text-[11px] font-bold text-[#2563EB] hover:underline cursor-pointer"
-                >
-                  Change Number
-                </button>
-              </div>
+            {/* 3. Formatted mobile number and Change action on single row */}
+            <div className="flex items-center justify-between bg-slate-50 border border-slate-200/80 rounded-xl px-3.5 py-2">
+              <span className="font-mono font-bold text-xs sm:text-sm text-[#082B61]">
+                +91 {travellers[0]?.phone}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowOtpModal(false);
+                  setOtpError('');
+                  setCurrentStep('travellers');
+                }}
+                className="text-xs font-bold text-[#2563EB] hover:underline cursor-pointer"
+              >
+                Change
+              </button>
             </div>
 
             {/* Form */}
-            <form onSubmit={handleVerifyOtpCode} className="space-y-4">
-              <div>
-                <label className="text-xs font-bold text-[#082B61] block mb-1.5">
-                  Enter 6-Digit OTP *
-                </label>
-                <input
-                  type="text"
-                  maxLength={6}
-                  autoFocus
-                  placeholder="• • • • • •"
-                  value={otpValue}
-                  onChange={(e) => {
-                    const val = e.target.value.replace(/\D/g, '').slice(0, 6);
-                    setOtpValue(val);
-                    if (otpError) setOtpError('');
-                  }}
-                  className="w-full text-center tracking-[0.5em] text-lg font-mono font-black py-2.5 px-3 rounded-2xl border border-slate-200 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 focus:outline-none text-[#082B61]"
-                />
+            <form onSubmit={handleVerifyOtpCode} className="space-y-3.5">
+              {/* 4. Compact 6-digit OTP input boxes backed by accessible numeric input */}
+              <div className="space-y-1.5">
+                <div className="relative">
+                  <div className="grid grid-cols-6 gap-2" aria-hidden="true">
+                    {Array.from({ length: 6 }, (_, idx) => {
+                      const digit = otpValue[idx] || '';
+                      const isCurrent = otpValue.length === idx || (otpValue.length === 6 && idx === 5);
+                      return (
+                        <div
+                          key={idx}
+                          className={`h-11 sm:h-12 rounded-xl border flex items-center justify-center text-base sm:text-lg font-mono font-black transition-all ${
+                            otpError
+                              ? 'border-red-400 bg-red-50/15 text-[#082B61]'
+                              : digit
+                              ? 'border-[#2563EB] bg-blue-50/20 text-[#082B61]'
+                              : isCurrent
+                              ? 'border-[#2563EB]/70 bg-white text-slate-300 ring-2 ring-[#2563EB]/10'
+                              : 'border-slate-200 bg-white text-slate-300'
+                          }`}
+                        >
+                          {digit || ''}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <input
+                    id="checkout-otp-input"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    autoFocus
+                    aria-label="Enter 6-digit verification code"
+                    value={otpValue}
+                    onChange={(e) => {
+                      const val = e.target.value.replace(/\D/g, '').slice(0, 6);
+                      setOtpValue(val);
+                      if (otpError) setOtpError('');
+                    }}
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-text"
+                  />
+                </div>
+
+                {/* Error directly below OTP input */}
+                {otpError && (
+                  <p role="alert" className="text-xs font-medium text-red-600">
+                    {otpError}
+                  </p>
+                )}
               </div>
 
-              {/* Status / Error display */}
-              {otpError && (
-                <div className="flex items-start gap-1.5 p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-600 font-medium">
-                  <AlertCircle size={15} className="flex-shrink-0 mt-0.5 text-red-500" />
-                  <span>{otpError}</span>
-                </div>
-              )}
-
-              {otpSuccessMsg && !otpError && (
-                <div className="flex items-center gap-1.5 p-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-700 font-medium">
-                  <Check size={14} className="text-emerald-600 stroke-[3]" />
-                  <span>{otpSuccessMsg}</span>
-                </div>
-              )}
-
-              {/* Resend Cooldown row */}
-              <div className="flex items-center justify-between text-xs pt-1">
-                <span className="text-slate-400 font-medium">
-                  {otpCooldown > 0 ? (
-                    <span className="inline-flex items-center gap-1 text-slate-500">
-                      <Clock size={13} />
-                      Resend available in {otpCooldown}s
-                    </span>
-                  ) : (
-                    <span>Didn't receive code?</span>
-                  )}
+              {/* 5. Resend OTP action and countdown on one subtle row */}
+              <div className="flex items-center justify-between text-xs text-slate-500">
+                <span>
+                  {otpCooldown > 0 ? `Resend available in ${otpCooldown}s` : 'Did not receive the code?'}
                 </span>
                 <button
                   type="button"
                   onClick={handleResendOtp}
                   disabled={otpCooldown > 0 || isSendingOtp}
-                  className={`font-bold transition-colors cursor-pointer ${
+                  className={`font-bold transition-colors ${
                     otpCooldown > 0 || isSendingOtp
                       ? 'text-slate-300 cursor-not-allowed'
-                      : 'text-[#2563EB] hover:text-[#123B7A] hover:underline'
+                      : 'text-[#2563EB] hover:text-[#123B7A] hover:underline cursor-pointer'
                   }`}
                 >
                   {isSendingOtp ? 'Sending...' : 'Resend OTP'}
                 </button>
               </div>
 
-              {/* Action buttons */}
-              <div className="pt-2 space-y-2">
+              {/* Subtle unboxed 1-sentence account notice */}
+              <p className="text-[11px] text-slate-400 text-center leading-snug pt-0.5">
+                Your verified number will be used to access your NimuFly account and applications. An account will be created if needed.
+              </p>
+
+              {/* 6. Primary CTA + 7. Secondary Action */}
+              <div className="space-y-1.5 pt-0.5">
                 <button
                   type="submit"
                   disabled={isVerifyingOtp || otpValue.length !== 6}
-                  className={`w-full py-3 rounded-full text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 transition-all shadow-md ${
+                  className={`w-full py-2.5 sm:py-3 rounded-full text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 transition-all shadow-md ${
                     isVerifyingOtp || otpValue.length !== 6
-                      ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                      ? 'bg-slate-200 text-slate-400 cursor-not-allowed shadow-none'
                       : 'bg-[#2563EB] hover:bg-[#123B7A] text-white shadow-[#2563EB]/25 active:scale-98 cursor-pointer'
                   }`}
                 >
                   {isVerifyingOtp ? (
                     <>
                       <Loader2 size={16} className="animate-spin" />
-                      <span>Verifying Code...</span>
+                      <span>Verifying...</span>
                     </>
                   ) : (
-                    <>
-                      <Lock size={15} />
-                      <span>Verify & Continue to Payment</span>
-                    </>
+                    <span>Verify & Continue</span>
                   )}
                 </button>
 
@@ -5187,9 +6886,9 @@ export default function VisaApplicationPage() {
                     setShowOtpModal(false);
                     setOtpError('');
                   }}
-                  className="w-full py-2 rounded-full text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors cursor-pointer"
+                  className="w-full py-2 rounded-full text-xs font-semibold text-slate-500 hover:text-[#082B61] transition-colors cursor-pointer"
                 >
-                  Cancel & Review Details
+                  Back to application
                 </button>
               </div>
             </form>

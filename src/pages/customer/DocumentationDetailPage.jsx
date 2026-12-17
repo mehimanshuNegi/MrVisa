@@ -118,8 +118,17 @@ export default function DocumentationDetailPage() {
     const visible = allReqs.filter((req) => {
       if (req.isActive === false) return false;
       if (!service.conditionPrompt || !selectedCondition) return true;
+      const condSelectedLower = selectedCondition.toLowerCase().trim();
+      if (req.conditionValue) {
+        const targets = String(req.conditionValue).split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+        return targets.some((t) => condSelectedLower === t || condSelectedLower.includes(t) || t.includes(condSelectedLower));
+      }
       if (!req.condition || req.condition === 'all') return true;
-      return req.condition.toLowerCase() === selectedCondition.toLowerCase();
+      const condLower = String(req.condition).toLowerCase().trim();
+      if (['if available', 'if relevant', 'as applicable', 'where required', 'optional / if available', 'as relevant for visa'].includes(condLower)) {
+        return true;
+      }
+      return condLower === condSelectedLower || condLower.includes(condSelectedLower);
     });
 
     // Group by category
@@ -202,24 +211,48 @@ export default function DocumentationDetailPage() {
               </p>
 
               {/* Service Meta Pill Row */}
-              <div className="flex flex-wrap items-center gap-3 mt-3 pt-2 text-xs text-slate-500 font-medium">
-                <span className="flex items-center gap-1.5 font-bold text-[#082B61]">
-                  <span className="text-[#2563EB]">Fee:</span> {service.price || `₹${Number(service.serviceFee || 0).toLocaleString('en-IN')}`}
-                </span>
-                <span>•</span>
-                <span className="flex items-center gap-1">
-                  <Clock size={12} className="text-slate-400" />
-                  <span>{service.processingTime || '24–48 Hours'}</span>
-                </span>
-                {totalVisibleCount > 0 && (
-                  <>
-                    <span>•</span>
-                    <span className="text-blue-600 font-bold bg-blue-50 px-2 py-0.5 rounded-full text-[11px]">
-                      {checkedCount}/{totalVisibleCount} ready
-                    </span>
-                  </>
-                )}
-              </div>
+              {(() => {
+                const govFee = Number(service.governmentFee || 0);
+                const svcFee = Number(service.serviceFee || 0);
+                const addFee = Number(service.additionalCharges || 0);
+                const computedTotal = service.totalFee !== undefined ? Number(service.totalFee) : (govFee + svcFee + addFee);
+                return (
+                  <div className="space-y-1.5 mt-3 pt-2">
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 font-medium">
+                      <span className="flex items-center gap-1.5 font-bold text-[#082B61]">
+                        <span className="text-[#2563EB]">Total Payable:</span> ₹{computedTotal.toLocaleString('en-IN')}
+                      </span>
+                      {govFee > 0 && (
+                        <>
+                          <span>•</span>
+                          <span className="text-[11px] font-semibold text-slate-600">
+                            (Gov Fee ₹{govFee.toLocaleString('en-IN')} + Assistance Fee ₹{svcFee.toLocaleString('en-IN')}
+                            {addFee > 0 ? ` + Other ₹${addFee.toLocaleString('en-IN')}` : ''})
+                          </span>
+                        </>
+                      )}
+                      <span>•</span>
+                      <span className="flex items-center gap-1">
+                        <Clock size={12} className="text-slate-400" />
+                        <span>{service.processingTime || '24–48 Hours'}</span>
+                      </span>
+                      {totalVisibleCount > 0 && (
+                        <>
+                          <span>•</span>
+                          <span className="text-blue-600 font-bold bg-blue-50 px-2 py-0.5 rounded-full text-[11px]">
+                            {checkedCount}/{totalVisibleCount} ready
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {service.slug === 'msme' && govFee === 0 && (
+                      <p className="text-[11px] text-slate-500">
+                        Note: Official Government Udyam registration is free; ₹{svcFee.toLocaleString('en-IN')} covers optional NimuFly preparation and filing assistance.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>

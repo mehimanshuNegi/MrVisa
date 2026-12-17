@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
@@ -12,7 +12,6 @@ import {
   X,
   ShieldCheck,
   Compass,
-  UploadCloud,
   Loader2,
   RefreshCw,
   User,
@@ -21,16 +20,20 @@ import {
   Plane,
   LayoutDashboard,
   MailCheck,
-  ShieldAlert
+  ShieldAlert,
+  CreditCard,
+  Eye
 } from 'lucide-react';
-import { applicationService, userService, authService, tokenStore, dummyTicketService } from '../../services';
+import { applicationService, userService, authService, dummyTicketService, documentationService, paymentService, documentService } from '../../services';
 import { APPLICATION_STATUS, REQUIRED_ACTION, getStatusConfig } from '../../constants/status';
 import { useAuth } from '../../context/AuthContext';
 
 export default function AccountPage({ defaultTab = 'overview' }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const { user: authUser, isAuthenticated, logout: authLogout, refreshProfile: authRefreshProfile } = useAuth();
+  const { user: authUser, isAuthenticated, isLoading: isAuthLoading, logout: authLogout, refreshProfile: authRefreshProfile } = useAuth();
+  const activeRequestIdRef = useRef(0);
+  const authUserId = authUser?._id || authUser?.id || authUser?.email || null;
 
   // Data Loading and Error States
   const [isLoading, setIsLoading] = useState(true);
@@ -59,16 +62,29 @@ export default function AccountPage({ defaultTab = 'overview' }) {
   const [resendStatus, setResendStatus] = useState('');
   const [isResending, setIsResending] = useState(false);
 
-  // Applications and Dummy Tickets list
+  // Applications, Documentation Orders, and Dummy Tickets list
   const [applications, setApplications] = useState([]);
+  const [myDocRequests, setMyDocRequests] = useState([]);
   const [myDummyTickets, setMyDummyTickets] = useState([]);
+  const [serviceActionMsg, setServiceActionMsg] = useState('');
+  const [serviceActionErr, setServiceActionErr] = useState('');
+  const [payingOrderId, setPayingOrderId] = useState(null);
+  const [orderDocsMap, setOrderDocsMap] = useState({});
+  const [uploadingCorrectionId, setUploadingCorrectionId] = useState(null);
 
   // Modal / details states
   const [selectedApp, setSelectedApp] = useState(null);
   const [viewVisaModalApp, setViewVisaModalApp] = useState(null);
+  const [issuedVisaDocs, setIssuedVisaDocs] = useState([]);
+  const [isLoadingVisaDocs, setIsLoadingVisaDocs] = useState(false);
+  const [visaDocError, setVisaDocError] = useState('');
+  const [downloadingDocId, setDownloadingDocId] = useState(null);
   const [updateInfoModalApp, setUpdateInfoModalApp] = useState(null);
-  const [infoUploaded, setInfoUploaded] = useState(false);
+  const [correctionFiles, setCorrectionFiles] = useState({});
+  const [correctionNote, setCorrectionNote] = useState('');
+  const [correctionSubmitError, setCorrectionSubmitError] = useState('');
   const [isSubmittingDoc, setIsSubmittingDoc] = useState(false);
+  const [profileSaveError, setProfileSaveError] = useState('');
 
   // Link/Claim Guest Application State
   const [showClaimModal, setShowClaimModal] = useState(false);
@@ -78,11 +94,129 @@ export default function AccountPage({ defaultTab = 'overview' }) {
   const [claimSuccess, setClaimSuccess] = useState('');
   const [isClaiming, setIsClaiming] = useState(false);
 
+  // Two-Stage Payment State (Service Fee)
+  const [serviceFeePayingId, setServiceFeePayingId] = useState(null);
+  const [serviceFeePaymentError, setServiceFeePaymentError] = useState(null);
+  const [serviceFeePaymentSuccess, setServiceFeePaymentSuccess] = useState(null);
+
+  const getServiceFeeAmount = (app) => {
+    if (!app) return 0;
+    if (app.pricingSnapshot?.totalServiceFee !== undefined && app.pricingSnapshot?.totalServiceFee !== null) {
+      return Number(app.pricingSnapshot.totalServiceFee);
+    }
+    const perPerson = Number(app.pricingSnapshot?.serviceFee || 0);
+    const count = Number(app.pricingSnapshot?.travellerCount || app.travellerCount || app.travellers?.length || 1);
+    return perPerson * count;
+  };
+
+  const handlePayServiceFee = async (app) => {
+    if (!app) return;
+    const isZeroServiceFee =
+      app.servicePaymentStatus === 'NO_PAYMENT_REQUIRED' ||
+      getServiceFeeAmount(app) === 0;
+    if (isZeroServiceFee) {
+      setServiceFeePaymentSuccess('No service fee is required for this application. Your visa download is unlocked.');
+      await loadAccountData();
+      return;
+    }
+    try {
+      setServiceFeePayingId(app.id);
+      setServiceFeePaymentError(null);
+      setServiceFeePaymentSuccess(null);
+
+      const orderData = await paymentService.createPaymentOrder({
+        applicationId: app.id || app.referenceNumber,
+        paymentMethod: 'UPI',
+        paymentStage: 'SERVICE_FEE'
+      });
+
+      if (orderData?.noPaymentRequired || orderData?.servicePaymentStatus === 'NO_PAYMENT_REQUIRED') {
+        setServiceFeePaymentSuccess('No service fee is required for this application. Your visa download is unlocked.');
+        await loadAccountData();
+        setServiceFeePayingId(null);
+        return;
+      }
+
+      if (orderData.provider === 'RAZORPAY') {
+        const isLoaded = await paymentService.loadRazorpayScript();
+        if (!isLoaded || typeof window === 'undefined' || !window.Razorpay) {
+          throw new Error('Razorpay Checkout SDK failed to load. Please check your internet connection.');
+        }
+
+        const razorpayOptions = {
+          key: orderData.keyId || import.meta.env.VITE_RAZORPAY_KEY_ID,
+          amount: Math.round(orderData.amount * 100),
+          currency: orderData.currency || 'INR',
+          name: 'NimuFly',
+          description: `NimuFly Service Fee - ${app.destination || app.countryName || 'Visa'}`,
+          order_id: orderData.orderId,
+          prefill: {
+            name: app.travellers?.[0]?.name || profile.name || '',
+            email: app.travellers?.[0]?.email || profile.email || '',
+            contact: app.travellers?.[0]?.phone || profile.phone || ''
+          },
+          theme: {
+            color: '#082B61'
+          },
+          modal: {
+            ondismiss: () => {
+              setServiceFeePayingId(null);
+            }
+          },
+          handler: async (response) => {
+            try {
+              const verifyResult = await paymentService.verifyPayment({
+                orderId: response.razorpay_order_id || orderData.orderId,
+                paymentId: response.razorpay_payment_id,
+                signature: response.razorpay_signature,
+                applicationId: app.id || app.referenceNumber
+              });
+
+              if (verifyResult?.success || verifyResult?.payment?.status === 'SUCCESS') {
+                setServiceFeePaymentSuccess('NimuFly service fee verified! Your visa download is now available.');
+                await loadAccountData();
+                setServiceFeePayingId(null);
+                setTimeout(() => setServiceFeePaymentSuccess(null), 5000);
+              } else {
+                throw new Error(verifyResult?.message || 'Service fee verification failed');
+              }
+            } catch (vErr) {
+              setServiceFeePaymentError(vErr?.message || 'Verification failed');
+              setServiceFeePayingId(null);
+            }
+          }
+        };
+
+        const rzp = new window.Razorpay(razorpayOptions);
+        rzp.on('payment.failed', (errRes) => {
+          setServiceFeePaymentError(errRes?.error?.description || 'Payment failed at gateway');
+          setServiceFeePayingId(null);
+        });
+        rzp.open();
+      } else {
+        await paymentService.verifyPayment({
+          orderId: orderData.orderId,
+          paymentId: `pay_mock_${Date.now()}`,
+          signature: `mock_sig_${Date.now()}`,
+          applicationId: app.id || app.referenceNumber
+        });
+        setServiceFeePaymentSuccess('NimuFly service fee verified! Your visa download is now available.');
+        await loadAccountData();
+        setServiceFeePayingId(null);
+        setTimeout(() => setServiceFeePaymentSuccess(null), 5000);
+      }
+    } catch (err) {
+      setServiceFeePaymentError(err?.response?.data?.message || err?.message || 'Could not initiate service fee payment');
+      setServiceFeePayingId(null);
+    }
+  };
+
   // Active view tab resolution
   const activeTab = (() => {
     if (location.pathname === '/account/profile') return 'profile';
     if (location.pathname === '/account/applications') return 'visas';
     const queryTab = new URLSearchParams(location.search).get('tab');
+    if (queryTab === 'documentation') return 'documentation';
     if (queryTab === 'tickets') return 'tickets';
     if (queryTab === 'profile') return 'profile';
     if (queryTab === 'visas' || queryTab === 'applications') return 'visas';
@@ -108,24 +242,43 @@ export default function AccountPage({ defaultTab = 'overview' }) {
   };
 
   // Load account data from service layer
-  const loadAccountData = async () => {
-    if (!authService.isAuthenticated()) {
+  const loadAccountData = useCallback(async () => {
+    const requestId = ++activeRequestIdRef.current;
+
+    if (isAuthLoading) {
+      return;
+    }
+
+    if (!isAuthenticated || !authService.isAuthenticated()) {
+      setApplications([]);
+      setMyDocRequests([]);
+      setMyDummyTickets([]);
+      setLoadError(null);
       setIsLoading(false);
       return;
     }
+
     setIsLoading(true);
     setLoadError(null);
     try {
-      const [loadedApps, userProfile, loadedTickets] = await Promise.all([
+      const [loadedApps, userProfile, loadedTickets, loadedDocs] = await Promise.all([
         applicationService.getApplications(),
         userService.getProfile(),
-        dummyTicketService.getMyRequests().catch(() => [])
+        dummyTicketService.getMyRequests().catch(() => []),
+        documentationService.getMyRequests().catch(() => [])
       ]);
+      if (requestId !== activeRequestIdRef.current) {
+        return;
+      }
       setApplications(loadedApps);
       setProfile(userProfile);
       setFormData(userProfile);
       setMyDummyTickets(Array.isArray(loadedTickets) ? loadedTickets : []);
+      setMyDocRequests(Array.isArray(loadedDocs) ? loadedDocs : []);
     } catch (err) {
+      if (requestId !== activeRequestIdRef.current) {
+        return;
+      }
       console.error('Failed to load account data:', err);
       if (err.status === 401) {
         await authLogout();
@@ -133,14 +286,19 @@ export default function AccountPage({ defaultTab = 'overview' }) {
         setLoadError('Unable to load applications. Please try again.');
       }
     } finally {
-      setIsLoading(false);
+      if (requestId === activeRequestIdRef.current) {
+        setIsLoading(false);
+      }
     }
-  };
+  }, [isAuthLoading, isAuthenticated, authLogout]);
 
   const handleLogout = async () => {
+    activeRequestIdRef.current += 1;
     await authLogout();
     setApplications([]);
+    setMyDocRequests([]);
     setMyDummyTickets([]);
+    setLoadError(null);
     setProfile({
       firstName: '',
       lastName: '',
@@ -159,14 +317,14 @@ export default function AccountPage({ defaultTab = 'overview' }) {
     setClaimError('');
     setClaimSuccess('');
     if (!claimRef.trim() || !claimKey.trim()) {
-      setClaimError('Please provide both Reference Number and Passport/Phone number.');
+      setClaimError('Please provide both Reference Number and Traveller Passport Number.');
       return;
     }
     setIsClaiming(true);
     try {
       const linked = await applicationService.claimGuestApplication({
         referenceNumber: claimRef.trim().toUpperCase(),
-        verificationKey: claimKey.trim()
+        passportNumber: claimKey.trim().toUpperCase()
       });
       setClaimSuccess(`Application ${linked.referenceNumber || claimRef} successfully linked to your account!`);
       setClaimRef('');
@@ -185,8 +343,12 @@ export default function AccountPage({ defaultTab = 'overview' }) {
   };
 
   useEffect(() => {
+    if (isAuthLoading) {
+      setIsLoading(true);
+      return;
+    }
     loadAccountData();
-  }, []);
+  }, [isAuthLoading, isAuthenticated, authUserId, loadAccountData]);
 
   // Query parameter auto-open (e.g. ?appId=MV-XXXXXX)
   useEffect(() => {
@@ -245,6 +407,7 @@ export default function AccountPage({ defaultTab = 'overview' }) {
     }
 
     setFormErrors({});
+    setProfileSaveError('');
     setIsSavingProfile(true);
     try {
       const updated = await userService.updateProfile(formData);
@@ -254,6 +417,7 @@ export default function AccountPage({ defaultTab = 'overview' }) {
       setTimeout(() => setSaveSuccess(false), 3000);
     } catch (err) {
       console.error('Failed to save profile:', err);
+      setProfileSaveError(err?.response?.data?.message || err?.message || 'Unable to save profile changes.');
     } finally {
       setIsSavingProfile(false);
     }
@@ -263,30 +427,197 @@ export default function AccountPage({ defaultTab = 'overview' }) {
   const handleCancelEdit = () => {
     setFormData(profile);
     setFormErrors({});
+    setProfileSaveError('');
     setIsEditing(false);
   };
 
-  // Handle Document Re-upload via Application Service
+  // Load actual issued visa PDFs from backend when opening Visa Viewer
+  useEffect(() => {
+    let active = true;
+    async function loadIssuedDocs() {
+      if (!viewVisaModalApp?.id) {
+        if (active) {
+          setIssuedVisaDocs([]);
+          setVisaDocError('');
+        }
+        return;
+      }
+      setIsLoadingVisaDocs(true);
+      setVisaDocError('');
+      try {
+        const docs = await documentService.getDocumentsByApplication(viewVisaModalApp.id, { authContext: 'customer' });
+        if (!active) return;
+        const visaOnly = (Array.isArray(docs) ? docs : []).filter(
+          (d) =>
+            String(d.documentCategory || '').toUpperCase() === 'ISSUED_VISA' ||
+            d.isVisaDoc === true ||
+            /issued\s*visa/i.test(d.documentType || '')
+        );
+        setIssuedVisaDocs(visaOnly);
+      } catch (err) {
+        if (!active) return;
+        setVisaDocError(err?.response?.data?.message || err?.message || 'Unable to load issued visa documents.');
+      } finally {
+        if (active) setIsLoadingVisaDocs(false);
+      }
+    }
+    loadIssuedDocs();
+    return () => {
+      active = false;
+    };
+  }, [viewVisaModalApp]);
+
+  const handleOpenUpdateInfoModal = (app) => {
+    setCorrectionFiles({});
+    setCorrectionNote('');
+    setCorrectionSubmitError('');
+    setUpdateInfoModalApp(app);
+  };
+
+  const handleCorrectionFileUpload = async (requestKey, reqObj, file) => {
+    if (!file || !updateInfoModalApp) return;
+    if (file.size === 0) {
+      setCorrectionFiles((prev) => ({
+        ...prev,
+        [requestKey]: { error: 'Selected file is empty (0 bytes).' }
+      }));
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setCorrectionFiles((prev) => ({
+        ...prev,
+        [requestKey]: { error: 'File exceeds the 15 MB upload limit.' }
+      }));
+      return;
+    }
+
+    setCorrectionFiles((prev) => ({
+      ...prev,
+      [requestKey]: { fileName: file.name, uploading: true, error: null, docEntry: null }
+    }));
+    setCorrectionSubmitError('');
+
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('documentType', reqObj?.documentType || 'Replacement Document');
+      if (reqObj?.travellerId) fd.append('travellerId', reqObj.travellerId);
+      if (reqObj?.requirementKey) fd.append('requirementKey', reqObj.requirementKey);
+      fd.append('documentCategory', reqObj?.travellerId === 'SHARED' ? 'SHARED_APPLICATION' : 'TRAVELLER');
+      if (reqObj?.requestId) fd.append('correctionRequestId', reqObj.requestId);
+      if (reqObj?.documentId) fd.append('supersedesDocumentId', reqObj.documentId);
+
+      const uploaded = await documentService.uploadDocument(updateInfoModalApp.id, fd, { authContext: 'customer' });
+      const uploadedId = uploaded?.id || uploaded?.documentId || uploaded?._id;
+      if (!uploadedId) {
+        throw new Error('Server did not return an uploaded document identifier.');
+      }
+      setCorrectionFiles((prev) => ({
+        ...prev,
+        [requestKey]: {
+          fileName: file.name,
+          uploading: false,
+          error: null,
+          docEntry: { ...uploaded, id: uploadedId }
+        }
+      }));
+    } catch (err) {
+      setCorrectionFiles((prev) => ({
+        ...prev,
+        [requestKey]: {
+          fileName: file.name,
+          uploading: false,
+          error: err?.response?.data?.message || err?.message || 'Upload failed. Please retry.',
+          docEntry: null
+        }
+      }));
+    }
+  };
+
+  // Handle Real Document Re-upload via Application Service
   const handleConfirmDocUpload = async () => {
     if (!updateInfoModalApp) return;
+    const openReqs = (updateInfoModalApp.correctionRequests || []).filter((r) => r.status === 'OPEN');
+    const submittedEntries = Object.entries(correctionFiles)
+      .filter(([, entry]) => entry?.docEntry?.id && !entry?.uploading && !entry?.error);
+
+    if (submittedEntries.length === 0) {
+      setCorrectionSubmitError('Please upload at least one replacement document before submitting.');
+      return;
+    }
+
     setIsSubmittingDoc(true);
+    setCorrectionSubmitError('');
     try {
+      const correctionResponses = submittedEntries
+        .map(([key, entry]) => {
+          const matchedReq = openReqs.find((r) => (r.requestId || r.documentType) === key);
+          if (!matchedReq?.requestId || matchedReq.requestId === 'default_correction') return null;
+          return {
+            requestId: matchedReq.requestId,
+            replacementDocumentId: entry.docEntry.id,
+            note: correctionNote.trim()
+          };
+        })
+        .filter(Boolean);
+
       const updated = await applicationService.updateApplicationAction(updateInfoModalApp.id, {
-        actionType: REQUIRED_ACTION.UPDATE_PHOTO,
-        message: 'Updated document submitted by customer. Specialist re-verification underway.'
+        actionType: updateInfoModalApp.requiredAction || REQUIRED_ACTION.UPLOAD_DOCUMENT,
+        replacementDocumentId: submittedEntries[0]?.[1]?.docEntry?.id,
+        ...(correctionResponses.length > 0 ? { correctionResponses } : {}),
+        message: correctionNote.trim() || 'Updated document submitted by customer for review.'
       });
-      setApplications((prev) =>
-        prev.map((a) => (a.id === updated.id ? updated : a))
-      );
+
+      setApplications((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
       if (selectedApp?.id === updated.id) {
         setSelectedApp(updated);
       }
-      setUpdateInfoModalApp(null);
-      setInfoUploaded(false);
+
+      const remainingOpen = (updated.correctionRequests || []).filter((r) => r.status === 'OPEN');
+      if (remainingOpen.length > 0 && openReqs.length > remainingOpen.length) {
+        setUpdateInfoModalApp(updated);
+        setCorrectionFiles({});
+        setCorrectionNote('');
+        setCorrectionSubmitError(`Submitted ${correctionResponses.length || submittedEntries.length} document(s). ${remainingOpen.length} correction request(s) still open.`);
+      } else {
+        setUpdateInfoModalApp(null);
+        setCorrectionFiles({});
+        setCorrectionNote('');
+      }
     } catch (err) {
       console.error('Failed to submit updated document:', err);
+      setCorrectionSubmitError(err?.response?.data?.message || err?.message || 'Failed to submit correction.');
     } finally {
       setIsSubmittingDoc(false);
+    }
+  };
+
+  const handleDownloadCustomerDoc = async (doc, appId) => {
+    const docId = doc?.id || doc?._id || doc?.documentId;
+    if (!docId) return;
+    setDownloadingDocId(docId);
+    setVisaDocError('');
+    try {
+      await documentService.downloadDocument(doc, appId);
+    } catch (err) {
+      setVisaDocError(err?.response?.data?.message || err?.message || 'Download failed.');
+    } finally {
+      setDownloadingDocId(null);
+    }
+  };
+
+  const handlePreviewCustomerDoc = async (doc, appId) => {
+    const docId = doc?.id || doc?._id || doc?.documentId;
+    if (!docId) return;
+    try {
+      const url = await documentService.getDocumentPreviewUrl(doc, appId);
+      if (url && typeof url === 'string' && (url.startsWith('https://') || url.startsWith('http://localhost'))) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      } else if (url && url.startsWith('http://') && window.location.protocol === 'http:') {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      setServiceFeePaymentError(err?.response?.data?.message || err?.message || 'Preview failed.');
     }
   };
 
@@ -371,7 +702,23 @@ export default function AccountPage({ defaultTab = 'overview' }) {
           </div>
         </div>
 
-        {!isAuthenticated ? (
+        {isAuthLoading || (isAuthenticated && isLoading && !profile.email && applications.length === 0) ? (
+          <div className="bg-white rounded-3xl p-8 sm:p-12 border border-slate-200/80 shadow-xs text-center space-y-4 max-w-lg mx-auto my-6">
+            <div className="w-10 h-10 border-4 border-primary/20 border-t-primary rounded-full animate-spin mx-auto" />
+            <p className="text-sm font-medium text-slate-600">Restoring your account session...</p>
+          </div>
+        ) : loadError && isAuthenticated && applications.length === 0 ? (
+          <div className="bg-white rounded-3xl p-8 sm:p-12 border border-rose-200 shadow-xs text-center space-y-4 max-w-lg mx-auto my-6">
+            <p className="text-sm font-semibold text-rose-700">{loadError}</p>
+            <button
+              type="button"
+              onClick={loadAccountData}
+              className="inline-flex items-center px-5 py-2.5 rounded-xl bg-primary text-white text-sm font-semibold hover:bg-primary/90 transition-colors cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        ) : !isAuthenticated ? (
           <div className="bg-white rounded-3xl p-8 sm:p-12 border border-slate-200/80 shadow-xs text-center space-y-6 max-w-lg mx-auto my-6 animate-in fade-in duration-300">
             <div className="w-16 h-16 rounded-full bg-blue-50 text-[#1479F5] flex items-center justify-center mx-auto shadow-inner">
               <User size={30} strokeWidth={2.2} />
@@ -406,7 +753,7 @@ export default function AccountPage({ defaultTab = 'overview' }) {
             {/* ========================================================
                 TOP NAVIGATION TABS
                 ======================================================== */}
-            <div className="flex items-center gap-1.5 p-1 bg-slate-100 rounded-2xl w-full sm:w-auto overflow-x-auto">
+            <div className="flex items-center gap-1.5 p-1 bg-slate-100 rounded-2xl w-full sm:w-auto overflow-x-auto no-scrollbar">
               <button
                 type="button"
                 onClick={() => navigate('/account')}
@@ -445,6 +792,18 @@ export default function AccountPage({ defaultTab = 'overview' }) {
               </button>
               <button
                 type="button"
+                onClick={() => navigate('/account?tab=documentation')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+                  activeTab === 'documentation'
+                    ? 'bg-white text-[#2563EB] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <FileText size={14} />
+                <span>Documentation ({myDocRequests.length})</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => navigate('/account?tab=tickets')}
                 className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
                   activeTab === 'tickets'
@@ -453,7 +812,7 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                 }`}
               >
                 <Plane size={14} />
-                <span>Dummy Tickets ({myDummyTickets.length})</span>
+                <span>Flight Reservations ({myDummyTickets.length})</span>
               </button>
             </div>
 
@@ -492,8 +851,12 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                   <div className="bg-white rounded-3xl p-5 border border-slate-200/80 shadow-xs flex items-center justify-between">
                     <div>
                       <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">Total Bookings</span>
-                      <span className="text-2xl font-black text-[#082B61] mt-1 block">{applications.length}</span>
-                      <span className="text-[11px] text-slate-500 font-medium mt-0.5 block">Visa applications</span>
+                      <span className="text-2xl font-black text-[#082B61] mt-1 block">
+                        {applications.length + myDocRequests.length + myDummyTickets.length}
+                      </span>
+                      <span className="text-[11px] text-slate-500 font-medium mt-0.5 block">
+                        {applications.length} Visas • {myDocRequests.length} Docs • {myDummyTickets.length} Flights
+                      </span>
                     </div>
                     <div className="w-12 h-12 rounded-2xl bg-blue-50 text-[#2563EB] flex items-center justify-center">
                       <FileText size={22} />
@@ -517,9 +880,27 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                     <div>
                       <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">Action Needed</span>
                       <span className="text-2xl font-black text-rose-600 mt-1 block">
-                        {applications.filter((a) => a.requiredAction === REQUIRED_ACTION.UPDATE_PHOTO || getStatusConfig(a.status).isActionRequired).length}
+                        {applications.filter((a) => {
+                          const hasDocOrStatusAction =
+                            a.requiredAction === REQUIRED_ACTION.UPDATE_PHOTO ||
+                            a.requiredAction === REQUIRED_ACTION.UPLOAD_DOCUMENT ||
+                            a.requiredAction === REQUIRED_ACTION.PAY_SERVICE_FEE ||
+                            getStatusConfig(a.status).isActionRequired;
+                          const serviceFeeAmt = Number(a.pricingSnapshot?.totalServiceFee ?? a.serviceFeeTotal ?? 0);
+                          const svcPaidOrWaived =
+                            a.servicePaymentStatus === 'SUCCESS' ||
+                            a.servicePaymentStatus === 'PAID' ||
+                            a.servicePaymentStatus === 'NO_PAYMENT_REQUIRED';
+                          const needsPostIssuanceServiceFee =
+                            (a.status === APPLICATION_STATUS.VISA_ISSUED || a.status === APPLICATION_STATUS.COMPLETED) &&
+                            serviceFeeAmt > 0 &&
+                            !svcPaidOrWaived;
+                          return hasDocOrStatusAction || needsPostIssuanceServiceFee;
+                        }).length +
+                          myDocRequests.filter((d) => d.status === 'ACTION_REQUIRED' || d.paymentStatus === 'PENDING').length +
+                          myDummyTickets.filter((t) => t.status === 'ACTION_REQUIRED' || t.paymentStatus === 'PENDING').length}
                       </span>
-                      <span className="text-[11px] text-slate-500 font-medium mt-0.5 block">Pending response</span>
+                      <span className="text-[11px] text-slate-500 font-medium mt-0.5 block">Pending payment or response</span>
                     </div>
                     <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center">
                       <AlertCircle size={22} />
@@ -721,6 +1102,12 @@ export default function AccountPage({ defaultTab = 'overview' }) {
             <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2">
               <CheckCircle2 size={15} className="text-emerald-600" />
               <span>Profile details updated successfully!</span>
+            </div>
+          )}
+          {profileSaveError && (
+            <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-red-800 text-xs font-bold flex items-center gap-2">
+              <AlertCircle size={15} className="text-red-600" />
+              <span>{profileSaveError}</span>
             </div>
           )}
 
@@ -960,7 +1347,7 @@ export default function AccountPage({ defaultTab = 'overview' }) {
       {/* ========================================================
           MY APPLICATIONS & REQUESTS SECTION
           ======================================================== */}
-      {(activeTab === 'visas' || activeTab === 'tickets') && (
+      {(activeTab === 'visas' || activeTab === 'tickets' || activeTab === 'documentation') && (
         <section aria-labelledby="applications-heading" className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-2 gap-3">
             <div>
@@ -968,11 +1355,11 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                 My Bookings & Requests
               </h2>
               <span className="text-xs text-slate-400 font-medium">
-                Live visa applications, embassy dummy ticket bookings, and permits
+                Live visa applications, documentation services, and flight itinerary reservations
               </span>
             </div>
 
-            <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl self-start sm:self-auto">
+            <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl self-start sm:self-auto flex-wrap">
               <button
                 type="button"
                 onClick={() => navigate('/account/applications')}
@@ -986,6 +1373,17 @@ export default function AccountPage({ defaultTab = 'overview' }) {
               </button>
               <button
                 type="button"
+                onClick={() => navigate('/account?tab=documentation')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  activeTab === 'documentation'
+                    ? 'bg-white text-[#2563EB] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Documentation ({myDocRequests.length})
+              </button>
+              <button
+                type="button"
                 onClick={() => navigate('/account?tab=tickets')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                   activeTab === 'tickets'
@@ -993,10 +1391,233 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Dummy Tickets ({myDummyTickets.length})
+                Flight Reservations ({myDummyTickets.length})
               </button>
             </div>
           </div>
+
+          {serviceActionMsg && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+              {serviceActionMsg}
+            </div>
+          )}
+          {serviceActionErr && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+              {serviceActionErr}
+            </div>
+          )}
+
+          {/* DOCUMENTATION ORDERS TAB CONTENT */}
+          {activeTab === 'documentation' && (
+            <div>
+              {isLoading ? (
+                <div className="bg-white rounded-3xl p-12 border border-slate-200/80 text-center space-y-3">
+                  <Loader2 size={28} className="animate-spin text-[#2563EB] mx-auto" />
+                  <p className="text-xs sm:text-sm font-bold text-[#082B61]">Loading documentation orders...</p>
+                </div>
+              ) : myDocRequests.length === 0 ? (
+                <div className="bg-white rounded-3xl p-10 sm:p-14 text-center border border-slate-200/80 shadow-xs space-y-4">
+                  <div className="w-14 h-14 mx-auto rounded-2xl bg-blue-50/70 border border-blue-100 flex items-center justify-center text-[#2563EB]">
+                    <FileText size={26} />
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="text-base sm:text-lg font-black text-[#082B61]">No documentation orders yet</h3>
+                    <p className="text-xs sm:text-sm text-slate-400 font-medium">
+                      Your Cover Letter, Travel Itinerary, ITR, IEC, and MSME orders will appear here.
+                    </p>
+                  </div>
+                  <Link
+                    to="/documentation"
+                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-full bg-[#2563EB] hover:bg-[#123B7A] text-white text-xs font-extrabold transition-all shadow-xs"
+                  >
+                    <span>Browse Documentation Services</span>
+                    <span>→</span>
+                  </Link>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {myDocRequests.map((order) => {
+                    const oId = order._id || order.id || order.requestId;
+                    const amount = order.pricingSnapshot?.totalAmount ?? order.totalAmount ?? order.price ?? 0;
+                    const needsPay = order.paymentStatus === 'PENDING' && amount > 0;
+                    const isReady = ['COMPLETED', 'Ready'].includes(order.status) && (order.paymentStatus === 'SUCCESS' || order.paymentStatus === 'NO_PAYMENT_REQUIRED' || amount === 0);
+                    const loadedDeliverables = orderDocsMap[oId];
+                    const openCorrections = (order.correctionRequests || []).filter((c) => c.status === 'OPEN');
+
+                    return (
+                      <div key={oId} className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <span className="font-mono text-xs font-bold text-[#2563EB] block">{order.requestId || order.referenceNumber}</span>
+                            <h4 className="text-sm font-bold text-[#082B61]">{order.serviceTitle}</h4>
+                          </div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-3 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                              {order.status}
+                            </span>
+                            <span className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                              order.paymentStatus === 'SUCCESS' || order.paymentStatus === 'NO_PAYMENT_REQUIRED'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-amber-50 text-amber-700 border-amber-200'
+                            }`}>
+                              {order.paymentStatus || (amount > 0 ? 'PAYMENT' : 'FREE')} • ₹{Number(amount).toLocaleString('en-IN')}
+                            </span>
+                          </div>
+                        </div>
+
+                        {(order.adminMessage || order.adminNotes) && (
+                          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                            <strong className="text-[#082B61]">Specialist Note:</strong> {order.adminMessage || order.adminNotes}
+                          </div>
+                        )}
+
+                        {openCorrections.length > 0 && (
+                          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
+                            <p className="text-xs font-bold text-amber-900">Action Required: Upload requested replacement/supporting document</p>
+                            {openCorrections.map((corr) => (
+                              <div key={corr.correctionId} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                                <span className="text-amber-800">{corr.title}: {corr.reason}</span>
+                                <label className="px-3 py-1.5 rounded-lg bg-[#082B61] text-white font-bold cursor-pointer inline-flex items-center gap-1.5 self-start">
+                                  <span>{uploadingCorrectionId === corr.correctionId ? 'Uploading...' : 'Upload Document'}</span>
+                                  <input
+                                    type="file"
+                                    className="hidden"
+                                    disabled={uploadingCorrectionId === corr.correctionId}
+                                    onChange={async (e) => {
+                                      const f = e.target.files?.[0];
+                                      if (!f) return;
+                                      setUploadingCorrectionId(corr.correctionId);
+                                      setServiceActionErr('');
+                                      try {
+                                        const fd = new FormData();
+                                        fd.append('file', f);
+                                        fd.append('documentType', corr.documentType || corr.title || 'Correction Document');
+                                        fd.append('documentCategory', 'SUPPORTING');
+                                        fd.append('serviceType', 'DOCUMENTATION');
+                                        const up = await documentService.uploadDocumentDirect(fd);
+                                        await documentationService.submitCorrection(oId, {
+                                          correctionId: corr.correctionId,
+                                          documentId: up.documentId || up.id,
+                                          storageKey: up.storageKey,
+                                          documentType: corr.documentType || up.documentType,
+                                          name: up.name
+                                        });
+                                        setServiceActionMsg('Correction document submitted for specialist review.');
+                                        await loadAccountData();
+                                      } catch (err) {
+                                        setServiceActionErr(err?.message || 'Failed to upload correction.');
+                                      } finally {
+                                        setUploadingCorrectionId(null);
+                                      }
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-2 flex-wrap pt-1">
+                          {needsPay && (
+                            <button
+                              type="button"
+                              disabled={payingOrderId === oId}
+                              onClick={async () => {
+                                setPayingOrderId(oId);
+                                setServiceActionErr('');
+                                setServiceActionMsg('');
+                                try {
+                                  const init = await paymentService.createPaymentOrder({
+                                    resourceType: 'DOCUMENTATION_REQUEST',
+                                    resourceId: oId,
+                                    paymentStage: 'FULL_ORDER'
+                                  });
+                                  if (init?.noPaymentRequired) {
+                                    await loadAccountData();
+                                    return;
+                                  }
+                                  if (init?.provider === 'MOCK' || String(init?.orderId || '').startsWith('order_mock_')) {
+                                    await paymentService.verifyPayment({
+                                      orderId: init.orderId,
+                                      paymentId: `pay_mock_${Date.now()}`,
+                                      signature: `sig_mock_${Date.now()}`,
+                                      resourceType: 'DOCUMENTATION_REQUEST',
+                                      resourceId: oId
+                                    });
+                                    setServiceActionMsg('Payment confirmed! Your documentation order is now in review.');
+                                    await loadAccountData();
+                                    return;
+                                  }
+                                  await paymentService.openRazorpayCheckout({
+                                    orderData: init,
+                                    description: `${order.serviceTitle} (${order.requestId})`,
+                                    prefill: {
+                                      name: profile?.name || '',
+                                      email: profile?.email || '',
+                                      contact: profile?.phone || ''
+                                    },
+                                    onVerified: async (resp) => {
+                                      await paymentService.verifyPayment({
+                                        orderId: resp.razorpay_order_id || init.orderId,
+                                        paymentId: resp.razorpay_payment_id,
+                                        signature: resp.razorpay_signature,
+                                        resourceType: 'DOCUMENTATION_REQUEST',
+                                        resourceId: oId
+                                      });
+                                      setServiceActionMsg('Payment confirmed! Your documentation order is now in review.');
+                                      await loadAccountData();
+                                    },
+                                    onDismiss: () => {
+                                      setServiceActionErr('Payment cancelled before completion. You can retry safely.');
+                                    },
+                                    onError: (msg) => {
+                                      setServiceActionErr(msg || 'Payment failed at gateway.');
+                                    }
+                                  });
+                                } catch (err) {
+                                  setServiceActionErr(err?.message || 'Unable to process payment.');
+                                } finally {
+                                  setPayingOrderId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+                            >
+                              <CreditCard size={13} />
+                              <span>{payingOrderId === oId ? 'Opening Payment...' : `Complete Payment (₹${Number(amount).toLocaleString('en-IN')})`}</span>
+                            </button>
+                          )}
+
+                          {isReady && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const docs = loadedDeliverables || await documentationService.getRequestDocuments(oId);
+                                  setOrderDocsMap((prev) => ({ ...prev, [oId]: docs }));
+                                  const delivs = (docs || []).filter((d) => d.documentCategory === 'DELIVERABLE' && !d.downloadLocked && !d.locked);
+                                  if (delivs.length === 0) {
+                                    setServiceActionErr('No unlocked deliverable files available yet.');
+                                    return;
+                                  }
+                                  await documentService.downloadDocument(delivs[0], '', { authContext: 'customer' });
+                                } catch (err) {
+                                  setServiceActionErr(err?.message || 'Download blocked or unavailable.');
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                            >
+                              <Download size={13} />
+                              <span>Download Deliverable PDF</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* DUMMY TICKETS TAB CONTENT */}
           {activeTab === 'tickets' && (
@@ -1004,7 +1625,7 @@ export default function AccountPage({ defaultTab = 'overview' }) {
               {isLoading ? (
                 <div className="bg-white rounded-3xl p-12 border border-slate-200/80 text-center space-y-3">
                   <Loader2 size={28} className="animate-spin text-[#2563EB] mx-auto" />
-                  <p className="text-xs sm:text-sm font-bold text-[#082B61]">Loading your dummy ticket requests...</p>
+                  <p className="text-xs sm:text-sm font-bold text-[#082B61]">Loading your flight reservations...</p>
                 </div>
               ) : myDummyTickets.length === 0 ? (
                 <div className="bg-white rounded-3xl p-10 sm:p-14 text-center border border-slate-200/80 shadow-xs space-y-4">
@@ -1013,10 +1634,10 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                   </div>
                   <div className="space-y-1">
                     <h3 className="text-base sm:text-lg font-black text-[#082B61]">
-                      No dummy ticket requests yet
+                      No flight reservations yet
                     </h3>
                     <p className="text-xs sm:text-sm text-slate-400 font-medium">
-                      Your verified airline PNR itinerary reservations will appear here.
+                      Your flight reservation itineraries will appear here.
                     </p>
                   </div>
                   <Link
@@ -1029,61 +1650,173 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {myDummyTickets.map((ticket) => (
-                    <div
-                      key={ticket._id || ticket.id}
-                      className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs hover:border-blue-200 transition-all space-y-3"
-                    >
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <div className="flex items-center gap-3">
-                          <div className="w-10 h-10 rounded-xl bg-blue-50 text-[#2563EB] flex items-center justify-center shrink-0">
-                            <Plane size={18} />
+                  {myDummyTickets.map((ticket) => {
+                    const tId = ticket._id || ticket.id || ticket.requestId;
+                    const tAmount = ticket.pricingSnapshot?.totalAmount ?? ticket.totalAmount ?? ticket.price ?? 0;
+                    const tNeedsPay = ticket.paymentStatus === 'PENDING' && tAmount > 0;
+                    const tReady = ['Completed', 'COMPLETED', 'Ready'].includes(ticket.status) && (ticket.paymentStatus === 'SUCCESS' || ticket.paymentStatus === 'NO_PAYMENT_REQUIRED' || tAmount === 0);
+
+                    return (
+                      <div
+                        key={tId}
+                        className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs hover:border-blue-200 transition-all space-y-3"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="flex items-center gap-3">
+                            <div className="w-10 h-10 rounded-xl bg-blue-50 text-[#2563EB] flex items-center justify-center shrink-0">
+                              <Plane size={18} />
+                            </div>
+                            <div>
+                              <span className="font-mono text-xs font-bold text-[#2563EB] block">
+                                {ticket.requestId}
+                              </span>
+                              <h4 className="text-sm font-bold text-[#082B61]">
+                                {ticket.flight?.from} → {ticket.flight?.to} ({ticket.tripType})
+                              </h4>
+                            </div>
                           </div>
-                          <div>
-                            <span className="font-mono text-xs font-bold text-[#2563EB] block">
-                              {ticket.requestId}
+
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-3 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                              {ticket.status}
                             </span>
-                            <h4 className="text-sm font-bold text-[#082B61]">
-                              {ticket.flight?.from} → {ticket.flight?.to} ({ticket.tripType})
-                            </h4>
+                            {tAmount > 0 && (
+                              <span className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                                ticket.paymentStatus === 'SUCCESS' || ticket.paymentStatus === 'NO_PAYMENT_REQUIRED'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200'
+                              }`}>
+                                {ticket.paymentStatus || 'PAYMENT'} • ₹{Number(tAmount).toLocaleString('en-IN')}
+                              </span>
+                            )}
                           </div>
                         </div>
 
-                        <span className="px-3 py-1 rounded-full text-xs font-bold self-start sm:self-auto bg-blue-50 text-blue-700 border border-blue-200">
-                          {ticket.status}
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100 text-xs">
-                        <div>
-                          <span className="text-[10px] text-slate-400 font-semibold block">Departure</span>
-                          <span className="font-bold text-[#082B61]">{ticket.flight?.departureDate}</span>
-                        </div>
-                        {ticket.tripType === 'Return' && ticket.flight?.returnDate && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100 text-xs">
                           <div>
-                            <span className="text-[10px] text-slate-400 font-semibold block">Return</span>
-                            <span className="font-bold text-[#082B61]">{ticket.flight?.returnDate}</span>
+                            <span className="text-[10px] text-slate-400 font-semibold block">Departure</span>
+                            <span className="font-bold text-[#082B61]">{ticket.flight?.departureDate}</span>
+                          </div>
+                          {ticket.tripType === 'Return' && ticket.flight?.returnDate && (
+                            <div>
+                              <span className="text-[10px] text-slate-400 font-semibold block">Return</span>
+                              <span className="font-bold text-[#082B61]">{ticket.flight?.returnDate}</span>
+                            </div>
+                          )}
+                          <div>
+                            <span className="text-[10px] text-slate-400 font-semibold block">Passengers</span>
+                            <span className="font-bold text-[#082B61]">
+                              {ticket.travellers?.length || 1} {ticket.travellers?.length === 1 ? 'Passenger' : 'Passengers'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-slate-400 font-semibold block">Delivery Channel</span>
+                            <span className="font-bold text-[#2563EB]">{ticket.deliveryMethod || 'WhatsApp'}</span>
+                          </div>
+                        </div>
+
+                        {(ticket.adminMessage || ticket.adminNotes) && (
+                          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
+                            <span className="font-bold text-[#082B61]">Booking Note:</span> {ticket.adminMessage || ticket.adminNotes}
                           </div>
                         )}
-                        <div>
-                          <span className="text-[10px] text-slate-400 font-semibold block">Passengers</span>
-                          <span className="font-bold text-[#082B61]">
-                            {ticket.travellers?.length || 1} {ticket.travellers?.length === 1 ? 'Passenger' : 'Passengers'}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-[10px] text-slate-400 font-semibold block">Delivery Channel</span>
-                          <span className="font-bold text-[#2563EB]">{ticket.deliveryMethod || 'WhatsApp'}</span>
+
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {tNeedsPay && (
+                            <button
+                              type="button"
+                              disabled={payingOrderId === tId}
+                              onClick={async () => {
+                                setPayingOrderId(tId);
+                                setServiceActionErr('');
+                                try {
+                                  const init = await paymentService.createPaymentOrder({
+                                    resourceType: 'DUMMY_TICKET_REQUEST',
+                                    resourceId: tId,
+                                    paymentStage: 'FULL_ORDER'
+                                  });
+                                  if (init?.noPaymentRequired) {
+                                    await loadAccountData();
+                                    return;
+                                  }
+                                  if (init?.provider === 'MOCK' || String(init?.orderId || '').startsWith('order_mock_')) {
+                                    await paymentService.verifyPayment({
+                                      orderId: init.orderId,
+                                      paymentId: `pay_mock_${Date.now()}`,
+                                      signature: `sig_mock_${Date.now()}`,
+                                      resourceType: 'DUMMY_TICKET_REQUEST',
+                                      resourceId: tId
+                                    });
+                                    setServiceActionMsg('Payment confirmed! Flight itinerary queued for preparation.');
+                                    await loadAccountData();
+                                    return;
+                                  }
+                                  await paymentService.openRazorpayCheckout({
+                                    orderData: init,
+                                    description: `Flight Reservation (${ticket.requestId})`,
+                                    prefill: {
+                                      name: profile?.name || '',
+                                      email: profile?.email || '',
+                                      contact: profile?.phone || ''
+                                    },
+                                    onVerified: async (resp) => {
+                                      await paymentService.verifyPayment({
+                                        orderId: resp.razorpay_order_id || init.orderId,
+                                        paymentId: resp.razorpay_payment_id,
+                                        signature: resp.razorpay_signature,
+                                        resourceType: 'DUMMY_TICKET_REQUEST',
+                                        resourceId: tId
+                                      });
+                                      setServiceActionMsg('Payment confirmed! Flight itinerary queued for preparation.');
+                                      await loadAccountData();
+                                    },
+                                    onDismiss: () => {
+                                      setServiceActionErr('Payment cancelled before completion. You can retry safely.');
+                                    },
+                                    onError: (msg) => {
+                                      setServiceActionErr(msg || 'Payment failed at gateway.');
+                                    }
+                                  });
+                                } catch (err) {
+                                  setServiceActionErr(err?.message || 'Unable to process payment.');
+                                } finally {
+                                  setPayingOrderId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+                            >
+                              <CreditCard size={13} />
+                              <span>{payingOrderId === tId ? 'Opening Payment...' : `Complete Payment (₹${Number(tAmount).toLocaleString('en-IN')})`}</span>
+                            </button>
+                          )}
+
+                          {tReady && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const docs = orderDocsMap[tId] || await dummyTicketService.getRequestDocuments(tId);
+                                  setOrderDocsMap((prev) => ({ ...prev, [tId]: docs }));
+                                  const delivs = (docs || []).filter((d) => d.documentCategory === 'DELIVERABLE' && !d.downloadLocked && !d.locked);
+                                  if (delivs.length === 0) {
+                                    setServiceActionErr('No unlocked itinerary PDF available yet.');
+                                    return;
+                                  }
+                                  await documentService.downloadDocument(delivs[0], '', { authContext: 'customer' });
+                                } catch (err) {
+                                  setServiceActionErr(err?.message || 'Itinerary download unavailable.');
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                            >
+                              <Download size={13} />
+                              <span>Download Itinerary PDF</span>
+                            </button>
+                          )}
                         </div>
                       </div>
-
-                      {ticket.adminNotes && (
-                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
-                          <span className="font-bold text-[#082B61]">Booking Note:</span> {ticket.adminNotes}
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1141,11 +1874,47 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                    APPLICATIONS LIST
                    ======================================================== */
                 <div className="space-y-4">
+                  {serviceFeePaymentSuccess && (
+                    <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs sm:text-sm font-semibold flex items-center gap-2.5 shadow-2xs">
+                      <CheckCircle2 size={18} className="text-emerald-600 flex-shrink-0" />
+                      <span>{serviceFeePaymentSuccess}</span>
+                    </div>
+                  )}
+                  {serviceFeePaymentError && (
+                    <div className="p-4 rounded-2xl bg-red-50 border border-red-200 text-red-900 text-xs sm:text-sm font-semibold flex items-center justify-between gap-2.5 shadow-2xs">
+                      <div className="flex items-center gap-2.5">
+                        <AlertCircle size={18} className="text-red-600 flex-shrink-0" />
+                        <span>{serviceFeePaymentError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setServiceFeePaymentError(null)}
+                        className="text-xs text-red-600 hover:text-red-800 font-bold cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
               {applications.map((app) => {
                 const statusCfg = getStatusConfig(app.status);
-                const isVisaReady = app.status === APPLICATION_STATUS.VISA_ISSUED || statusCfg.defaultAction === REQUIRED_ACTION.VIEW_VISA;
-                const isActionReq = statusCfg.isActionRequired || app.requiredAction === REQUIRED_ACTION.UPDATE_PHOTO;
+                const isVisaReady = app.status === APPLICATION_STATUS.VISA_ISSUED || app.status === APPLICATION_STATUS.COMPLETED;
+                const hasOpenCorrection = Array.isArray(app.correctionRequests) && app.correctionRequests.some((r) => r.status === 'OPEN');
+                const isActionReq =
+                  statusCfg.isActionRequired ||
+                  app.requiredAction === REQUIRED_ACTION.UPDATE_PHOTO ||
+                  app.requiredAction === REQUIRED_ACTION.UPLOAD_DOCUMENT ||
+                  hasOpenCorrection;
                 const isRejected = app.status === APPLICATION_STATUS.REJECTED || app.status === 'REJECTED' || statusCfg.isRejected;
+                const isGovPaid =
+                  app.governmentPaymentStatus === 'SUCCESS' ||
+                  app.governmentPaymentStatus === 'NO_PAYMENT_REQUIRED' ||
+                  app.paymentStatus === 'SUCCESS' ||
+                  app.paymentStatus === 'NO_PAYMENT_REQUIRED';
+                const isServicePaid =
+                  app.servicePaymentStatus === 'SUCCESS' ||
+                  app.servicePaymentStatus === 'NO_PAYMENT_REQUIRED' ||
+                  getServiceFeeAmount(app) === 0;
+                const canDownloadVisa = isVisaReady && isServicePaid;
 
                 return (
                   <div
@@ -1207,27 +1976,62 @@ export default function AccountPage({ defaultTab = 'overview' }) {
 
                       <div className="col-span-2 sm:col-span-1">
                         <span className="text-slate-400 block text-[10px] font-bold uppercase tracking-wider">
-                          Amount Paid
+                          Fee Status
                         </span>
                         <span className="font-bold text-[#082B61] mt-0.5 block">
-                          {app.amountPaid || app.amount}
+                          {app.governmentPaymentStatus === 'NO_PAYMENT_REQUIRED'
+                            ? 'Govt. Fee ₹0'
+                            : isGovPaid
+                            ? `Govt. Fee Paid`
+                            : 'Govt. Fee Due'}
+                          {isVisaReady ? ` • ${isServicePaid ? 'Service Unlocked' : 'Service Fee Due'}` : ''}
                         </span>
                       </div>
                     </div>
 
-                    {/* Visa Issued Prominent Callout */}
-                    {isVisaReady && (
-                      <div className="p-4 rounded-2xl bg-emerald-50/80 border border-emerald-200/80 flex items-center justify-between">
+                    {/* Visa Issued — Service Fee Payable Callout (Stage 2) */}
+                    {isVisaReady && !isServicePaid && (
+                      <div className="p-4 rounded-2xl bg-amber-50/90 border border-amber-200/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start gap-2.5">
+                          <div className="w-7 h-7 rounded-full bg-amber-500 text-white flex items-center justify-center shadow-xs flex-shrink-0 mt-0.5">
+                            <Clock size={16} strokeWidth={2.5} />
+                          </div>
+                          <div>
+                            <span className="text-xs font-black text-amber-900 block">
+                              Visa Issued — Pay NimuFly Service Fee
+                            </span>
+                            <span className="text-[11px] text-amber-800 font-medium">
+                              Your visa has been issued! Pay the NimuFly service fee (₹{getServiceFeeAmount(app).toLocaleString('en-IN')}) to unlock visa download and delivery.
+                            </span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handlePayServiceFee(app)}
+                          disabled={serviceFeePayingId === app.id}
+                          className="px-5 py-2 rounded-full bg-[#2563EB] hover:bg-[#123B7A] text-white text-xs font-extrabold shadow-sm transition-all cursor-pointer whitespace-nowrap self-end sm:self-auto"
+                        >
+                          {serviceFeePayingId === app.id ? 'Opening Gateway...' : `Pay Service Fee (₹${getServiceFeeAmount(app).toLocaleString('en-IN')}) →`}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Visa Issued & Service Fee Satisfied Callout */}
+                    {canDownloadVisa && (
+                      <div className="p-4 rounded-2xl bg-emerald-50/80 border border-emerald-200/80 flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2.5">
-                          <div className="w-7 h-7 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-xs">
+                          <div className="w-7 h-7 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-xs flex-shrink-0">
                             <Check size={16} strokeWidth={3} />
                           </div>
                           <div>
                             <span className="text-xs font-black text-emerald-900 block">
-                              Your visa is ready
+                              Your visa is ready for download
                             </span>
                             <span className="text-[11px] text-emerald-700 font-medium">
-                              Official verified electronic travel visa
+                              {app.servicePaymentStatus === 'NO_PAYMENT_REQUIRED'
+                                ? 'Issued visa ready (₹0 service fee)'
+                                : 'Official issued visa unlocked (all fees paid)'}
                             </span>
                           </div>
                         </div>
@@ -1235,10 +2039,56 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                         <button
                           type="button"
                           onClick={() => setViewVisaModalApp(app)}
-                          className="px-4 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-sm transition-all cursor-pointer"
+                          className="px-4 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-sm transition-all cursor-pointer whitespace-nowrap"
                         >
-                          View Visa →
+                          View & Download Visa →
                         </button>
+                      </div>
+                    )}
+
+                    {/* Unpaid / Pending Government Payment Recovery Callout */}
+                    {!isGovPaid && (app.paymentStatus === 'PENDING' || app.paymentStatus === 'FAILED' || app.governmentPaymentStatus === 'PENDING' || app.governmentPaymentStatus === 'FAILED') && (
+                      <div className="p-4 rounded-2xl bg-amber-50/90 border border-amber-200/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start gap-2.5">
+                          <div className="w-7 h-7 rounded-full bg-amber-500 text-white flex items-center justify-center shadow-xs flex-shrink-0 mt-0.5">
+                            <AlertCircle size={16} strokeWidth={2.5} />
+                          </div>
+                          <div>
+                            <span className="text-xs font-black text-amber-900 block">
+                              Payment Required
+                            </span>
+                            <span className="text-xs font-medium block mt-0.5 text-amber-800">
+                              Complete payment to submit your visa application for consular processing.
+                            </span>
+                          </div>
+                        </div>
+
+                        {(() => {
+                          const countrySlug = app.countryId || (typeof app.country === 'object' ? app.country?.slug : null);
+                          const visaSlug = (app.visaId && app.visaId !== countrySlug)
+                            ? app.visaId
+                            : (typeof app.visa === 'object' && app.visa?.slug && app.visa.slug !== countrySlug ? app.visa.slug : null);
+                          const ref = encodeURIComponent(app.referenceNumber || app.id || '');
+
+                          let targetPath;
+                          if (countrySlug && countrySlug !== 'apply' && visaSlug) {
+                            targetPath = `/visa/${encodeURIComponent(countrySlug)}/${encodeURIComponent(visaSlug)}/apply?resumeRef=${ref}`;
+                          } else if (countrySlug && countrySlug !== 'apply') {
+                            targetPath = `/visa/${encodeURIComponent(countrySlug)}/apply?resumeRef=${ref}`;
+                          } else {
+                            targetPath = `/visa/apply?resumeRef=${ref}`;
+                          }
+
+                          return (
+                            <Link
+                              to={targetPath}
+                              className="px-4 py-1.5 rounded-full bg-[#2563EB] hover:bg-[#123B7A] text-white text-xs font-extrabold shadow-sm transition-all cursor-pointer whitespace-nowrap self-start sm:self-auto inline-flex items-center gap-1.5"
+                            >
+                              <span>Complete Payment</span>
+                              <span>→</span>
+                            </Link>
+                          );
+                        })()}
                       </div>
                     )}
 
@@ -1280,10 +2130,7 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                         </div>
                         <button
                           type="button"
-                          onClick={() => {
-                            setUpdateInfoModalApp(app);
-                            setInfoUploaded(false);
-                          }}
+                          onClick={() => handleOpenUpdateInfoModal(app)}
                           className="px-3.5 py-1.5 rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer transition-colors shadow-2xs whitespace-nowrap"
                         >
                           {statusCfg.actionLabel || 'Update Information →'}
@@ -1301,15 +2148,12 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                         {isActionReq ? (
                           <button
                             type="button"
-                            onClick={() => {
-                              setUpdateInfoModalApp(app);
-                              setInfoUploaded(false);
-                            }}
+                            onClick={() => handleOpenUpdateInfoModal(app)}
                             className="inline-flex items-center gap-1 font-bold text-red-600 hover:text-red-800 transition-colors cursor-pointer"
                           >
                             <span>{statusCfg.actionLabel || 'Update Information →'}</span>
                           </button>
-                        ) : isVisaReady ? (
+                        ) : canDownloadVisa ? (
                           <button
                             type="button"
                             onClick={() => setViewVisaModalApp(app)}
@@ -1348,7 +2192,12 @@ export default function AccountPage({ defaultTab = 'overview' }) {
           ======================================================== */}
       {selectedApp && (() => {
         const selectedStatusCfg = getStatusConfig(selectedApp.status);
-        const isVisaReady = selectedApp.status === APPLICATION_STATUS.VISA_ISSUED || selectedStatusCfg.defaultAction === REQUIRED_ACTION.VIEW_VISA;
+        const isVisaReady = selectedApp.status === APPLICATION_STATUS.VISA_ISSUED || selectedApp.status === APPLICATION_STATUS.COMPLETED;
+        const isServicePaid =
+          selectedApp.servicePaymentStatus === 'SUCCESS' ||
+          selectedApp.servicePaymentStatus === 'NO_PAYMENT_REQUIRED' ||
+          getServiceFeeAmount(selectedApp) === 0;
+        const canDownloadVisa = isVisaReady && isServicePaid;
         const isRejected = selectedApp.status === APPLICATION_STATUS.REJECTED || selectedApp.status === 'REJECTED' || selectedStatusCfg.isRejected;
 
         return (
@@ -1392,8 +2241,13 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                   <span className="font-bold text-[#082B61] mt-0.5 block">{selectedApp.submittedDate}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 font-bold block text-[10px] uppercase">Amount Paid</span>
-                  <span className="font-bold text-[#082B61] mt-0.5 block">{selectedApp.amountPaid || selectedApp.amount}</span>
+                  <span className="text-slate-400 font-bold block text-[10px] uppercase">Fee Summary</span>
+                  <span className="font-bold text-[#082B61] mt-0.5 block">
+                    {selectedApp.governmentPaymentStatus === 'NO_PAYMENT_REQUIRED'
+                      ? 'Govt: ₹0'
+                      : `Govt: ${selectedApp.governmentPaymentStatus || selectedApp.paymentStatus || 'PENDING'}`}
+                    {` • Service: ${selectedApp.servicePaymentStatus || 'PENDING'}`}
+                  </span>
                 </div>
                 <div>
                   <span className="text-slate-400 font-bold block text-[10px] uppercase">Current Status</span>
@@ -1566,28 +2420,89 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                   Uploaded Documents
                 </h4>
                 <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-2xl overflow-hidden text-xs">
-                  {(selectedApp.documents || []).map((d, idx) => (
-                    <div key={d.id || idx} className="p-3 bg-white flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <FileText size={14} className="text-slate-400" />
-                        <span className="font-medium text-[#082B61]">{d.name}</span>
+                  {(selectedApp.documents || []).map((d, idx) => {
+                    const upperStatus = String(d.status || d.verificationStatus || 'PENDING').toUpperCase();
+                    const isIssuedDoc = String(d.documentCategory || '').toUpperCase() === 'ISSUED_VISA' || d.isVisaDoc;
+                    const docTraveller = (selectedApp.travellers || []).find((t) => (t.travellerId || t.id) === d.travellerId);
+                    return (
+                      <div key={d.id || idx} className="p-3 bg-white flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <FileText size={14} className="text-slate-400 flex-shrink-0" />
+                          <div className="min-w-0">
+                            <span className="font-medium text-[#082B61] truncate block">{d.name || d.documentType}</span>
+                            <span className="text-[10px] text-slate-400 block">
+                              {isIssuedDoc
+                                ? 'Official Issued Visa'
+                                : d.travellerId === 'SHARED'
+                                ? 'Shared Document'
+                                : docTraveller
+                                ? `Traveller: ${docTraveller.name || docTraveller.firstName}`
+                                : 'Application Document'}
+                            </span>
+                            {d.adminRemark && (
+                              <span className="text-[10px] text-amber-700 font-medium block mt-0.5">
+                                Note: {d.adminRemark}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 flex-shrink-0">
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            upperStatus === 'VERIFIED'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : upperStatus === 'NEEDS_REUPLOAD' || upperStatus === 'REJECTED'
+                              ? 'bg-red-50 text-red-700'
+                              : 'bg-slate-100 text-slate-600'
+                          }`}>
+                            {upperStatus === 'NEEDS_REUPLOAD' ? 'Replacement Needed' : upperStatus}
+                          </span>
+                          {(!isIssuedDoc || canDownloadVisa) && (d.documentId || d.id) && (
+                            <button
+                              type="button"
+                              onClick={() => handlePreviewCustomerDoc(d, selectedApp.id)}
+                              className="p-1 text-[#2563EB] hover:bg-blue-50 rounded cursor-pointer"
+                              title="Preview document"
+                            >
+                              <Eye size={13} />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <span className={`text-[11px] font-bold ${
-                        d.status === 'Verified' ? 'text-emerald-600' : 'text-red-600'
-                      }`}>
-                        {d.status}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
-              {/* Action Banner inside Modal */}
-              {isVisaReady && (
+              {/* Service Fee Payment Required Banner inside Modal (Stage 2) */}
+              {isVisaReady && !isServicePaid && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-800 space-y-2">
+                  <div className="flex items-center gap-2 font-bold text-amber-900">
+                    <Clock size={16} className="text-amber-600" />
+                    <span>Visa Issued — NimuFly Service Fee Required</span>
+                  </div>
+                  <p className="font-medium text-amber-800">
+                    Your visa has been issued! Pay the NimuFly service fee (₹{getServiceFeeAmount(selectedApp).toLocaleString('en-IN')}) to view and download your travel visa.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const appToPay = selectedApp;
+                      setSelectedApp(null);
+                      handlePayServiceFee(appToPay);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-5 py-2 rounded-full bg-[#2563EB] hover:bg-[#123B7A] text-white font-extrabold text-xs transition-colors shadow-2xs cursor-pointer"
+                  >
+                    <span>Pay NimuFly Service Fee (₹{getServiceFeeAmount(selectedApp).toLocaleString('en-IN')}) →</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Action Banner inside Modal when Unlocked */}
+              {canDownloadVisa && (
                 <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 space-y-2">
                   <div className="flex items-center gap-2 font-bold text-emerald-900">
                     <CheckCircle2 size={16} className="text-emerald-600" />
-                    <span>Your official visa is issued and verified</span>
+                    <span>Your official visa is issued and ready for download</span>
                   </div>
                   <button
                     type="button"
@@ -1595,15 +2510,18 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                       setViewVisaModalApp(selectedApp);
                       setSelectedApp(null);
                     }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-colors shadow-2xs"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-colors shadow-2xs cursor-pointer"
                   >
-                    <span>View Visa →</span>
+                    <span>View & Download Visa →</span>
                   </button>
                 </div>
               )}
 
               {/* Action Required Banner inside Modal with Dynamic Admin Message */}
-              {selectedStatusCfg.isActionRequired && (
+              {(selectedStatusCfg.isActionRequired ||
+                selectedApp.requiredAction === REQUIRED_ACTION.UPDATE_PHOTO ||
+                selectedApp.requiredAction === REQUIRED_ACTION.UPLOAD_DOCUMENT ||
+                (Array.isArray(selectedApp.correctionRequests) && selectedApp.correctionRequests.some((r) => r.status === 'OPEN'))) && (
                 <div className="p-4 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-2">
                   <div className="flex items-center gap-2 font-bold text-red-900">
                     <AlertCircle size={16} className="text-red-600" />
@@ -1615,10 +2533,11 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                   <button
                     type="button"
                     onClick={() => {
-                      setUpdateInfoModalApp(selectedApp);
+                      const target = selectedApp;
                       setSelectedApp(null);
+                      handleOpenUpdateInfoModal(target);
                     }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-red-600 hover:bg-red-700 text-white font-bold text-xs transition-colors shadow-2xs"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-red-600 hover:bg-red-700 text-white font-bold text-xs transition-colors shadow-2xs cursor-pointer"
                   >
                     <span>{selectedStatusCfg.actionLabel || 'Update Information →'}</span>
                   </button>
@@ -1644,192 +2563,319 @@ export default function AccountPage({ defaultTab = 'overview' }) {
       {/* ========================================================
           VISA ISSUED DOCUMENT VIEWER MODAL
           ======================================================== */}
-      {viewVisaModalApp && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-xl w-full max-h-[92vh] overflow-y-auto p-6 sm:p-8 shadow-2xl border border-slate-200/90 space-y-6">
-            
-            {/* Modal Header */}
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <ShieldCheck size={20} className="text-emerald-600" />
-                <h3 className="text-base font-black text-[#082B61]">Electronic Visa Document</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setViewVisaModalApp(null)}
-                className="w-8 h-8 rounded-full border border-slate-200 hover:bg-slate-50 flex items-center justify-center text-slate-400 hover:text-[#082B61] transition-colors"
-              >
-                <X size={16} />
-              </button>
-            </div>
+      {viewVisaModalApp && (() => {
+        const viewerIsVisaReady =
+          viewVisaModalApp.status === APPLICATION_STATUS.VISA_ISSUED ||
+          viewVisaModalApp.status === APPLICATION_STATUS.COMPLETED;
+        const viewerServiceSatisfied =
+          viewVisaModalApp.servicePaymentStatus === 'SUCCESS' ||
+          viewVisaModalApp.servicePaymentStatus === 'NO_PAYMENT_REQUIRED' ||
+          getServiceFeeAmount(viewVisaModalApp) === 0;
+        const viewerCanDownload = viewerIsVisaReady && viewerServiceSatisfied;
+        const vDetails = viewVisaModalApp.visaDetails || {};
 
-            {/* Official Looking Visa Preview Document */}
-            <div className="p-6 rounded-2xl border-2 border-emerald-200 bg-emerald-50/20 space-y-5">
-              <div className="flex items-center justify-between border-b border-emerald-100 pb-3">
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl max-w-xl w-full max-h-[92vh] overflow-y-auto p-6 sm:p-8 shadow-2xl border border-slate-200/90 space-y-6">
+
+              {/* Modal Header */}
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <div className="flex items-center gap-2">
-                  <span className="text-3xl">{viewVisaModalApp.flagEmoji}</span>
-                  <div>
-                    <span className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Official E-Visa Grant</span>
-                    <h4 className="text-sm sm:text-base font-black text-[#082B61]">{viewVisaModalApp.destination || viewVisaModalApp.countryName}</h4>
-                  </div>
+                  <ShieldCheck size={20} className="text-emerald-600" />
+                  <h3 className="text-base font-black text-[#082B61]">Issued Visa Documents</h3>
                 </div>
-                <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-black tracking-wide uppercase">
-                  Approved
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-4 text-xs">
-                <div>
-                  <span className="text-slate-400 font-bold block text-[10px] uppercase">Visa Document No.</span>
-                  <span className="font-mono font-bold text-[#082B61]">{viewVisaModalApp.visaDocNumber || 'SG-EV-2026-99214'}</span>
-                </div>
-                <div>
-                  <span className="text-slate-400 font-bold block text-[10px] uppercase">Entry Authorization</span>
-                  <span className="font-bold text-[#082B61]">{viewVisaModalApp.entryType || 'Multiple Entries • Tourist'}</span>
-                </div>
-                <div>
-                  <span className="text-slate-400 font-bold block text-[10px] uppercase">Primary Applicant</span>
-                  <span className="font-bold text-[#082B61]">{viewVisaModalApp.travellers?.[0]?.name || profile.name}</span>
-                </div>
-                <div>
-                  <span className="text-slate-400 font-bold block text-[10px] uppercase">Passport Number</span>
-                  <span className="font-mono font-bold text-[#082B61]">{viewVisaModalApp.travellers?.[0]?.passportNumber || 'M8921456'}</span>
-                </div>
-                <div>
-                  <span className="text-slate-400 font-bold block text-[10px] uppercase">Valid Until</span>
-                  <span className="font-bold text-emerald-700">{viewVisaModalApp.validUntil || '10 Dec 2026'}</span>
-                </div>
-                <div>
-                  <span className="text-slate-400 font-bold block text-[10px] uppercase">Verification Status</span>
-                  <span className="font-bold text-emerald-700 flex items-center gap-1">
-                    <Check size={12} strokeWidth={3} /> Verified at Immigration
-                  </span>
-                </div>
-              </div>
-
-              {/* Barcode Mock Representation */}
-              <div className="pt-2 border-t border-emerald-100/80 flex flex-col items-center justify-center gap-1 text-slate-300">
-                <div className="h-8 w-48 bg-slate-200/90 rounded flex items-center justify-around px-2">
-                  <div className="w-1 h-6 bg-slate-800" />
-                  <div className="w-2 h-6 bg-slate-800" />
-                  <div className="w-0.5 h-6 bg-slate-800" />
-                  <div className="w-2 h-6 bg-slate-800" />
-                  <div className="w-1.5 h-6 bg-slate-800" />
-                  <div className="w-0.5 h-6 bg-slate-800" />
-                  <div className="w-3 h-6 bg-slate-800" />
-                </div>
-                <span className="text-[10px] font-mono text-slate-400">MRV-ELECTRONIC-TOKEN-AUTHENTICATED</span>
-              </div>
-            </div>
-
-            {/* Actions */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => setViewVisaModalApp(null)}
-                className="px-5 py-2 rounded-full border border-slate-200 text-xs font-bold text-slate-600 hover:text-[#082B61]"
-              >
-                Close
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  alert('E-Visa PDF download will be connected to storage backend. Verified on screen.');
-                }}
-                className="inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors"
-              >
-                <Download size={14} />
-                <span>Download E-Visa PDF</span>
-              </button>
-            </div>
-
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================
-          UPDATE INFORMATION MODAL (Action Required State)
-          ======================================================== */}
-      {updateInfoModalApp && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl border border-slate-200/90 space-y-5">
-            
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2 text-red-600 font-black text-sm">
-                <AlertCircle size={18} />
-                <span>Update Information Required</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setUpdateInfoModalApp(null)}
-                className="w-8 h-8 rounded-full border border-slate-200 hover:bg-slate-50 flex items-center justify-center text-slate-400 hover:text-[#082B61]"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            {/* Dynamic Admin Instruction Notice */}
-            <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-1">
-              <strong className="block font-bold">Consulate Message:</strong>
-              <p className="font-medium">
-                {updateInfoModalApp.adminMessage || 'Embassy requested an updated photograph.'}
-              </p>
-            </div>
-
-            {/* Re-upload Area */}
-            <div className="p-6 rounded-2xl border-2 border-dashed border-slate-200 hover:border-[#2563EB] bg-slate-50/50 text-center space-y-2 cursor-pointer transition-colors">
-              <UploadCloud size={32} className="text-[#2563EB] mx-auto" />
-              <div className="space-y-0.5">
-                <span className="text-xs font-bold text-[#082B61] block">
-                  Click to select replacement document
-                </span>
-                <span className="text-[11px] text-slate-400 block">
-                  JPG, PNG or PDF (Max 10MB)
-                </span>
-              </div>
-            </div>
-
-            {infoUploaded && (
-              <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2">
-                <CheckCircle2 size={16} className="text-emerald-600" />
-                <span>Replacement file attached and ready for submission.</span>
-              </div>
-            )}
-
-            <div className="flex items-center justify-end gap-3 pt-2">
-              <button
-                type="button"
-                disabled={isSubmittingDoc}
-                onClick={() => setUpdateInfoModalApp(null)}
-                className="px-4 py-2 rounded-full border border-slate-200 text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors"
-              >
-                Close
-              </button>
-
-              {!infoUploaded ? (
                 <button
                   type="button"
-                  onClick={() => setInfoUploaded(true)}
-                  className="px-5 py-2 rounded-full bg-[#2563EB] hover:bg-[#123B7A] text-white text-xs font-extrabold transition-colors cursor-pointer"
+                  onClick={() => setViewVisaModalApp(null)}
+                  className="w-8 h-8 rounded-full border border-slate-200 hover:bg-slate-50 flex items-center justify-center text-slate-400 hover:text-[#082B61] transition-colors cursor-pointer"
                 >
-                  Attach Document
+                  <X size={16} />
                 </button>
-              ) : (
+              </div>
+
+              {/* Official Issuance Details */}
+              <div className="p-5 rounded-2xl border border-emerald-200 bg-emerald-50/20 space-y-4">
+                <div className="flex items-center justify-between border-b border-emerald-100 pb-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-3xl">{viewVisaModalApp.flagEmoji}</span>
+                    <div>
+                      <span className="text-xs font-bold text-slate-400 uppercase tracking-wider block">
+                        Application {viewVisaModalApp.id}
+                      </span>
+                      <h4 className="text-sm sm:text-base font-black text-[#082B61]">
+                        {viewVisaModalApp.destination || viewVisaModalApp.countryName} — {viewVisaModalApp.visaType}
+                      </h4>
+                    </div>
+                  </div>
+                  <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-black tracking-wide uppercase">
+                    {viewerIsVisaReady ? 'Issued' : viewVisaModalApp.status}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-4 text-xs">
+                  <div>
+                    <span className="text-slate-400 font-bold block text-[10px] uppercase">Visa Number</span>
+                    <span className="font-mono font-bold text-[#082B61]">
+                      {viewerCanDownload ? (vDetails.docNumber || viewVisaModalApp.visaDocNumber || 'See PDF') : 'Locked until Service Fee paid'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 font-bold block text-[10px] uppercase">Entry Type</span>
+                    <span className="font-bold text-[#082B61]">{vDetails.entryType || viewVisaModalApp.entryType || 'As per issued visa'}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 font-bold block text-[10px] uppercase">Primary Applicant</span>
+                    <span className="font-bold text-[#082B61]">{viewVisaModalApp.travellers?.[0]?.name || profile.name || 'Applicant'}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 font-bold block text-[10px] uppercase">Passport Number</span>
+                    <span className="font-mono font-bold text-[#082B61]">{viewVisaModalApp.travellers?.[0]?.passportNumber || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 font-bold block text-[10px] uppercase">Validity / Expiry</span>
+                    <span className="font-bold text-emerald-700">
+                      {viewerCanDownload
+                        ? (vDetails.expiryDate || vDetails.validUntil || vDetails.validity || viewVisaModalApp.validUntil || 'See PDF')
+                        : 'Locked'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 font-bold block text-[10px] uppercase">Issue Date</span>
+                    <span className="font-bold text-[#082B61]">{vDetails.issueDate || vDetails.issuedAt?.slice?.(0, 10) || 'Issued'}</span>
+                  </div>
+                </div>
+
+                {vDetails.remarks && (
+                  <div className="p-3 rounded-xl bg-white border border-emerald-100 text-xs text-slate-600">
+                    <span className="font-bold text-[#082B61]">Issuance Notes: </span>
+                    {vDetails.remarks}
+                  </div>
+                )}
+              </div>
+
+              {/* Real PDF Files List */}
+              {viewerCanDownload && (
+                <div className="space-y-2">
+                  <span className="text-xs font-black text-[#082B61] uppercase tracking-wider block">
+                    Official Issued Visa PDFs
+                  </span>
+                  {visaDocError && (
+                    <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
+                      {visaDocError}
+                    </div>
+                  )}
+                  {isLoadingVisaDocs ? (
+                    <div className="p-4 rounded-xl border border-slate-200 text-xs text-slate-500 flex items-center gap-2">
+                      <Loader2 size={14} className="animate-spin text-[#2563EB]" />
+                      <span>Loading issued visa PDF documents...</span>
+                    </div>
+                  ) : issuedVisaDocs.length === 0 ? (
+                    <div className="p-4 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-800">
+                      No official PDF file is currently attached to this record. Please contact support if this issue persists.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden">
+                      {issuedVisaDocs.map((docItem, idx) => {
+                        const docId = docItem.id || docItem._id || docItem.documentId;
+                        const matchedTravellers = (docItem.applicableTravellerIds || (docItem.travellerId && docItem.travellerId !== 'SHARED' ? [docItem.travellerId] : []))
+                          .map((tid) => (viewVisaModalApp.travellers || []).find((t) => (t.travellerId || t.id) === tid)?.name)
+                          .filter(Boolean);
+                        return (
+                          <div key={docId || idx} className="p-3.5 bg-white flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <span className="text-xs font-bold text-[#082B61] truncate block">
+                                {docItem.originalFilename || docItem.documentType || `Issued_Visa_${idx + 1}.pdf`}
+                              </span>
+                              <span className="text-[11px] text-slate-500 block">
+                                {matchedTravellers.length > 0 ? `Traveller(s): ${matchedTravellers.join(', ')}` : 'All Applicable Travellers'}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={downloadingDocId === docId}
+                              onClick={() => handleDownloadCustomerDoc(docItem, viewVisaModalApp.id)}
+                              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 flex-shrink-0"
+                            >
+                              {downloadingDocId === docId ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                              <span>Download PDF</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Actions */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setViewVisaModalApp(null)}
+                  className="px-5 py-2 rounded-full border border-slate-200 text-xs font-bold text-slate-600 hover:text-[#082B61] cursor-pointer"
+                >
+                  Close
+                </button>
+                {!viewerServiceSatisfied && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const appToPay = viewVisaModalApp;
+                      setViewVisaModalApp(null);
+                      handlePayServiceFee(appToPay);
+                    }}
+                    className="inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-full bg-[#2563EB] hover:bg-[#123B7A] text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                  >
+                    <CreditCard size={14} />
+                    <span>Pay Service Fee (₹{getServiceFeeAmount(viewVisaModalApp).toLocaleString('en-IN')}) to Download</span>
+                  </button>
+                )}
+              </div>
+
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ========================================================
+          UPDATE INFORMATION MODAL (Real Correction Re-Upload)
+          ======================================================== */}
+      {updateInfoModalApp && (() => {
+        const openReqs = (updateInfoModalApp.correctionRequests || []).filter((r) => r.status === 'OPEN');
+        const effectiveReqs = openReqs.length > 0
+          ? openReqs
+          : [{
+              requestId: 'default_correction',
+              documentType: updateInfoModalApp.requiredAction === REQUIRED_ACTION.UPDATE_PHOTO ? 'Passport Photograph' : 'Supporting Document',
+              reason: updateInfoModalApp.adminMessage || 'Please upload a clearer replacement document.',
+              targetType: 'DOCUMENT'
+            }];
+        const hasAnyUploading = Object.values(correctionFiles).some((c) => c?.uploading);
+        const hasAnyReady = Object.values(correctionFiles).some((c) => c?.docEntry?.id && !c?.error);
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 sm:p-7 shadow-2xl border border-slate-200/90 space-y-5">
+
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                <div className="flex items-center gap-2 text-red-600 font-black text-sm">
+                  <AlertCircle size={18} />
+                  <span>Action Required — Upload Requested Document(s)</span>
+                </div>
                 <button
                   type="button"
                   disabled={isSubmittingDoc}
+                  onClick={() => setUpdateInfoModalApp(null)}
+                  className="w-8 h-8 rounded-full border border-slate-200 hover:bg-slate-50 flex items-center justify-center text-slate-400 hover:text-[#082B61] cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              {updateInfoModalApp.adminMessage && (
+                <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-1">
+                  <strong className="block font-bold">Specialist Message:</strong>
+                  <p className="font-medium">{updateInfoModalApp.adminMessage}</p>
+                </div>
+              )}
+
+              <div className="space-y-3">
+                {effectiveReqs.map((reqItem, rIdx) => {
+                  const reqKey = reqItem.requestId || reqItem.documentType || `req_${rIdx}`;
+                  const uploadState = correctionFiles[reqKey];
+                  const trav = (updateInfoModalApp.travellers || []).find((t) => (t.travellerId || t.id) === reqItem.travellerId);
+
+                  return (
+                    <div key={reqKey} className="p-4 rounded-2xl border border-slate-200 bg-slate-50/50 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-black text-[#082B61] block">
+                            {reqItem.documentType || 'Requested Document'}
+                          </span>
+                          {trav && (
+                            <span className="text-[11px] font-bold text-[#2563EB] block">
+                              Traveller: {trav.name || `${trav.firstName || ''} ${trav.lastName || ''}`.trim()}
+                            </span>
+                          )}
+                          <p className="text-[11px] text-slate-600 font-medium mt-0.5">{reqItem.reason}</p>
+                        </div>
+                      </div>
+
+                      <label className="block">
+                        <input
+                          type="file"
+                          accept=".pdf,.jpg,.jpeg,.png,.webp"
+                          disabled={uploadState?.uploading || isSubmittingDoc}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) handleCorrectionFileUpload(reqKey, reqItem, f);
+                            e.target.value = '';
+                          }}
+                          className="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border file:border-slate-200 file:text-xs file:font-bold file:bg-white file:text-[#082B61] hover:file:border-[#2563EB] cursor-pointer"
+                        />
+                      </label>
+
+                      {uploadState?.uploading && (
+                        <div className="flex items-center gap-2 text-xs text-[#2563EB] font-semibold">
+                          <Loader2 size={13} className="animate-spin" />
+                          <span>Uploading {uploadState.fileName}...</span>
+                        </div>
+                      )}
+                      {uploadState?.error && (
+                        <div className="text-[11px] text-red-600 font-semibold">{uploadState.error}</div>
+                      )}
+                      {uploadState?.docEntry && !uploadState?.error && (
+                        <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 font-bold">
+                          <CheckCircle2 size={13} className="text-emerald-600" />
+                          <span>Uploaded {uploadState.fileName} — Ready for submission</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-[#082B61] block mb-1">Optional Note for Review Team</label>
+                <textarea
+                  rows={2}
+                  value={correctionNote}
+                  onChange={(e) => setCorrectionNote(e.target.value)}
+                  placeholder="Optional details about your replacement document..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+
+              {correctionSubmitError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold">
+                  {correctionSubmitError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={isSubmittingDoc}
+                  onClick={() => setUpdateInfoModalApp(null)}
+                  className="px-4 py-2 rounded-full border border-slate-200 text-xs font-bold text-slate-500 hover:text-[#082B61] transition-colors cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  disabled={isSubmittingDoc || hasAnyUploading || !hasAnyReady}
                   onClick={handleConfirmDocUpload}
                   className="inline-flex items-center gap-1.5 px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold transition-colors cursor-pointer disabled:opacity-50"
                 >
                   {isSubmittingDoc && <Loader2 size={13} className="animate-spin" />}
-                  <span>Submit to Embassy</span>
+                  <span>Submit Replacement for Review</span>
                 </button>
-              )}
-            </div>
+              </div>
 
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ========================================================
           LINK / CLAIM GUEST APPLICATION MODAL
@@ -1880,18 +2926,18 @@ export default function AccountPage({ defaultTab = 'overview' }) {
 
               <div>
                 <label className="text-xs font-bold text-[#082B61] block leading-none">
-                  Verification Key (Passport Number or Phone)
+                  Traveller Passport Number
                 </label>
                 <span className="text-[11px] text-slate-400 block mt-1 mb-1.5">
-                  Must match the traveller records on the application
+                  Requires matching passport number and a verified phone or email on your signed-in account
                 </span>
                 <input
                   type="text"
                   required
-                  placeholder="Passport number or 10-digit phone"
+                  placeholder="Enter passport number (e.g. Z1234567)"
                   value={claimKey}
                   onChange={(e) => setClaimKey(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] focus:border-[#1479F5] focus:outline-none"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm font-semibold text-[#082B61] uppercase focus:border-[#1479F5] focus:outline-none"
                 />
               </div>
 

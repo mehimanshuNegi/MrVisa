@@ -4,6 +4,7 @@
  */
 
 export const APPLICATION_STATUS = Object.freeze({
+  DRAFT: 'DRAFT',
   APPLICATION_RECEIVED: 'APPLICATION_RECEIVED',
   DOCUMENTS_UNDER_REVIEW: 'DOCUMENTS_UNDER_REVIEW',
   PROCESSING: 'PROCESSING',
@@ -11,7 +12,22 @@ export const APPLICATION_STATUS = Object.freeze({
   APPROVED: 'APPROVED',
   VISA_ISSUED: 'VISA_ISSUED',
   REJECTED: 'REJECTED',
-  COMPLETED: 'COMPLETED'
+  COMPLETED: 'COMPLETED',
+  CANCELLED: 'CANCELLED'
+});
+
+export const PAYMENT_STATUS = Object.freeze({
+  PENDING: 'PENDING',
+  SUCCESS: 'SUCCESS',
+  NO_PAYMENT_REQUIRED: 'NO_PAYMENT_REQUIRED',
+  FAILED: 'FAILED',
+  REFUNDED: 'REFUNDED'
+});
+
+export const DOCUMENT_STATUS = Object.freeze({
+  PENDING: 'PENDING',
+  VERIFIED: 'VERIFIED',
+  NEEDS_REUPLOAD: 'NEEDS_REUPLOAD'
 });
 
 export const REQUIRED_ACTION = Object.freeze({
@@ -19,6 +35,7 @@ export const REQUIRED_ACTION = Object.freeze({
   UPLOAD_DOCUMENT: 'UPLOAD_DOCUMENT',
   VIEW_VISA: 'VIEW_VISA',
   VIEW_APPLICATION: 'VIEW_APPLICATION',
+  PAY_SERVICE_FEE: 'PAY_SERVICE_FEE',
   NONE: 'NONE'
 });
 
@@ -111,6 +128,17 @@ export const STATUS_CONFIG = Object.freeze({
     badgeBorder: 'border-slate-200',
     dotColor: 'bg-slate-400',
     timelineStep: 4,
+    defaultAction: REQUIRED_ACTION.VIEW_VISA,
+    actionLabel: 'Download Visa →',
+    isActionRequired: false
+  },
+  [APPLICATION_STATUS.CANCELLED]: {
+    label: 'Cancelled',
+    badgeBg: 'bg-slate-100',
+    badgeText: 'text-slate-600',
+    badgeBorder: 'border-slate-200',
+    dotColor: 'bg-slate-400',
+    timelineStep: 1,
     defaultAction: REQUIRED_ACTION.VIEW_APPLICATION,
     actionLabel: 'View Application →',
     isActionRequired: false

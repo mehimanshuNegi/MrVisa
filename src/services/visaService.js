@@ -5,11 +5,11 @@
  * In API mode: calls Backend REST / GraphQL API endpoints via apiClient.
  */
 
-import { mockVisas } from '../data/mockVisas';
-import { isMockMode } from './apiConfig';
-import { apiClient } from './apiClient';
-import { normalizeVisaType, normalizeCountryName } from './destinationFilter';
-import { countryService, generateSlug } from './countryService';
+import { mockVisas } from '../data/mockVisas.js';
+import { isMockMode } from './apiConfig.js';
+import { apiClient, AUTH_CONTEXTS } from './apiClient.js';
+import { normalizeVisaType, normalizeCountryName } from './destinationFilter.js';
+import { countryService, generateSlug } from './countryService.js';
 
 /**
  * Normalizes raw visa data from API or Mock into a consistent frontend model
@@ -80,7 +80,7 @@ export function normalizeVisa(raw) {
     totalFee: totalFeeNum,
     price: priceVal,
     fees: priceVal,
-    guaranteedDate: raw.guaranteedDate || 'Guaranteed delivery window',
+    guaranteedDate: raw.guaranteedDate || '',
     availability: raw.availability || 'Available',
     documentCategory: raw.documentCategory || 'Only Passport',
     documentsSummary: raw.documentsSummary || 'Passport, Photograph',
@@ -102,6 +102,11 @@ export function normalizeVisa(raw) {
       ? raw.requiredDocuments
       : [],
     faqs: Array.isArray(raw.faqs) ? raw.faqs : [],
+    passportPhotoRequired: raw.passportPhotoRequired,
+    photoRequirements: raw.photoRequirements || null,
+    passportValidityRequiredMonths: raw.passportValidityRequiredMonths,
+    minimumAge: raw.minimumAge ?? null,
+    maximumAge: raw.maximumAge ?? null,
     countryCode: raw.countryCode || countryObj?.code || '',
     countryFlag: flagEmoji,
     isPopular: Boolean(raw.isPopular),
@@ -116,6 +121,18 @@ export function normalizeVisa(raw) {
 const STORAGE_KEY = 'mrvisa_visas';
 
 class VisaService {
+  constructor() {
+    this._publicVisasCache = null;
+    this._publicVisasFetchedAt = 0;
+    this._publicVisasPromise = null;
+  }
+
+  invalidatePublicCache() {
+    this._publicVisasCache = null;
+    this._publicVisasFetchedAt = 0;
+    this._publicVisasPromise = null;
+  }
+
   /**
    * Helper to load stored visas from localStorage in mock mode
    */
@@ -145,15 +162,41 @@ class VisaService {
   /**
    * Fetch all visa offerings (both active and inactive for admin, or filtered)
    */
-  async getAllVisas() {
+  async getAllVisas(options = {}) {
     if (isMockMode()) {
       const stored = this._getStoredVisas();
       const list = stored || mockVisas;
       return list.map(normalizeVisa);
     }
-    const rawList = await apiClient('/visas');
-    const items = Array.isArray(rawList) ? rawList : rawList.data || [];
-    return items.map(normalizeVisa);
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
+    if (authContext === AUTH_CONTEXTS.ADMIN || options?.forceRefresh) {
+      const rawList = await apiClient('/visas', { authContext });
+      const items = Array.isArray(rawList) ? rawList : rawList.data || [];
+      return items.map(normalizeVisa);
+    }
+
+    const now = Date.now();
+    if (this._publicVisasCache && now - this._publicVisasFetchedAt < 15000) {
+      return this._publicVisasCache;
+    }
+    if (this._publicVisasPromise) {
+      return this._publicVisasPromise;
+    }
+
+    this._publicVisasPromise = (async () => {
+      try {
+        const rawList = await apiClient('/visas', { authContext: AUTH_CONTEXTS.CUSTOMER });
+        const items = Array.isArray(rawList) ? rawList : rawList.data || [];
+        const normalized = items.map(normalizeVisa);
+        this._publicVisasCache = normalized;
+        this._publicVisasFetchedAt = Date.now();
+        return normalized;
+      } finally {
+        this._publicVisasPromise = null;
+      }
+    })();
+
+    return this._publicVisasPromise;
   }
 
   /**
@@ -217,7 +260,8 @@ class VisaService {
   /**
    * Update an existing visa (Admin & Customer Shared Data)
    */
-  async updateVisa(id, updates) {
+  async updateVisa(id, updates, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     if (isMockMode()) {
       const all = await this.getAllVisas();
       const idx = all.findIndex((v) => v.id.toLowerCase() === id.toLowerCase());
@@ -232,15 +276,18 @@ class VisaService {
 
     const raw = await apiClient(`/visas/${encodeURIComponent(id)}`, {
       method: 'PUT',
-      body: updates
+      body: updates,
+      authContext
     });
+    this.invalidatePublicCache();
     return normalizeVisa(raw.data || raw);
   }
 
   /**
    * Create a new visa offering with automatic slug generation, country linking, and validation
    */
-  async createVisa(visaData) {
+  async createVisa(visaData, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     const countryName = String(visaData.countryName || visaData.displayName || '').trim();
     const countryId = String(visaData.countryId || generateSlug(countryName)).trim().toLowerCase();
     const visaType = String(visaData.visaType || 'Tourist Visa').trim();
@@ -330,32 +377,35 @@ class VisaService {
 
     const raw = await apiClient('/visas', {
       method: 'POST',
-      body: visaData
+      body: visaData,
+      authContext
     });
+    this.invalidatePublicCache();
     return normalizeVisa(raw.data || raw);
   }
 
   /**
    * Toggle a visa's active status
    */
-  async toggleVisaStatus(id) {
+  async toggleVisaStatus(id, options = {}) {
     const visa = await this.getVisaById(id);
     if (!visa) throw new Error(`Visa ${id} not found`);
     const newStatus = visa.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
-    return this.updateVisa(id, { status: newStatus });
+    return this.updateVisa(id, { status: newStatus }, options);
   }
 
   /**
    * Deactivate a visa (mark status as INACTIVE)
    */
-  async deactivateVisa(id) {
-    return this.updateVisa(id, { status: 'INACTIVE' });
+  async deactivateVisa(id, options = {}) {
+    return this.updateVisa(id, { status: 'INACTIVE' }, options);
   }
 
   /**
    * Delete / Soft-delete a visa
    */
-  async deleteVisa(id) {
+  async deleteVisa(id, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     if (isMockMode()) {
       const all = await this.getAllVisas();
       // Soft-delete to preserve historic customer application references
@@ -363,7 +413,8 @@ class VisaService {
       this._setStoredVisas(updated);
       return true;
     }
-    await apiClient(`/visas/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await apiClient(`/visas/${encodeURIComponent(id)}`, { method: 'DELETE', authContext });
+    this.invalidatePublicCache();
     return true;
   }
 

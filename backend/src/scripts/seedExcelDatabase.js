@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import xlsx from 'xlsx';
+import readXlsxFile from 'read-excel-file/node';
 import { connectDatabase, disconnectDatabase } from '../config/database.js';
 import { Country } from '../models/Country.js';
 import { Visa } from '../models/Visa.js';
@@ -131,10 +131,30 @@ export async function seedExcelDatabase(filePath = null) {
   const excelPath = findExcelFilePath(filePath);
   console.log(`✓ Located Excel data source: ${excelPath}`);
 
-  const workbook = xlsx.readFile(excelPath);
-  const sheetName = workbook.SheetNames[0];
-  const sheet = workbook.Sheets[sheetName];
-  const rawRows = xlsx.utils.sheet_to_json(sheet);
+  const sheets = await readXlsxFile(excelPath);
+  const firstSheet = Array.isArray(sheets) ? sheets[0] : null;
+  const sheetName = firstSheet?.sheet || 'Sheet1';
+  const rowsMatrix = firstSheet?.data || [];
+  if (!Array.isArray(rowsMatrix) || rowsMatrix.length < 2) {
+    throw new Error('Excel file contains no data rows.');
+  }
+  const headers = rowsMatrix[0].map((h) => String(h ?? '').trim());
+  const rawRows = [];
+  for (let r = 1; r < rowsMatrix.length; r++) {
+    const vals = rowsMatrix[r] || [];
+    const obj = {};
+    let hasValue = false;
+    for (let c = 0; c < headers.length; c++) {
+      const h = headers[c];
+      if (!h) continue;
+      const cellVal = vals[c];
+      if (cellVal !== undefined && cellVal !== null && cellVal !== '') {
+        hasValue = true;
+      }
+      obj[h] = cellVal ?? '';
+    }
+    if (hasValue) rawRows.push(obj);
+  }
 
   console.log(`✓ Loaded sheet "${sheetName}" with ${rawRows.length} total rows`);
 

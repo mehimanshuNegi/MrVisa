@@ -106,6 +106,37 @@ export const resetPasswordSchema = Joi.object({
   })
 }).options({ stripUnknown: true });
 
+export const sendOtpSchema = Joi.object({
+  target: Joi.string().trim().required().messages({
+    'any.required': 'Phone number or email target is required'
+  }),
+  type: Joi.string().trim().uppercase().valid('EMAIL', 'PHONE').required(),
+  purpose: Joi.string().trim().uppercase().valid('GENERAL', 'CHECKOUT_OTP', 'LOGIN_OTP', 'PROFILE_VERIFY').default('GENERAL'),
+  checkoutSessionId: Joi.string().trim().max(128).allow('').optional(),
+  serviceType: Joi.string().trim().uppercase().valid('', 'VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL').default('').optional()
+}).options({ stripUnknown: true });
+
+export const verifyOtpSchema = Joi.object({
+  target: Joi.string().trim().required(),
+  type: Joi.string().trim().uppercase().valid('EMAIL', 'PHONE').required(),
+  code: Joi.string().trim().pattern(/^\d{6}$/).required().messages({
+    'string.pattern.base': 'Verification code must be a 6-digit number'
+  }),
+  purpose: Joi.string().trim().uppercase().valid('GENERAL', 'CHECKOUT_OTP', 'LOGIN_OTP', 'PROFILE_VERIFY').default('GENERAL'),
+  checkoutSessionId: Joi.string().trim().max(128).allow('').optional(),
+  serviceType: Joi.string().trim().uppercase().valid('', 'VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL').default('').optional(),
+  applicantName: Joi.string().trim().max(100).allow('').optional(),
+  contactName: Joi.string().trim().max(100).allow('').optional(),
+  applicantEmail: Joi.string().trim().max(150).allow('').optional(),
+  isThirdPartyBooking: Joi.boolean().optional()
+}).options({ stripUnknown: true });
+
+export const verificationStatusSchema = Joi.object({
+  target: Joi.string().trim().required(),
+  type: Joi.string().trim().uppercase().valid('EMAIL', 'PHONE').required(),
+  verificationToken: Joi.string().trim().required()
+}).options({ stripUnknown: true });
+
 export default {
   registerSchema,
   loginSchema,
@@ -115,5 +146,8 @@ export default {
   verifyEmailSchema,
   resendVerificationSchema,
   forgotPasswordSchema,
-  resetPasswordSchema
+  resetPasswordSchema,
+  sendOtpSchema,
+  verifyOtpSchema,
+  verificationStatusSchema
 };

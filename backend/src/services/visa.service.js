@@ -5,10 +5,9 @@ import { ApiError } from '../utils/apiError.js';
 import { auditService } from './audit.service.js';
 import { AUDIT_ACTIONS, AUDIT_ENTITIES } from '../constants/statuses.js';
 import { generateSlug } from './country.service.js';
-
-function escapeRegex(string) {
-  return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+import { pricingService } from './pricing.service.js';
+import { escapeRegex } from '../utils/sanitize.js';
+import { publicCache } from '../utils/publicCache.js';
 
 function normalizeDocRequirementItem(d) {
   if (!d) return null;
@@ -24,13 +23,26 @@ function normalizeDocRequirementItem(d) {
       : ['PDF', 'JPG', 'PNG'];
     const isReq = d.required !== false && d.isRequired !== false;
     return {
+      ...(d.id || d._id ? { id: String(d.id || d._id).trim() } : {}),
       title,
       name: title,
       acceptedFormats,
       subtitle: d.subtitle ? String(d.subtitle).trim() : '',
       description: d.description ? String(d.description).trim() : '',
+      detail: d.detail ? String(d.detail).trim() : '',
+      guidance: d.guidance ? String(d.guidance).trim() : '',
       required: isReq,
-      isRequired: isReq
+      isRequired: isReq,
+      ...(d.category ? { category: String(d.category).trim() } : {}),
+      ...(d.inputType ? { inputType: String(d.inputType).trim() } : {}),
+      ...(d.placeholder ? { placeholder: String(d.placeholder).trim() } : {}),
+      ...(Array.isArray(d.options) ? { options: d.options.map((o) => String(o).trim()).filter(Boolean) } : {}),
+      ...(d.maxSizeMb !== undefined ? { maxSizeMb: Number(d.maxSizeMb) || 5 } : {}),
+      ...(d.condition ? { condition: String(d.condition).trim() } : {}),
+      ...(d.conditionField ? { conditionField: String(d.conditionField).trim() } : {}),
+      ...(d.conditionValue ? { conditionValue: String(d.conditionValue).trim() } : {}),
+      ...(d.displayOrder !== undefined ? { displayOrder: Number(d.displayOrder) || 0 } : {}),
+      ...(d.isActive !== undefined ? { isActive: Boolean(d.isActive) } : {})
     };
   }
   return null;
@@ -49,82 +61,108 @@ class VisaService {
     isPopular = undefined,
     page = 1,
     limit = 50,
-    includeDeleted = false
+    includeDeleted = false,
+    compact = false
   } = {}) {
-    const filter = {};
-    if (!includeDeleted) filter.isDeleted = false;
+    const cleanVisaType = typeof visaType === 'string' ? visaType.trim() : '';
+    const cleanDocCat = typeof documentCategory === 'string' ? documentCategory.trim() : '';
+    const cleanQuery = typeof query === 'string' ? query.trim() : '';
+    const cleanCountry = typeof country === 'string' ? country.trim() : '';
+    const cleanPage = Math.max(1, Number(page) || 1);
+    const cleanLimit = Math.min(100, Math.max(1, Number(limit) || 50));
 
-    if (status === 'ACTIVE') filter.isActive = true;
-    if (status === 'INACTIVE') filter.isActive = false;
+    const runQuery = async () => {
+      const filter = {};
+      if (!includeDeleted) filter.isDeleted = false;
 
-    if (isPopular !== undefined && isPopular !== 'ALL' && isPopular !== 'All') {
-      filter.isPopular = isPopular === true || isPopular === 'true';
-    }
+      if (status === 'ACTIVE') filter.isActive = true;
+      if (status === 'INACTIVE') filter.isActive = false;
 
-    if (visaType && visaType !== 'All Visa Types' && visaType !== 'all') {
-      filter.visaType = { $regex: new RegExp(`^${escapeRegex(visaType)}$`, 'i') };
-    }
-
-    if (documentCategory && documentCategory !== 'Any Documents' && documentCategory !== 'all') {
-      filter.documentCategory = { $regex: new RegExp(`^${escapeRegex(documentCategory)}$`, 'i') };
-    }
-
-    if (query) {
-      const q = escapeRegex(query.trim());
-      filter.$or = [
-        { title: { $regex: q, $options: 'i' } },
-        { displayName: { $regex: q, $options: 'i' } },
-        { countryName: { $regex: q, $options: 'i' } },
-        { countryCode: { $regex: q, $options: 'i' } },
-        { slug: { $regex: q, $options: 'i' } },
-        { description: { $regex: q, $options: 'i' } }
-      ];
-    }
-
-    // Country filter: can be country name, slug, code, or ObjectId
-    if (country && country !== 'Any Country' && country !== 'All Countries' && country !== 'all') {
-      const safeCountry = escapeRegex(country);
-      const countryDoc = await Country.findOne({
-        $or: [
-          { slug: country.toLowerCase() },
-          { code: country.toUpperCase() },
-          { name: { $regex: new RegExp(`^${safeCountry}$`, 'i') } },
-          ...(mongoose.Types.ObjectId.isValid(country) ? [{ _id: country }] : [])
-        ]
-      });
-
-      if (countryDoc) {
-        filter.country = countryDoc._id;
-      } else {
-        // If country filter didn't match any country in DB, match empty
-        return { items: [], pagination: { page: Number(page), limit: Number(limit), total: 0, totalPages: 0 } };
+      if (isPopular !== undefined && isPopular !== 'ALL' && isPopular !== 'All') {
+        filter.isPopular = isPopular === true || isPopular === 'true';
       }
-    }
 
-    const skip = (Math.max(1, page) - 1) * limit;
-    const [visas, total] = await Promise.all([
-      Visa.find(filter)
+      if (cleanVisaType && cleanVisaType !== 'All Visa Types' && cleanVisaType !== 'all') {
+        filter.visaType = { $regex: new RegExp(`^${escapeRegex(cleanVisaType)}$`, 'i') };
+      }
+
+      if (cleanDocCat && cleanDocCat !== 'Any Documents' && cleanDocCat !== 'all') {
+        filter.documentCategory = { $regex: new RegExp(`^${escapeRegex(cleanDocCat)}$`, 'i') };
+      }
+
+      if (cleanQuery) {
+        const q = escapeRegex(cleanQuery);
+        filter.$or = [
+          { title: { $regex: q, $options: 'i' } },
+          { displayName: { $regex: q, $options: 'i' } },
+          { countryName: { $regex: q, $options: 'i' } },
+          { countryCode: { $regex: q, $options: 'i' } },
+          { slug: { $regex: q, $options: 'i' } },
+          { description: { $regex: q, $options: 'i' } }
+        ];
+      }
+
+      // Country filter: can be country name, slug, code, or ObjectId
+      if (cleanCountry && cleanCountry !== 'Any Country' && cleanCountry !== 'All Countries' && cleanCountry !== 'all') {
+        const safeCountry = escapeRegex(cleanCountry);
+        const countryDoc = await Country.findOne({
+          $or: [
+            { slug: cleanCountry.toLowerCase() },
+            { code: cleanCountry.toUpperCase() },
+            { name: { $regex: new RegExp(`^${safeCountry}$`, 'i') } },
+            ...(mongoose.Types.ObjectId.isValid(cleanCountry) ? [{ _id: cleanCountry }] : [])
+          ]
+        }).select('_id').lean();
+
+        if (countryDoc) {
+          filter.country = countryDoc._id;
+        } else {
+          return { items: [], pagination: { page: cleanPage, limit: cleanLimit, total: 0, totalPages: 0 } };
+        }
+      }
+
+      const skip = (cleanPage - 1) * cleanLimit;
+      let findQ = Visa.find(filter)
         .populate('country', 'name displayName slug code flagEmoji flagUrl image isActive isDeleted')
         .sort({ displayOrder: 1, 'country.name': 1, createdAt: -1 })
         .skip(skip)
-        .limit(limit),
-      Visa.countDocuments(filter)
-    ]);
+        .limit(cleanLimit);
 
-    // For active customer listings, filter out visas whose country is inactive or soft-deleted
-    const activeFilteredVisas = status === 'ACTIVE'
-      ? visas.filter((v) => v.country && (v.country.isActive !== false) && !v.country.isDeleted)
-      : visas;
-
-    return {
-      items: activeFilteredVisas,
-      pagination: {
-        page: Number(page),
-        limit: Number(limit),
-        total: status === 'ACTIVE' ? activeFilteredVisas.length : total,
-        totalPages: Math.ceil((status === 'ACTIVE' ? activeFilteredVisas.length : total) / limit) || 1
+      if (compact) {
+        findQ = findQ.select('-requiredDocuments -documents -documentsRequired -faqs -__v');
+      } else {
+        findQ = findQ.select('-__v');
       }
+
+      const [visas, total] = await Promise.all([
+        findQ.lean(),
+        Visa.countDocuments(filter)
+      ]);
+
+      // For active customer listings, filter out visas whose country is inactive or soft-deleted
+      const activeFilteredVisas = status === 'ACTIVE'
+        ? visas.filter((v) => v.country && (v.country.isActive !== false) && !v.country.isDeleted)
+        : visas;
+
+      return {
+        items: activeFilteredVisas,
+        pagination: {
+          page: cleanPage,
+          limit: cleanLimit,
+          total: status === 'ACTIVE' ? activeFilteredVisas.length : total,
+          totalPages: Math.ceil((status === 'ACTIVE' ? activeFilteredVisas.length : total) / cleanLimit) || 1
+        }
+      };
     };
+
+    if (!includeDeleted && !cleanQuery && !cleanCountry && !cleanVisaType && !cleanDocCat && status === 'ACTIVE') {
+      return publicCache.getOrFetch(
+        'visas',
+        { status, isPopular: isPopular ?? '', page: cleanPage, limit: cleanLimit, compact: Boolean(compact) },
+        runQuery
+      );
+    }
+    return runQuery();
   }
 
   /**
@@ -278,12 +316,14 @@ class VisaService {
       });
     }
 
-    // 2. Parse and validate pricing (Strictly database driven: missing -> 0)
-    let govFee = Number(visaData.governmentFee);
-    let svcFee = Number(visaData.serviceFee);
-
-    if (isNaN(govFee) || govFee < 0) govFee = 0;
-    if (isNaN(svcFee) || svcFee < 0) svcFee = 0;
+    // 2. Parse and validate pricing using shared authoritative pricing validator
+    const validatedPricing = pricingService.validateAdminPricingConfig('VISA', {
+      governmentFee: visaData.governmentFee ?? 0,
+      serviceFee: visaData.serviceFee ?? 0,
+      currency: visaData.currency || 'INR'
+    });
+    const govFee = validatedPricing.governmentFee;
+    const svcFee = validatedPricing.serviceFee;
 
     const countryName = countryDoc.name;
     const visaType = visaData.visaType || 'Tourist Visa';
@@ -351,6 +391,8 @@ class VisaService {
       req
     });
 
+    publicCache.invalidateNamespace('visas');
+    publicCache.invalidateNamespace('countries');
     return Visa.findById(visa._id).populate('country', 'name displayName slug code flagEmoji flagUrl image isActive isDeleted');
   }
 
@@ -468,19 +510,19 @@ class VisaService {
       visa.faqs = updates.faqs;
     }
 
-    // Pricing update logic (Strictly database driven: missing -> 0)
-    if (updates.governmentFee !== undefined) {
-      const newGov = Number(updates.governmentFee);
-      const cleanGov = !isNaN(newGov) && newGov >= 0 ? newGov : 0;
-      if (visa.governmentFee !== cleanGov) priceChanged = true;
-      visa.governmentFee = cleanGov;
-    }
-
-    if (updates.serviceFee !== undefined) {
-      const newSvc = Number(updates.serviceFee);
-      const cleanSvc = !isNaN(newSvc) && newSvc >= 0 ? newSvc : 0;
-      if (visa.serviceFee !== cleanSvc) priceChanged = true;
-      visa.serviceFee = cleanSvc;
+    // Pricing update logic (Authoritative pricing validator; missing values cannot coerce to 0 accidentally)
+    if (updates.governmentFee !== undefined || updates.serviceFee !== undefined || updates.currency !== undefined) {
+      const validatedPricing = pricingService.validateAdminPricingConfig('VISA', {
+        governmentFee: updates.governmentFee !== undefined ? updates.governmentFee : visa.governmentFee,
+        serviceFee: updates.serviceFee !== undefined ? updates.serviceFee : visa.serviceFee,
+        currency: updates.currency !== undefined ? updates.currency : (visa.currency || 'INR')
+      });
+      if (visa.governmentFee !== validatedPricing.governmentFee || visa.serviceFee !== validatedPricing.serviceFee || (visa.currency || 'INR') !== validatedPricing.currency) {
+        priceChanged = true;
+      }
+      visa.governmentFee = validatedPricing.governmentFee;
+      visa.serviceFee = validatedPricing.serviceFee;
+      visa.currency = validatedPricing.currency;
     }
 
     if (updates.status !== undefined) {
@@ -490,6 +532,8 @@ class VisaService {
     }
 
     await visa.save();
+    publicCache.invalidateNamespace('visas');
+    publicCache.invalidateNamespace('countries');
 
     await auditService.log({
       action: priceChanged ? AUDIT_ACTIONS.PRICE_UPDATE : AUDIT_ACTIONS.UPDATE,
@@ -522,6 +566,8 @@ class VisaService {
     visa.isDeleted = true;
     visa.isActive = false;
     await visa.save();
+    publicCache.invalidateNamespace('visas');
+    publicCache.invalidateNamespace('countries');
 
     await auditService.log({
       action: AUDIT_ACTIONS.DELETE,

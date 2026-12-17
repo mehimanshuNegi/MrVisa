@@ -1,5 +1,16 @@
 import mongoose from 'mongoose';
-import { DOCUMENT_STATUS } from '../constants/statuses.js';
+import { DOCUMENT_STATUS, DOCUMENT_CATEGORY } from '../constants/statuses.js';
+
+const reviewHistoryEntrySchema = new mongoose.Schema(
+  {
+    status: { type: String, trim: true, required: true },
+    reason: { type: String, trim: true, default: '' },
+    note: { type: String, trim: true, default: '' },
+    reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    reviewedAt: { type: Date, default: Date.now }
+  },
+  { _id: false }
+);
 
 const documentSchema = new mongoose.Schema(
   {
@@ -10,12 +21,30 @@ const documentSchema = new mongoose.Schema(
     },
     serviceType: {
       type: String,
-      enum: ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET'],
+      enum: ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL'],
       default: 'VISA',
       index: true
     },
     serviceId: {
       type: mongoose.Schema.Types.ObjectId,
+      index: true
+    },
+    documentationRequest: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'DocumentationRequest',
+      default: null,
+      index: true
+    },
+    dummyTicketRequest: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'DummyTicketRequest',
+      default: null,
+      index: true
+    },
+    hotelRequest: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'HotelRequest',
+      default: null,
       index: true
     },
     customer: {
@@ -25,6 +54,21 @@ const documentSchema = new mongoose.Schema(
     },
     travellerId: {
       type: String,
+      default: ''
+    },
+    applicableTravellerIds: {
+      type: [String],
+      default: []
+    },
+    documentCategory: {
+      type: String,
+      enum: Object.values(DOCUMENT_CATEGORY),
+      default: DOCUMENT_CATEGORY.TRAVELLER,
+      index: true
+    },
+    requirementKey: {
+      type: String,
+      trim: true,
       default: ''
     },
     documentType: {
@@ -78,9 +122,42 @@ const documentSchema = new mongoose.Schema(
     verifiedAt: {
       type: Date
     },
+    supersedesDocumentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Document',
+      default: null
+    },
+    supersededBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Document',
+      default: null
+    },
+    correctionRequestId: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    reviewHistory: {
+      type: [reviewHistoryEntrySchema],
+      default: []
+    },
     isDeleted: {
       type: Boolean,
       default: false
+    },
+    stagingSessionHash: {
+      type: String,
+      default: '',
+      index: true
+    },
+    checkoutSessionId: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    stagingExpiresAt: {
+      type: Date,
+      default: null
     }
   },
   {
@@ -133,12 +210,17 @@ const documentSchema = new mongoose.Schema(
           ret.fileFormat = ret.format;
         }
 
+        delete ret.stagingSessionHash;
+        delete ret.checkoutSessionId;
+        delete ret.stagingExpiresAt;
         delete ret.__v;
         return ret;
       }
     }
   }
 );
+
+documentSchema.index({ stagingSessionHash: 1, checkoutSessionId: 1, application: 1, isDeleted: 1 });
 
 export const Document = mongoose.model('Document', documentSchema);
 export default Document;

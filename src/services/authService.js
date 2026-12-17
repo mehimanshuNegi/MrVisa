@@ -1,5 +1,14 @@
-import { apiClient, customerTokenStore, adminTokenStore } from './apiClient';
-import { isMockMode } from './apiConfig';
+import {
+  apiClient,
+  customerTokenStore,
+  AUTH_CONTEXTS,
+  restoreCustomerSessionToken,
+  hostedTestTokenStore,
+  setHostedTestingHydrationPromise,
+  markHostedTestingHydrated,
+  registerHostedTestingHydrator
+} from './apiClient.js';
+import { isMockMode } from './apiConfig.js';
 
 class AuthService {
   /**
@@ -34,6 +43,7 @@ class AuthService {
         accessToken: data.tokens.accessToken,
         user: data.user
       });
+      this.setSessionActive(true);
     }
     return data;
   }
@@ -61,27 +71,25 @@ class AuthService {
 
     const res = await apiClient('/auth/login', {
       method: 'POST',
-      body: { email, password }
+      body: { email, password },
+      authContext: AUTH_CONTEXTS.NONE
     });
 
     const data = res.data || res;
     const receivedToken = data.tokens?.accessToken;
     const loggedUser = data.user;
 
+    if (loggedUser && (loggedUser.role === 'ADMIN' || loggedUser.role === 'SUPER_ADMIN')) {
+      throw new Error('Administrator accounts must sign in through the Admin Portal.');
+    }
+
     if (receivedToken) {
-      // Store in customer in-memory store
+      // Store strictly in customer in-memory store (isolated from adminTokenStore)
       customerTokenStore.setAuth({
         accessToken: receivedToken,
         user: loggedUser
       });
-
-      // If user possesses ADMIN role, sync to isolated admin store for console operations
-      if (loggedUser?.role === 'ADMIN' || loggedUser?.role === 'SUPER_ADMIN') {
-        adminTokenStore.setAuth({
-          accessToken: receivedToken,
-          user: loggedUser
-        });
-      }
+      this.setSessionActive(true);
     }
 
     return data;
@@ -124,6 +132,7 @@ class AuthService {
         accessToken: receivedToken,
         user: loggedUser
       });
+      this.setSessionActive(true);
     }
 
     return data;
@@ -200,32 +209,32 @@ class AuthService {
   }
 
   /**
-   * Refresh session tokens via secure HttpOnly cookie
+   * Refresh session tokens via secure HttpOnly cookie (cross-tab & in-tab single-flight locked)
    */
   async refreshSession() {
     if (isMockMode()) return true;
 
-    try {
-      const res = await apiClient('/auth/refresh', {
-        method: 'POST',
-        body: {}
-      });
-      const data = res.data || res;
-      const newToken = data.tokens?.accessToken || data.accessToken;
-      const user = data.user;
-
-      if (newToken) {
-        customerTokenStore.setAuth({
-          accessToken: newToken,
-          user: user || customerTokenStore.getUser()
-        });
-        return true;
-      }
-      return false;
-    } catch {
-      customerTokenStore.clearAuth();
-      return false;
+    if (this._pendingRefreshSession) {
+      return this._pendingRefreshSession;
     }
+
+    this._pendingRefreshSession = (async () => {
+      try {
+        const newToken = await restoreCustomerSessionToken();
+        if (newToken) {
+          this.setSessionActive(true);
+          return true;
+        }
+        this.setSessionActive(false);
+        return false;
+      } catch {
+        return false;
+      } finally {
+        this._pendingRefreshSession = null;
+      }
+    })();
+
+    return this._pendingRefreshSession;
   }
 
   /**
@@ -236,13 +245,28 @@ class AuthService {
       if (!isMockMode()) {
         await apiClient('/auth/logout', {
           method: 'POST',
-          body: {}
+          body: {},
+          authContext: AUTH_CONTEXTS.CUSTOMER
         });
       }
     } catch (err) {
       console.warn('Logout notification error:', err);
     } finally {
       customerTokenStore.clearAuth();
+      this.setSessionActive(false);
+      try {
+        if (typeof sessionStorage !== 'undefined') {
+          Object.keys(sessionStorage)
+            .filter(
+              (k) =>
+                k.startsWith('nimufly_upload_session_token') ||
+                k.startsWith('nimufly_checkout_session_')
+            )
+            .forEach((k) => sessionStorage.removeItem(k));
+        }
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -309,23 +333,87 @@ class AuthService {
   /**
    * Send Email or Phone Verification OTP Code
    */
-  async sendVerificationOtp({ target, type }) {
+  async sendVerificationOtp({ target, type, purpose = 'GENERAL', checkoutSessionId = '', serviceType = '' }) {
     const res = await apiClient('/auth/verification/send-otp', {
       method: 'POST',
-      body: { target, type }
+      body: {
+        target,
+        type,
+        purpose,
+        ...(checkoutSessionId ? { checkoutSessionId } : {}),
+        ...(serviceType ? { serviceType } : {})
+      }
     });
     return res.data || res;
   }
 
   /**
    * Verify Email or Phone OTP Code
+   * Automatically stores established customer session credentials when returned
    */
-  async verifyOtp({ target, type, code }) {
+  async verifyOtp({
+    target,
+    type,
+    code,
+    purpose = 'GENERAL',
+    checkoutSessionId = '',
+    serviceType = '',
+    applicantName = '',
+    contactName = '',
+    applicantEmail = '',
+    isThirdPartyBooking = false
+  }) {
     const res = await apiClient('/auth/verification/verify-otp', {
       method: 'POST',
-      body: { target, type, code }
+      body: {
+        target,
+        type,
+        code,
+        purpose,
+        ...(checkoutSessionId ? { checkoutSessionId } : {}),
+        ...(serviceType ? { serviceType } : {}),
+        ...(applicantName ? { applicantName } : {}),
+        ...(contactName ? { contactName } : {}),
+        ...(applicantEmail ? { applicantEmail } : {}),
+        ...(isThirdPartyBooking ? { isThirdPartyBooking } : {})
+      }
     });
-    return res.data || res;
+    const data = res.data || res;
+    const accessToken = data.tokens?.accessToken || data.accessToken;
+    const user = data.user;
+
+    if (accessToken && user) {
+      customerTokenStore.setAuth({ accessToken, user });
+      this.setSessionActive(true);
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('auth:session-updated', { detail: { user } }));
+      }
+    }
+
+    return data;
+  }
+
+  /**
+   * Request Mobile OTP for customer passwordless sign-in
+   */
+  async requestLoginOtp(phone) {
+    return this.sendVerificationOtp({
+      target: phone,
+      type: 'PHONE',
+      purpose: 'LOGIN_OTP'
+    });
+  }
+
+  /**
+   * Verify Mobile OTP for customer passwordless sign-in and establish session
+   */
+  async verifyLoginOtp({ phone, code }) {
+    return this.verifyOtp({
+      target: phone,
+      type: 'PHONE',
+      code,
+      purpose: 'LOGIN_OTP'
+    });
   }
 
   /**
@@ -354,11 +442,93 @@ class AuthService {
     return res.data || res;
   }
 
+  async getHostedTestingStatus() {
+    if (isMockMode()) {
+      markHostedTestingHydrated(true);
+      return { hostedTestingEnabled: false, configured: false, unlocked: false, scopedTestToken: '' };
+    }
+    if (this._pendingHostedTestingStatus) {
+      return this._pendingHostedTestingStatus;
+    }
+    markHostedTestingHydrated(true);
+    const statusPromise = (async () => {
+      try {
+        const res = await apiClient('/auth/testing/status', {
+          authContext: AUTH_CONTEXTS.NONE
+        });
+        const data = res?.data || res || {};
+        if (data.unlocked && data.scopedTestToken) {
+          hostedTestTokenStore.setToken(data.scopedTestToken);
+        } else if (!data.unlocked) {
+          hostedTestTokenStore.clearToken();
+        }
+        return data;
+      } finally {
+        this._pendingHostedTestingStatus = null;
+        setHostedTestingHydrationPromise(null);
+      }
+    })();
+    this._pendingHostedTestingStatus = statusPromise;
+    setHostedTestingHydrationPromise(statusPromise);
+    return statusPromise;
+  }
+
+  async unlockHostedTesting(accessKey) {
+    markHostedTestingHydrated(true);
+    const res = await apiClient('/auth/testing/unlock', {
+      method: 'POST',
+      body: { accessKey },
+      authContext: AUTH_CONTEXTS.NONE
+    });
+    const data = res?.data || res || {};
+    if (data.unlocked && data.scopedTestToken) {
+      hostedTestTokenStore.setToken(data.scopedTestToken);
+    }
+    return data;
+  }
+
+  async lockHostedTesting() {
+    markHostedTestingHydrated(true);
+    try {
+      const res = await apiClient('/auth/testing/lock', {
+        method: 'POST',
+        body: {},
+        authContext: AUTH_CONTEXTS.NONE
+      });
+      return res?.data || res || {};
+    } finally {
+      hostedTestTokenStore.clearToken();
+    }
+  }
+
   /**
    * Check if user is currently authenticated
    */
   isAuthenticated() {
     return Boolean(customerTokenStore.getToken());
+  }
+
+  /**
+   * Check if a registered session exists (prevents guest checkout from making futile /auth/refresh calls)
+   */
+  hasSession() {
+    try {
+      return localStorage.getItem('nimufly_has_session') === 'true' || Boolean(customerTokenStore.getToken());
+    } catch {
+      return Boolean(customerTokenStore.getToken());
+    }
+  }
+
+  setSessionActive(isActive) {
+    try {
+      if (isActive) {
+        localStorage.setItem('nimufly_has_session', 'true');
+      } else {
+        localStorage.removeItem('nimufly_has_session');
+      }
+    } catch {
+      // ignore
+    }
   }
 
   /**
@@ -377,4 +547,5 @@ class AuthService {
 }
 
 export const authService = new AuthService();
+registerHostedTestingHydrator(() => authService.getHostedTestingStatus());
 export default authService;

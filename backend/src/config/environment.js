@@ -30,10 +30,46 @@ if (isProd) {
       `[SECURITY ERROR] Production cannot start: Missing or invalid required environment secrets (${missingSecrets.join(', ')}). Fail closed.`
     );
   }
+
+  const unsafeSimVars = [];
+  if (String(process.env.ALLOW_SMS_SIMULATION || '').trim().toLowerCase() === 'true') {
+    unsafeSimVars.push('ALLOW_SMS_SIMULATION');
+  }
+  if (String(process.env.DEV_AUTH_OTP_CODE || '').trim()) {
+    unsafeSimVars.push('DEV_AUTH_OTP_CODE');
+  }
+  if (String(process.env.DEV_CHECKOUT_OTP_CODE || '').trim()) {
+    unsafeSimVars.push('DEV_CHECKOUT_OTP_CODE');
+  }
+  if (unsafeSimVars.length > 0) {
+    throw new Error(
+      `[SECURITY ERROR] Production cannot start with unsafe OTP simulation configuration (${unsafeSimVars.join(', ')}). Fail closed.`
+    );
+  }
 }
+
+const isDevSimulationEnabled =
+  nodeEnv === 'development' && String(process.env.ALLOW_SMS_SIMULATION || '').trim().toLowerCase() === 'true';
+const rawDevAuthOtp = String(process.env.DEV_AUTH_OTP_CODE || '').trim();
+const rawDevCheckoutOtp = String(process.env.DEV_CHECKOUT_OTP_CODE || '').trim();
+
+const isHostedTestModeEnabled =
+  String(process.env.HOSTED_TEST_MODE || '').trim().toLowerCase() === 'true';
+const rawHostedTestPhones = String(process.env.HOSTED_TEST_ALLOWED_PHONES || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const rawHostedTestAccessKey = String(process.env.HOSTED_TEST_ACCESS_KEY || '').trim();
+const rawHostedTestAuthOtp = String(process.env.HOSTED_TEST_AUTH_OTP_CODE || '').trim();
+const rawHostedTestCheckoutOtp = String(process.env.HOSTED_TEST_CHECKOUT_OTP_CODE || '').trim();
+
+const rawEnablePassportOcr = process.env.ENABLE_PASSPORT_OCR;
+const hasExplicitEnableOcr =
+  rawEnablePassportOcr !== undefined && String(rawEnablePassportOcr).trim() !== '';
 
 export const env = {
   NODE_ENV: nodeEnv,
+  HOST: String(process.env.HOST || (isProd ? '0.0.0.0' : '127.0.0.1')).trim(),
   PORT: parseInt(process.env.PORT || '5000', 10),
   CLIENT_URL: process.env.CLIENT_URL || 'http://localhost:5173',
 
@@ -68,9 +104,32 @@ export const env = {
   // Google OAuth
   GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || '',
 
+  // Local Development OTP Integrity & Simulation Controls
+  OTP_HMAC_SECRET: process.env.OTP_HMAC_SECRET || '',
+  ALLOW_SMS_SIMULATION: isDevSimulationEnabled,
+  DEV_AUTH_OTP_CODE: isDevSimulationEnabled && /^\d{6}$/.test(rawDevAuthOtp) ? rawDevAuthOtp : '',
+  DEV_CHECKOUT_OTP_CODE: isDevSimulationEnabled && /^\d{6}$/.test(rawDevCheckoutOtp) ? rawDevCheckoutOtp : '',
+
+  // Restricted Private Hosted Testing Configuration (disabled by default; separate from local dev vars)
+  HOSTED_TEST_MODE: isHostedTestModeEnabled,
+  HOSTED_TEST_ALLOWED_PHONES: isHostedTestModeEnabled ? rawHostedTestPhones : [],
+  HOSTED_TEST_ACCESS_KEY: isHostedTestModeEnabled ? rawHostedTestAccessKey : '',
+  HOSTED_TEST_AUTH_OTP_CODE:
+    isHostedTestModeEnabled && /^\d{6}$/.test(rawHostedTestAuthOtp) ? rawHostedTestAuthOtp : '',
+  HOSTED_TEST_CHECKOUT_OTP_CODE:
+    isHostedTestModeEnabled && /^\d{6}$/.test(rawHostedTestCheckoutOtp) ? rawHostedTestCheckoutOtp : '',
+
   // Rate Limiting
   RATE_LIMIT_WINDOW_MS: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10), // 15 mins
-  RATE_LIMIT_MAX: parseInt(process.env.RATE_LIMIT_MAX || '1000', 10)
+  RATE_LIMIT_MAX: parseInt(process.env.RATE_LIMIT_MAX || '1000', 10),
+
+  // Passport OCR Memory & Admission Governance (defaults to false in production unless explicitly 'true')
+  ENABLE_PASSPORT_OCR: hasExplicitEnableOcr
+    ? String(rawEnablePassportOcr).trim().toLowerCase() === 'true'
+    : !isProd,
+  OCR_MODE: process.env.OCR_MODE || 'subprocess', // 'subprocess' | 'disabled'
+  OCR_MEMORY_BUDGET_MB: parseInt(process.env.OCR_MEMORY_BUDGET_MB || '512', 10),
+  OCR_CHILD_RESERVE_MB: parseInt(process.env.OCR_CHILD_RESERVE_MB || '260', 10)
 };
 
 export const isProduction = env.NODE_ENV === 'production';

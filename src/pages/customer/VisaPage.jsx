@@ -118,20 +118,18 @@ export default function VisaPage() {
   };
 
   const sortedVisas = useMemo(() => {
+    const getNumericPrice = (visa) => {
+      if (visa?.governmentFee !== undefined || visa?.serviceFee !== undefined) {
+        return (Number(visa.governmentFee) || 0) + (Number(visa.serviceFee) || 0);
+      }
+      return parseFloat(String(visa?.fees || visa?.price || 0).replace(/[^0-9.]/g, '')) || 0;
+    };
     const list = [...filteredVisas];
     if (sortBy === 'Price: Low to High') {
-      return list.sort((a, b) => {
-        const pA = parseFloat(String(a.fees || a.price || 0).replace(/[^0-9.]/g, '')) || 0;
-        const pB = parseFloat(String(b.fees || b.price || 0).replace(/[^0-9.]/g, '')) || 0;
-        return pA - pB;
-      });
+      return list.sort((a, b) => getNumericPrice(a) - getNumericPrice(b));
     }
     if (sortBy === 'Price: High to Low') {
-      return list.sort((a, b) => {
-        const pA = parseFloat(String(a.fees || a.price || 0).replace(/[^0-9.]/g, '')) || 0;
-        const pB = parseFloat(String(b.fees || b.price || 0).replace(/[^0-9.]/g, '')) || 0;
-        return pB - pA;
-      });
+      return list.sort((a, b) => getNumericPrice(b) - getNumericPrice(a));
     }
     if (sortBy === 'Name: A to Z') {
       return list.sort((a, b) =>

@@ -2,9 +2,9 @@
  * Destination Country Data Access Service
  */
 
-import { mockCountries, searchCountriesList } from '../data/mockCountries';
-import { isMockMode } from './apiConfig';
-import { apiClient } from './apiClient';
+import { mockCountries, searchCountriesList } from '../data/mockCountries.js';
+import { isMockMode } from './apiConfig.js';
+import { apiClient, AUTH_CONTEXTS } from './apiClient.js';
 
 /**
  * Robust URL-friendly slug generator with safe fallback
@@ -67,6 +67,14 @@ const STORAGE_KEY = 'mrvisa_countries';
 class CountryService {
   constructor() {
     this._cachedCountries = null;
+    this._publicFetchPromise = null;
+    this._publicFetchedAt = 0;
+  }
+
+  invalidatePublicCache() {
+    this._cachedCountries = null;
+    this._publicFetchPromise = null;
+    this._publicFetchedAt = 0;
   }
 
   /**
@@ -98,7 +106,7 @@ class CountryService {
   /**
    * Get all destination countries (both active and inactive for admin)
    */
-  async getAllCountries() {
+  async getAllCountries(options = {}) {
     if (isMockMode()) {
       const stored = this._getStoredCountries();
       const list = stored || mockCountries;
@@ -106,11 +114,35 @@ class CountryService {
       this._cachedCountries = normalized;
       return normalized;
     }
-    const rawList = await apiClient('/countries');
-    const items = Array.isArray(rawList) ? rawList : rawList.data || [];
-    const normalized = items.map(normalizeCountry);
-    this._cachedCountries = normalized;
-    return normalized;
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
+    if (authContext === AUTH_CONTEXTS.ADMIN || options?.forceRefresh) {
+      const rawList = await apiClient('/countries', { authContext });
+      const items = Array.isArray(rawList) ? rawList : rawList.data || [];
+      return items.map(normalizeCountry);
+    }
+
+    const now = Date.now();
+    if (this._cachedCountries && now - this._publicFetchedAt < 15000) {
+      return this._cachedCountries;
+    }
+    if (this._publicFetchPromise) {
+      return this._publicFetchPromise;
+    }
+
+    this._publicFetchPromise = (async () => {
+      try {
+        const rawList = await apiClient('/countries', { authContext: AUTH_CONTEXTS.CUSTOMER });
+        const items = Array.isArray(rawList) ? rawList : rawList.data || [];
+        const normalized = items.map(normalizeCountry);
+        this._cachedCountries = normalized;
+        this._publicFetchedAt = Date.now();
+        return normalized;
+      } finally {
+        this._publicFetchPromise = null;
+      }
+    })();
+
+    return this._publicFetchPromise;
   }
 
   /**
@@ -146,7 +178,8 @@ class CountryService {
   /**
    * Update an existing country (Admin & Customer Shared Data)
    */
-  async updateCountry(id, updates) {
+  async updateCountry(id, updates, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     if (isMockMode()) {
       const all = await this.getAllCountries();
       const idx = all.findIndex(
@@ -162,15 +195,18 @@ class CountryService {
 
     const raw = await apiClient(`/countries/${encodeURIComponent(id)}`, {
       method: 'PUT',
-      body: updates
+      body: updates,
+      authContext
     });
+    this.invalidatePublicCache();
     return normalizeCountry(raw.data || raw);
   }
 
   /**
    * Create a new country with automatic slug generation and collision handling
    */
-  async createCountry(countryData) {
+  async createCountry(countryData, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     const name = String(countryData.name || '').trim();
     const code = String(countryData.code || '').trim().toUpperCase();
     const baseSlug = generateSlug(name) || code.toLowerCase() || `country-${Date.now().toString(36)}`;
@@ -208,32 +244,36 @@ class CountryService {
 
     const raw = await apiClient('/countries', {
       method: 'POST',
-      body: countryData
+      body: countryData,
+      authContext
     });
+    this.invalidatePublicCache();
     return normalizeCountry(raw.data || raw);
   }
 
   /**
    * Toggle a country's active status
    */
-  async toggleCountryStatus(id) {
-    const country = await this.getCountryById(id);
+  async toggleCountryStatus(id, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
+    const country = await this.getCountryById(id, { authContext });
     if (!country) throw new Error(`Country ${id} not found`);
     const newStatus = country.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
-    return this.updateCountry(id, { status: newStatus });
+    return this.updateCountry(id, { status: newStatus }, { ...options, authContext });
   }
 
   /**
    * Deactivate a country (mark status as INACTIVE)
    */
-  async deactivateCountry(id) {
-    return this.updateCountry(id, { status: 'INACTIVE' });
+  async deactivateCountry(id, options = {}) {
+    return this.updateCountry(id, { status: 'INACTIVE' }, options);
   }
 
   /**
    * Delete / Soft-delete a country
    */
-  async deleteCountry(id) {
+  async deleteCountry(id, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     if (isMockMode()) {
       const all = await this.getAllCountries();
       // Soft-delete to preserve historic customer application references
@@ -241,7 +281,8 @@ class CountryService {
       this._setStoredCountries(updatedList);
       return true;
     }
-    await apiClient(`/countries/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await apiClient(`/countries/${encodeURIComponent(id)}`, { method: 'DELETE', authContext });
+    this.invalidatePublicCache();
     return true;
   }
 

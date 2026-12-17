@@ -26,9 +26,15 @@ class EmailService {
   constructor() {
     this.provider = this._detectProvider();
     if (this.provider === 'none') {
-      logger.info(
-        '[EmailService] No live email provider configured (SMTP_HOST or RESEND_API_KEY missing). Operating in simulation mode.'
-      );
+      if (process.env.SMTP_HOST) {
+        logger.warn(
+          '[EmailService] SMTP_HOST is set, but SMTP transport is not implemented; set RESEND_API_KEY for live email delivery.'
+        );
+      } else {
+        logger.info(
+          '[EmailService] No live email provider configured (RESEND_API_KEY missing). Operating in simulation mode.'
+        );
+      }
     } else {
       logger.info(`[EmailService] Initialized with live provider: ${this.provider.toUpperCase()}`);
     }
@@ -36,12 +42,12 @@ class EmailService {
 
   _detectProvider() {
     if (process.env.RESEND_API_KEY) return 'resend';
-    if (process.env.SMTP_HOST && process.env.SMTP_USER) return 'smtp';
     return 'none';
   }
 
   _getClientUrl() {
-    return env.CLIENT_URL || 'http://localhost:5173';
+    const raw = String(env.CLIENT_URL || 'http://localhost:5173').split(',')[0].trim();
+    return raw.replace(/\/+$/, '') || 'http://localhost:5173';
   }
 
   /**
@@ -101,7 +107,8 @@ class EmailService {
                 </p>
               </div>
             `
-          })
+          }),
+          signal: AbortSignal.timeout(8000)
         });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
@@ -110,9 +117,7 @@ class EmailService {
         return { delivered: true, provider: 'resend', recipient: user.email };
       }
 
-      // Fallback for SMTP or other configured methods
-      logger.info(`[EmailService:SMTP] Verification email dispatched to ${user.email}`);
-      return { delivered: true, provider: 'smtp', recipient: user.email };
+      return { delivered: false, unsupported: true, recipient: user.email, error: 'Unsupported email transport' };
     } catch (err) {
       logger.error(`[EmailService] Failed to send verification email to ${user.email}: ${err.message}`);
       return { delivered: false, error: err.message, recipient: user.email };
@@ -175,7 +180,8 @@ class EmailService {
                 </p>
               </div>
             `
-          })
+          }),
+          signal: AbortSignal.timeout(8000)
         });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
@@ -184,8 +190,7 @@ class EmailService {
         return { delivered: true, provider: 'resend', recipient: user.email };
       }
 
-      logger.info(`[EmailService:SMTP] Password reset email dispatched to ${user.email}`);
-      return { delivered: true, provider: 'smtp', recipient: user.email };
+      return { delivered: false, unsupported: true, recipient: user.email, error: 'Unsupported email transport' };
     } catch (err) {
       logger.error(`[EmailService] Failed to send password reset email to ${user.email}: ${err.message}`);
       return { delivered: false, error: err.message, recipient: user.email };
@@ -232,7 +237,8 @@ class EmailService {
                 </p>
               </div>
             `
-          })
+          }),
+          signal: AbortSignal.timeout(8000)
         });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
@@ -241,8 +247,7 @@ class EmailService {
         return { delivered: true, provider: 'resend', recipient: email };
       }
 
-      logger.info(`[EmailService:SMTP] Verification OTP dispatched to ${email}`);
-      return { delivered: true, provider: 'smtp', recipient: email };
+      return { delivered: false, unsupported: true, recipient: email, error: 'Unsupported email transport' };
     } catch (err) {
       logger.error(`[EmailService] Failed to send OTP email to ${email}: ${err.message}`);
       return { delivered: false, error: err.message, recipient: email };

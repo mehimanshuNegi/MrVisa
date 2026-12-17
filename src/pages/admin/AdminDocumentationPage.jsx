@@ -19,9 +19,11 @@ import {
   ListChecks,
   ChevronDown,
   Upload,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Eye,
+  Download
 } from 'lucide-react';
-import { documentationService, adminService } from '../../services';
+import { documentationService, adminService, documentService } from '../../services';
 import AdminDropdown from '../../components/admin/AdminDropdown';
 import AdminStatusBadge from '../../components/admin/AdminStatusBadge';
 import DeleteConfirmationModal from '../../components/admin/DeleteConfirmationModal';
@@ -34,9 +36,25 @@ const STATUS_FILTER_OPTIONS = [
 ];
 
 export default function AdminDocumentationPage() {
+  const [adminTab, setAdminTab] = useState('orders'); // 'orders' | 'catalogue'
   const [services, setServices] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
+
+  // Customer Documentation Orders State
+  const [orders, setOrders] = useState([]);
+  const [ordersLoading, setOrdersLoading] = useState(true);
+  const [orderSearch, setOrderSearch] = useState('');
+  const [orderStatusFilter, setOrderStatusFilter] = useState('ALL');
+  const [selectedOrder, setSelectedOrder] = useState(null);
+  const [orderDocs, setOrderDocs] = useState([]);
+  const [orderStatusDraft, setOrderStatusDraft] = useState('IN_REVIEW');
+  const [orderNotesDraft, setOrderNotesDraft] = useState('');
+  const [correctionReason, setCorrectionReason] = useState('');
+  const [correctionTitle, setCorrectionTitle] = useState('');
+  const [orderActionLoading, setOrderActionLoading] = useState(false);
+  const [orderActionMsg, setOrderActionMsg] = useState('');
+  const [orderActionErr, setOrderActionErr] = useState('');
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
@@ -65,6 +83,8 @@ export default function AdminDocumentationPage() {
     processingTime: '24–48 Hours',
     serviceFee: 0,
     governmentFee: 0,
+    additionalCharges: 0,
+    pricingUnit: 'PER_ORDER',
     displayOrder: 0,
     status: 'ACTIVE',
     requirements: [],
@@ -89,6 +109,8 @@ export default function AdminDocumentationPage() {
     processingTime: '24–48 Hours',
     serviceFee: 0,
     governmentFee: 0,
+    additionalCharges: 0,
+    pricingUnit: 'PER_ORDER',
     displayOrder: 0,
     status: 'ACTIVE',
     requirements: [],
@@ -103,11 +125,29 @@ export default function AdminDocumentationPage() {
   // Notification Banner
   const [bannerMessage, setBannerMessage] = useState(null);
 
+  const loadOrders = async () => {
+    setOrdersLoading(true);
+    try {
+      const res = await documentationService.getAllRequests({
+        status: orderStatusFilter === 'ALL' ? undefined : orderStatusFilter,
+        query: orderSearch.trim() || undefined
+      }, { authContext: 'admin' });
+      setOrders(Array.isArray(res?.items) ? res.items : []);
+    } catch (err) {
+      console.error('Failed to load documentation orders:', err);
+    } finally {
+      setOrdersLoading(false);
+    }
+  };
+
   const loadData = async () => {
     setIsLoading(true);
     setLoadError(null);
     try {
-      const data = await documentationService.getAllServices();
+      const [data] = await Promise.all([
+        documentationService.getAllServices({}, { authContext: 'admin' }),
+        loadOrders()
+      ]);
       setServices(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error('Failed to load documentation services:', err);
@@ -120,6 +160,94 @@ export default function AdminDocumentationPage() {
   useEffect(() => {
     loadData();
   }, []);
+
+  useEffect(() => {
+    loadOrders();
+  }, [orderStatusFilter]);
+
+  const openOrderModal = async (order) => {
+    setSelectedOrder(order);
+    setOrderStatusDraft(order.status || 'IN_REVIEW');
+    setOrderNotesDraft(order.adminMessage || order.adminNotes || '');
+    setCorrectionReason('');
+    setCorrectionTitle('');
+    setOrderActionMsg('');
+    setOrderActionErr('');
+    setOrderDocs([]);
+    try {
+      const docs = await documentationService.getRequestDocuments(order._id || order.id, { authContext: 'admin' });
+      setOrderDocs(Array.isArray(docs) ? docs : []);
+    } catch {
+      setOrderDocs([]);
+    }
+  };
+
+  const handleSaveOrderStatus = async () => {
+    if (!selectedOrder) return;
+    setOrderActionLoading(true);
+    setOrderActionErr('');
+    setOrderActionMsg('');
+    try {
+      const updated = await documentationService.updateRequestStatus(
+        selectedOrder._id || selectedOrder.id,
+        { status: orderStatusDraft, adminNotes: orderNotesDraft, adminMessage: orderNotesDraft },
+        { authContext: 'admin' }
+      );
+      setSelectedOrder(updated);
+      setOrders((prev) => prev.map((o) => ((o._id || o.id) === (updated._id || updated.id) ? updated : o)));
+      setOrderActionMsg('Order status & remarks updated.');
+    } catch (err) {
+      setOrderActionErr(err?.message || 'Unable to update order status.');
+    } finally {
+      setOrderActionLoading(false);
+    }
+  };
+
+  const handleSendOrderCorrection = async () => {
+    if (!selectedOrder || !correctionReason.trim()) return;
+    setOrderActionLoading(true);
+    setOrderActionErr('');
+    try {
+      const updated = await documentationService.requestCorrections(
+        selectedOrder._id || selectedOrder.id,
+        { title: correctionTitle.trim() || 'Additional Document', reason: correctionReason.trim(), adminMessage: correctionReason.trim() },
+        { authContext: 'admin' }
+      );
+      setSelectedOrder(updated);
+      setOrderStatusDraft(updated.status);
+      setOrders((prev) => prev.map((o) => ((o._id || o.id) === (updated._id || updated.id) ? updated : o)));
+      setCorrectionReason('');
+      setCorrectionTitle('');
+      setOrderActionMsg('Correction request issued to customer.');
+    } catch (err) {
+      setOrderActionErr(err?.message || 'Failed to request corrections.');
+    } finally {
+      setOrderActionLoading(false);
+    }
+  };
+
+  const handleUploadDeliverable = async (file) => {
+    if (!selectedOrder || !file) return;
+    setOrderActionLoading(true);
+    setOrderActionErr('');
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('documentName', `${selectedOrder.serviceTitle} Deliverable PDF`);
+      const res = await documentationService.uploadDeliverablePdf(selectedOrder._id || selectedOrder.id, fd, { authContext: 'admin' });
+      const updated = res?.request || selectedOrder;
+      setSelectedOrder(updated);
+      setOrderStatusDraft(updated.status);
+      setOrders((prev) => prev.map((o) => ((o._id || o.id) === (updated._id || updated.id) ? updated : o)));
+      const docs = await documentationService.getRequestDocuments(updated._id || updated.id, { authContext: 'admin' });
+      setOrderDocs(Array.isArray(docs) ? docs : []);
+      setOrderActionMsg('Deliverable PDF uploaded and order marked completed.');
+    } catch (err) {
+      setOrderActionErr(err?.message || 'Failed to upload deliverable PDF.');
+    } finally {
+      setOrderActionLoading(false);
+    }
+  };
 
   // Filtered Services List
   const filteredServices = useMemo(() => {
@@ -154,6 +282,8 @@ export default function AdminDocumentationPage() {
       processingTime: service.processingTime || '24–48 Hours',
       serviceFee: service.serviceFee !== undefined && service.serviceFee !== null ? Number(service.serviceFee) : 0,
       governmentFee: service.governmentFee !== undefined && service.governmentFee !== null ? Number(service.governmentFee) : 0,
+      additionalCharges: service.additionalCharges !== undefined && service.additionalCharges !== null ? Number(service.additionalCharges) : 0,
+      pricingUnit: service.pricingUnit || 'PER_ORDER',
       displayOrder: service.displayOrder || 0,
       status: service.isActive || service.status === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE',
       requirements: Array.isArray(service.requirements) ? service.requirements : [],
@@ -173,7 +303,7 @@ export default function AdminDocumentationPage() {
     setSaveError(null);
     try {
       const idToUpdate = editingService.id || editingService._id;
-      const updated = await documentationService.updateService(idToUpdate, editFormData);
+      const updated = await documentationService.updateService(idToUpdate, editFormData, { authContext: 'admin' });
       setServices((prev) =>
         prev.map((s) => ((s.id || s._id) === idToUpdate ? { ...s, ...updated } : s))
       );
@@ -197,7 +327,7 @@ export default function AdminDocumentationPage() {
     setIsCreating(true);
     setCreateError(null);
     try {
-      const created = await documentationService.createService(addFormData);
+      const created = await documentationService.createService(addFormData, { authContext: 'admin' });
       setServices((prev) => [...prev, created]);
       setBannerMessage(`New service "${created.title}" created successfully!`);
       setIsAddModalOpen(false);
@@ -239,7 +369,7 @@ export default function AdminDocumentationPage() {
     setDeleteError(null);
     try {
       const idToDelete = deleteTargetService.id || deleteTargetService._id;
-      await documentationService.deleteService(idToDelete);
+      await documentationService.deleteService(idToDelete, { authContext: 'admin' });
       setServices((prev) => prev.filter((s) => (s.id || s._id) !== idToDelete));
       setBannerMessage(`Documentation service "${deleteTargetService.title}" removed safely.`);
       setDeleteTargetService(null);
@@ -285,7 +415,7 @@ export default function AdminDocumentationPage() {
       const updated = await documentationService.updateService(idToUpdate, {
         status: newStatus,
         isActive: newStatus === 'ACTIVE'
-      });
+      }, { authContext: 'admin' });
       setServices((prev) =>
         prev.map((s) => ((s.id || s._id) === idToUpdate ? { ...s, ...updated } : s))
       );
@@ -314,22 +444,40 @@ export default function AdminDocumentationPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-200/80">
         <div>
           <h1 className="text-2xl font-black text-[#082B61] tracking-tight">
-            Documentation Services
+            Documentation Orders & Services
           </h1>
           <p className="text-xs text-slate-500 font-medium mt-0.5">
-            Manage consulate-verified documentation products, fees, turnarounds, and checklist requirements.
+            Review customer orders, request document corrections, upload deliverables, and manage service pricing.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setIsAddModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs font-bold transition-all shadow-sm cursor-pointer"
-          >
-            <Plus size={14} />
-            <span>Add Service</span>
-          </button>
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center bg-slate-100 p-1 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setAdminTab('orders')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${adminTab === 'orders' ? 'bg-white text-[#2563EB] shadow-2xs' : 'text-slate-600'}`}
+            >
+              Customer Orders ({orders.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdminTab('catalogue')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${adminTab === 'catalogue' ? 'bg-white text-[#2563EB] shadow-2xs' : 'text-slate-600'}`}
+            >
+              Catalogue & Pricing ({services.length})
+            </button>
+          </div>
+          {adminTab === 'catalogue' && (
+            <button
+              type="button"
+              onClick={() => setIsAddModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs font-bold transition-all shadow-sm cursor-pointer"
+            >
+              <Plus size={14} />
+              <span>Add Service</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -343,7 +491,108 @@ export default function AdminDocumentationPage() {
         </div>
       </div>
 
+      {/* CUSTOMER ORDERS QUEUE TAB */}
+      {adminTab === 'orders' && (
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl p-3 border border-slate-200 flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center justify-between">
+            <div className="relative flex-1 max-w-md">
+              <Search size={14} className="text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={orderSearch}
+                onChange={(e) => setOrderSearch(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') loadOrders(); }}
+                placeholder="Search DOC-ref, applicant name, phone, service..."
+                className="w-full h-9 pl-9 pr-3 rounded-lg border border-slate-200 text-xs"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={orderStatusFilter}
+                onChange={(e) => setOrderStatusFilter(e.target.value)}
+                className="h-9 px-3 rounded-lg border border-slate-200 text-xs font-bold text-[#082B61]"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="PENDING_PAYMENT">PENDING_PAYMENT</option>
+                <option value="IN_REVIEW">IN_REVIEW</option>
+                <option value="ACTION_REQUIRED">ACTION_REQUIRED</option>
+                <option value="PROCESSING">PROCESSING</option>
+                <option value="COMPLETED">COMPLETED</option>
+                <option value="PENDING">PENDING (Legacy)</option>
+              </select>
+              <button
+                type="button"
+                onClick={loadOrders}
+                className="h-9 px-3 rounded-lg bg-[#2563EB] text-white text-xs font-bold cursor-pointer"
+              >
+                Search
+              </button>
+            </div>
+          </div>
+
+          {ordersLoading ? (
+            <div className="bg-white rounded-xl p-12 border border-slate-200 text-center">
+              <Loader2 size={24} className="animate-spin text-[#2563EB] mx-auto" />
+            </div>
+          ) : orders.length === 0 ? (
+            <div className="bg-white rounded-xl p-10 text-center border border-slate-200 text-xs text-slate-500 font-semibold">
+              No documentation orders found.
+            </div>
+          ) : (
+            <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[10.5px] font-bold text-slate-400 uppercase">
+                    <th className="py-2.5 px-3.5">Order Ref</th>
+                    <th className="py-2.5 px-3.5">Service</th>
+                    <th className="py-2.5 px-3.5">Applicant</th>
+                    <th className="py-2.5 px-3.5">Total / Payment</th>
+                    <th className="py-2.5 px-3.5">Status</th>
+                    <th className="py-2.5 px-3.5 text-right">Manage</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {orders.map((ord) => {
+                    const total = ord.pricingSnapshot?.totalAmount ?? ord.totalAmount ?? ord.price ?? 0;
+                    return (
+                      <tr key={ord._id || ord.id} className="hover:bg-slate-50">
+                        <td className="py-3 px-3.5 font-mono font-bold text-[#2563EB]">{ord.requestId || ord.referenceNumber}</td>
+                        <td className="py-3 px-3.5 font-bold text-[#082B61]">{ord.serviceTitle}</td>
+                        <td className="py-3 px-3.5">
+                          <div className="font-bold text-[#082B61]">{ord.applicant?.name}</div>
+                          <div className="text-[11px] text-slate-500">{ord.applicant?.phone} {ord.applicant?.email ? `• ${ord.applicant.email}` : ''}</div>
+                        </td>
+                        <td className="py-3 px-3.5">
+                          <div className="font-bold text-[#082B61]">₹{Number(total).toLocaleString('en-IN')}</div>
+                          <span className="text-[10px] font-semibold text-slate-500">{ord.paymentStatus || 'LEGACY'}</span>
+                        </td>
+                        <td className="py-3 px-3.5">
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                            {ord.status}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => openOrderModal(ord)}
+                            className="px-3 py-1 rounded-lg bg-blue-50 text-[#2563EB] font-bold cursor-pointer"
+                          >
+                            Review
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 2. SEARCH & HOVER DROPDOWN FILTERS */}
+      {adminTab === 'catalogue' && (
+      <div className="space-y-4">
       <div className="bg-white rounded-xl p-3 border border-slate-200/80 shadow-2xs space-y-2.5">
         <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
           {/* Search Bar */}
@@ -541,6 +790,8 @@ export default function AdminDocumentationPage() {
           </div>
         </div>
       )}
+      </div>
+      )}
 
       {/* 4. EDIT SERVICE MODAL */}
       {editingService && (
@@ -692,10 +943,10 @@ export default function AdminDocumentationPage() {
                   <p className="text-[11px] text-slate-400">All pricing is backend-authoritative. Transparent breakdown between NimuFly and official fees.</p>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-[11px] font-bold text-[#082B61] mb-1">
-                      Service Fee (₹) *
+                      NimuFly Service Fee (₹) *
                     </label>
                     <input
                       type="number"
@@ -704,7 +955,6 @@ export default function AdminDocumentationPage() {
                       onChange={(e) => setEditFormData({ ...editFormData, serviceFee: Number(e.target.value) })}
                       className="w-full h-9 px-3 rounded-lg border border-slate-200 text-xs font-bold text-[#082B61] focus:outline-none focus:border-[#2563EB]"
                     />
-                    <span className="text-[10px] text-slate-400 mt-0.5 block">Amount charged by NimuFly to the customer.</span>
                   </div>
 
                   <div>
@@ -718,8 +968,26 @@ export default function AdminDocumentationPage() {
                       onChange={(e) => setEditFormData({ ...editFormData, governmentFee: Number(e.target.value) })}
                       className="w-full h-9 px-3 rounded-lg border border-slate-200 text-xs font-bold text-[#082B61] focus:outline-none focus:border-[#2563EB]"
                     />
-                    <span className="text-[10px] text-slate-400 mt-0.5 block">Official fee charged by the embassy or government. Leave empty if not applicable; the customer portal will show ₹0.</span>
                   </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#082B61] mb-1">
+                      Additional Charges (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={editFormData.additionalCharges || 0}
+                      onChange={(e) => setEditFormData({ ...editFormData, additionalCharges: Number(e.target.value) })}
+                      className="w-full h-9 px-3 rounded-lg border border-slate-200 text-xs font-bold text-[#082B61] focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-blue-50/60 border border-blue-100 text-xs">
+                  <span className="font-bold text-[#082B61]">
+                    Total Customer Payable: ₹{(Number(editFormData.governmentFee || 0) + Number(editFormData.serviceFee || 0) + Number(editFormData.additionalCharges || 0)).toLocaleString('en-IN')}
+                  </span>
+                  <span className="text-[11px] text-slate-500">Changes apply to future orders only.</span>
                 </div>
               </div>
 
@@ -1216,16 +1484,135 @@ export default function AdminDocumentationPage() {
         </div>
       )}
 
+      {/* ORDER REVIEW & DELIVERABLE MODAL */}
+      {selectedOrder && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[92vh] overflow-y-auto shadow-xl border border-slate-200 p-6 space-y-5 text-xs">
+            <div className="flex items-start justify-between border-b border-slate-100 pb-3">
+              <div>
+                <span className="font-mono font-bold text-[#2563EB]">{selectedOrder.requestId || selectedOrder.referenceNumber}</span>
+                <h3 className="text-base font-extrabold text-[#082B61]">{selectedOrder.serviceTitle}</h3>
+              </div>
+              <button type="button" onClick={() => setSelectedOrder(null)} className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X size={16} />
+              </button>
+            </div>
+
+            {orderActionMsg && <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold">{orderActionMsg}</div>}
+            {orderActionErr && <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-bold">{orderActionErr}</div>}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <div><span className="text-[10px] text-slate-400 block">Applicant</span><strong>{selectedOrder.applicant?.name}</strong></div>
+              <div><span className="text-[10px] text-slate-400 block">Phone / Email</span><strong>{selectedOrder.applicant?.phone} {selectedOrder.applicant?.email ? `• ${selectedOrder.applicant.email}` : ''}</strong></div>
+              <div><span className="text-[10px] text-slate-400 block">Payment Status</span><strong>{selectedOrder.paymentStatus || 'LEGACY'}</strong></div>
+            </div>
+
+            {selectedOrder.details && Object.keys(selectedOrder.details).length > 0 && (
+              <div className="p-3 rounded-xl border border-slate-200 space-y-1.5">
+                <h4 className="font-bold text-[#082B61]">Questionnaire Responses</h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {Object.entries(selectedOrder.details).map(([k, v]) => (
+                    <div key={k} className="text-[11px]"><span className="text-slate-400">{k}:</span> <strong className="text-slate-700">{Array.isArray(v) ? v.join(', ') : String(v || '—')}</strong></div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="p-3 rounded-xl border border-slate-200 space-y-2">
+              <h4 className="font-bold text-[#082B61]">Documents & Deliverables ({orderDocs.length})</h4>
+              {orderDocs.length === 0 ? (
+                <p className="text-slate-400 italic">No linked R2 documents found.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {orderDocs.map((d) => (
+                    <div key={d.documentId || d.id} className="flex items-center justify-between bg-slate-50 px-3 py-2 rounded-lg">
+                      <div>
+                        <span className="font-bold text-[#082B61]">{d.name}</span>
+                        <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-white border border-slate-200">{d.documentCategory}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const url = await documentService.getDocumentPreviewUrl(d, '', { authContext: 'admin' });
+                          if (url) window.open(url, '_blank', 'noopener,noreferrer');
+                        }}
+                        className="inline-flex items-center gap-1 text-[#2563EB] font-bold hover:underline cursor-pointer"
+                      >
+                        <Eye size={13} /> Preview
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="pt-2">
+                <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer">
+                  <Upload size={13} />
+                  <span>{orderActionLoading ? 'Uploading...' : 'Upload Completed Deliverable PDF'}</span>
+                  <input
+                    type="file"
+                    accept="application/pdf"
+                    className="hidden"
+                    disabled={orderActionLoading}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleUploadDeliverable(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/40 space-y-2">
+              <h4 className="font-bold text-amber-900">Request Document Corrections</h4>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input type="text" placeholder="Requested document name" value={correctionTitle} onChange={(e) => setCorrectionTitle(e.target.value)} className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white" />
+                <input type="text" placeholder="Correction reason for customer *" value={correctionReason} onChange={(e) => setCorrectionReason(e.target.value)} className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white" />
+              </div>
+              <button type="button" onClick={handleSendOrderCorrection} disabled={orderActionLoading || !correctionReason.trim()} className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-bold disabled:opacity-50 cursor-pointer">
+                Issue Correction Request
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
+              <div>
+                <label className="font-bold block mb-1">Status</label>
+                <select value={orderStatusDraft} onChange={(e) => setOrderStatusDraft(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 font-bold">
+                  <option value="PENDING_PAYMENT">PENDING_PAYMENT</option>
+                  <option value="IN_REVIEW">IN_REVIEW</option>
+                  <option value="ACTION_REQUIRED">ACTION_REQUIRED</option>
+                  <option value="PROCESSING">PROCESSING</option>
+                  <option value="COMPLETED">COMPLETED</option>
+                  <option value="REJECTED">REJECTED</option>
+                </select>
+              </div>
+              <div>
+                <label className="font-bold block mb-1">Admin Message / Notes</label>
+                <input type="text" value={orderNotesDraft} onChange={(e) => setOrderNotesDraft(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200" />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button type="button" onClick={() => setSelectedOrder(null)} className="px-4 py-2 rounded-lg bg-slate-100 font-bold cursor-pointer">Close</button>
+              <button type="button" onClick={handleSaveOrderStatus} disabled={orderActionLoading} className="px-4 py-2 rounded-lg bg-[#2563EB] text-white font-bold cursor-pointer">
+                {orderActionLoading ? 'Saving...' : 'Save Order Status'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 6. DELETE CONFIRMATION MODAL */}
       <DeleteConfirmationModal
         isOpen={Boolean(deleteTargetService)}
         onClose={() => setDeleteTargetService(null)}
         onConfirm={handleConfirmDelete}
-        isLoading={isDeletingService}
+        isDeleting={isDeletingService}
         title="Remove Documentation Service"
         entityName={deleteTargetService?.title}
         entityType="Documentation Service"
-        error={deleteError}
+        warningMessage={deleteError || undefined}
       />
 
     </div>

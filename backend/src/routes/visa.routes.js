@@ -21,7 +21,7 @@ const router = Router();
 
 // Public Routes
 router.get('/', validate(visaQuerySchema, 'query'), getAllVisas);
-router.get('/search', searchVisas);
+router.get('/search', validate(visaQuerySchema, 'query'), searchVisas);
 router.get('/:idOrSlug', getVisaById);
 
 // Admin Protected Routes

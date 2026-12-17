@@ -11,22 +11,30 @@ import {
   Eye,
   EyeOff,
   CheckCircle2,
-  Link2
+  Link2,
+  Smartphone,
+  Clock
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import GoogleSignInButton from '../../components/auth/GoogleSignInButton';
 import { validateEmail } from '../../utils/emailValidator';
+import { validatePhone } from '../../utils/phoneValidator';
 
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { login, loginWithGoogle, linkGoogleAccount, isAuthenticated, isLoading } = useAuth();
+  const { login, loginWithGoogle, linkGoogleAccount, requestLoginOtp, verifyLoginOtp, isAuthenticated, isLoading } = useAuth();
 
   const from = location.state?.from || '/account';
 
+  const [authMode, setAuthMode] = useState('email'); // 'email' | 'otp'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [phone, setPhone] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpCooldown, setOtpCooldown] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -51,6 +59,60 @@ export default function LoginPage() {
       setSuccessNotice(params.get('notice'));
     }
   }, [location.search]);
+
+  useEffect(() => {
+    if (otpCooldown <= 0) return undefined;
+    const timer = setInterval(() => {
+      setOtpCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [otpCooldown]);
+
+  const handleRequestMobileOtp = async (e) => {
+    if (e) e.preventDefault();
+    setError('');
+    setSuccessNotice('');
+
+    const phoneCheck = validatePhone(phone);
+    if (!phoneCheck.isValid) {
+      setError(phoneCheck.error || 'Enter a valid 10-digit mobile number.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await requestLoginOtp(phone.trim());
+      setOtpSent(true);
+      setOtpCooldown(res.cooldownSeconds || 60);
+      setSuccessNotice(res.message || 'Verification OTP sent to your mobile number.');
+    } catch (err) {
+      setError(err.message || 'Unable to send OTP right now. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleVerifyMobileOtp = async (e) => {
+    e.preventDefault();
+    setError('');
+    setSuccessNotice('');
+
+    const cleanCode = otpCode.replace(/\D/g, '');
+    if (cleanCode.length !== 6) {
+      setError('Please enter the 6-digit OTP code.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await verifyLoginOtp({ phone: phone.trim(), code: cleanCode });
+      navigate(from, { replace: true });
+    } catch (err) {
+      setError(err.message || 'Invalid or expired OTP code. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   // Handle Google Sign-In response
   const handleGoogleSuccess = async (credential) => {
@@ -180,11 +242,138 @@ export default function LoginPage() {
           disabled={submitting}
           text="continue_with"
           showDivider={true}
-          dividerText="or continue with email"
+          dividerText="or sign in with"
         />
 
+        {/* Method Tabs: Email vs Mobile OTP */}
+        <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl">
+          <button
+            type="button"
+            onClick={() => {
+              setAuthMode('email');
+              setError('');
+              setSuccessNotice('');
+            }}
+            className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+              authMode === 'email'
+                ? 'bg-white text-[#082B61] shadow-xs'
+                : 'text-slate-500 hover:text-[#082B61]'
+            }`}
+          >
+            Email & Password
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAuthMode('otp');
+              setError('');
+              setSuccessNotice('');
+            }}
+            className={`py-2 px-3 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+              authMode === 'otp'
+                ? 'bg-white text-[#082B61] shadow-xs'
+                : 'text-slate-500 hover:text-[#082B61]'
+            }`}
+          >
+            <Smartphone size={13} />
+            <span>Continue with OTP</span>
+          </button>
+        </div>
+
         {/* Form */}
-        <form onSubmit={handleSubmit} className="space-y-4">
+        {authMode === 'otp' ? (
+          <form onSubmit={otpSent ? handleVerifyMobileOtp : handleRequestMobileOtp} className="space-y-4">
+            <div>
+              <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                Mobile Number
+              </label>
+              <div className="relative">
+                <input
+                  type="tel"
+                  required
+                  maxLength={14}
+                  disabled={otpSent && submitting}
+                  value={phone}
+                  onChange={(e) => {
+                    setPhone(e.target.value);
+                    if (otpSent) {
+                      setOtpSent(false);
+                      setOtpCode('');
+                    }
+                    if (error) setError('');
+                  }}
+                  placeholder="9876543210 or +91 9876543210"
+                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 hover:border-slate-300 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 outline-none text-xs sm:text-sm font-medium transition-all"
+                />
+                <Smartphone size={16} className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+              <p className="text-[11px] text-slate-400 font-medium mt-1">
+                Sign in seamlessly with the verified mobile number used during checkout.
+              </p>
+            </div>
+
+            {otpSent && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-[#082B61]">
+                    6-Digit OTP
+                  </label>
+                  <button
+                    type="button"
+                    disabled={otpCooldown > 0 || submitting}
+                    onClick={handleRequestMobileOtp}
+                    className={`text-[11px] font-bold ${
+                      otpCooldown > 0
+                        ? 'text-slate-400 cursor-not-allowed'
+                        : 'text-[#2563EB] hover:underline cursor-pointer'
+                    }`}
+                  >
+                    {otpCooldown > 0 ? (
+                      <span className="inline-flex items-center gap-1">
+                        <Clock size={11} /> Resend in {otpCooldown}s
+                      </span>
+                    ) : (
+                      'Resend OTP'
+                    )}
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  maxLength={6}
+                  autoFocus
+                  value={otpCode}
+                  onChange={(e) => {
+                    setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                    if (error) setError('');
+                  }}
+                  placeholder="• • • • • •"
+                  className="w-full text-center tracking-[0.45em] text-base font-mono font-black py-2.5 px-3 rounded-xl border border-slate-200 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 outline-none text-[#082B61]"
+                />
+              </div>
+            )}
+
+            <div className="pt-2">
+              <button
+                type="submit"
+                disabled={submitting || googleSubmitting || (otpSent && otpCode.length !== 6)}
+                className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs sm:text-sm font-extrabold shadow-sm hover:shadow transition-all disabled:opacity-50 cursor-pointer"
+              >
+                {submitting ? (
+                  <>
+                    <Loader2 size={16} className="animate-spin" />
+                    <span>{otpSent ? 'Verifying OTP...' : 'Sending OTP...'}</span>
+                  </>
+                ) : (
+                  <>
+                    <span>{otpSent ? 'Verify & Sign In' : 'Continue with OTP'}</span>
+                    <ArrowRight size={15} />
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label className="block text-xs font-bold text-[#082B61] mb-1.5">
               Email Address
@@ -263,6 +452,7 @@ export default function LoginPage() {
             </button>
           </div>
         </form>
+        )}
 
         {/* Footer Navigation */}
         <div className="pt-4 border-t border-slate-100 text-center space-y-2">

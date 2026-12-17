@@ -1,12 +1,48 @@
 import mongoose from 'mongoose';
-import { PAYMENT_STATUS, PAYMENT_PROVIDER } from '../constants/statuses.js';
+import { PAYMENT_STATUS, PAYMENT_PROVIDER, PAYMENT_STAGE, PAYMENT_RESOURCE_TYPE } from '../constants/statuses.js';
 
 const paymentSchema = new mongoose.Schema(
   {
+    resourceType: {
+      type: String,
+      enum: Object.values(PAYMENT_RESOURCE_TYPE),
+      default: PAYMENT_RESOURCE_TYPE.APPLICATION,
+      index: true
+    },
     application: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Application',
-      required: [true, 'Application reference is required'],
+      required: function () {
+        return !this.resourceType || this.resourceType === PAYMENT_RESOURCE_TYPE.APPLICATION;
+      },
+      index: true
+    },
+    documentationRequest: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'DocumentationRequest',
+      default: null,
+      index: true
+    },
+    dummyTicketRequest: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'DummyTicketRequest',
+      default: null,
+      index: true
+    },
+    hotelRequest: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'HotelRequest',
+      default: null,
+      index: true
+    },
+    pricingSnapshot: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+    paymentStage: {
+      type: String,
+      enum: Object.values(PAYMENT_STAGE),
+      default: PAYMENT_STAGE.GOVERNMENT_FEE,
       index: true
     },
     customer: {
@@ -18,6 +54,10 @@ const paymentSchema = new mongoose.Schema(
       type: Number,
       required: [true, 'Payment amount is required'],
       min: [0, 'Amount cannot be negative']
+    },
+    amountPaise: {
+      type: Number,
+      min: [0, 'Amount in minor units cannot be negative']
     },
     currency: {
       type: String,

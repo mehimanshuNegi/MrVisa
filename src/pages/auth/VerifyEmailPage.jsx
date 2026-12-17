@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
   MailCheck,
@@ -28,19 +28,7 @@ export default function VerifyEmailPage() {
   const [resendSuccess, setResendSuccess] = useState('');
   const [resendError, setResendError] = useState('');
 
-  // Extract and automatically trigger verification if token present in URL
-  useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    const urlToken = params.get('token');
-
-    if (urlToken) {
-      const cleanToken = urlToken.trim();
-      setToken(cleanToken);
-      performVerification(cleanToken);
-    }
-  }, [location.search]);
-
-  const performVerification = async (tok) => {
+  const performVerification = useCallback(async (tok) => {
     setVerifying(true);
     setError('');
     try {
@@ -53,7 +41,19 @@ export default function VerifyEmailPage() {
     } finally {
       setVerifying(false);
     }
-  };
+  }, [refreshProfile]);
+
+  // Extract and automatically trigger verification if token present in URL
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const urlToken = params.get('token');
+
+    if (urlToken) {
+      const cleanToken = urlToken.trim();
+      setToken(cleanToken);
+      performVerification(cleanToken);
+    }
+  }, [location.search, performVerification]);
 
   const handleResend = async (e) => {
     e.preventDefault();

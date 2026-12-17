@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { ArrowRight } from 'lucide-react';
 
 export default function DestinationCard({ destination, index = 0 }) {
@@ -15,15 +15,11 @@ export default function DestinationCard({ destination, index = 0 }) {
   } = destination;
 
   const [flagError, setFlagError] = useState(false);
-  const navigate = useNavigate();
-
-  const handleCardClick = () => {
-    navigate(`/visa/${routeId || id}`);
-  };
+  const [imageError, setImageError] = useState(false);
 
   const countryTitle = country || displayName;
 
-  // Clean, short visa label matching reference (e.g. Tourist Visa, e-Visa / TDAC, e-Visa)
+  // Clean, short visa label matching destination offering
   const formatVisaType = () => {
     const raw = String(visaType || '').toLowerCase();
     const cLower = String(countryTitle || '').toLowerCase();
@@ -35,24 +31,22 @@ export default function DestinationCard({ destination, index = 0 }) {
   };
 
   return (
-    <div 
-      onClick={handleCardClick}
+    <Link
+      to={`/visa/${routeId || id}`}
       className="group bg-white rounded-2xl border border-slate-200/90 shadow-[0_2px_8px_-2px_rgba(8,43,97,0.06)] hover:shadow-[0_12px_24px_-4px_rgba(8,43,97,0.12)] hover:-translate-y-1 transition-all duration-200 overflow-hidden flex flex-col justify-between cursor-pointer select-none"
       style={{
-        animationDelay: `${Math.min(index, 6) * 50}ms`,
+        animationDelay: `${Math.min(index, 6) * 50}ms`
       }}
     >
-      {/* TOP: Destination Image matching reference */}
+      {/* TOP: Destination Image */}
       <div className="relative h-24 sm:h-28 w-full overflow-hidden bg-slate-100 flex-shrink-0">
-        {image ? (
+        {image && !imageError ? (
           <img
             src={image}
             alt={countryTitle}
             loading="lazy"
             className="w-full h-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105"
-            onError={(e) => {
-              e.target.style.display = 'none';
-            }}
+            onError={() => setImageError(true)}
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-100 to-slate-200 text-slate-400 text-2xl">
@@ -61,7 +55,7 @@ export default function DestinationCard({ destination, index = 0 }) {
         )}
       </div>
 
-      {/* BOTTOM: Flag, Country Name, Arrow, Visa Label, High Approval Rate Badge */}
+      {/* BOTTOM: Flag, Country Name, Arrow, Visa Label, Service Pill */}
       <div className="p-2.5 sm:p-3 flex flex-col justify-between flex-1 bg-white">
         <div>
           {/* Row 1: Flag + Country Name + Circular Arrow Action */}
@@ -69,9 +63,9 @@ export default function DestinationCard({ destination, index = 0 }) {
             <div className="flex items-center gap-1.5 min-w-0 flex-1">
               <div className="w-4.5 h-4.5 rounded-full overflow-hidden border border-slate-200/80 flex items-center justify-center bg-slate-50 flex-shrink-0 text-xs shadow-2xs">
                 {!flagError && flagUrl ? (
-                  <img 
-                    src={flagUrl} 
-                    alt={`${countryTitle} flag`} 
+                  <img
+                    src={flagUrl}
+                    alt={`${countryTitle} flag`}
                     className="w-full h-full object-cover"
                     onError={() => setFlagError(true)}
                   />
@@ -97,13 +91,13 @@ export default function DestinationCard({ destination, index = 0 }) {
           </p>
         </div>
 
-        {/* Row 3: High Approval Rate Pill Badge */}
+        {/* Row 3: Honest Online Service Pill Badge */}
         <div className="mt-2">
-          <div className="w-full text-center py-0.5 sm:py-1 px-1.5 rounded-md sm:rounded-lg bg-[#EAF8F1] text-[#059669] text-[10px] font-bold leading-none">
-            High Approval Rate
+          <div className="w-full text-center py-0.5 sm:py-1 px-1.5 rounded-md sm:rounded-lg bg-[#F0F7FF] text-[#082B61] text-[10px] font-bold leading-none">
+            Online Guided Process
           </div>
         </div>
       </div>
-    </div>
+    </Link>
   );
 }

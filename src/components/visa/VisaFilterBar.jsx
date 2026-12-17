@@ -1,16 +1,12 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { 
   MapPin, 
-  FileCheck2, 
-  Calendar, 
   Search, 
   ChevronDown, 
   Check, 
-  FileText,
   X,
   RotateCcw,
-  Plane,
-  Sparkles
+  Plane
 } from 'lucide-react';
 import { 
   countryService,
@@ -18,7 +14,6 @@ import {
 } from '../../services';
 import TravelDatePicker from '../common/TravelDatePicker';
 
-const searchCountries = countryService.getSearchCountries();
 const visaTypeOptions = visaService.getVisaTypeOptions();
 
 export default function VisaFilterBar({
@@ -84,7 +79,6 @@ export default function VisaFilterBar({
 
   const countryRef = useRef(null);
   const typeRef = useRef(null);
-  const dateInputRef = useRef(null);
 
   // Close dropdowns on outside click
   useEffect(() => {
@@ -141,7 +135,6 @@ export default function VisaFilterBar({
               onClick={() => {
                 setCountryOpen(!countryOpen);
                 setTypeOpen(false);
-                setDocOpen(false);
               }}
               className="w-full flex items-center justify-between text-left focus:outline-none cursor-pointer group"
             >
@@ -167,7 +160,7 @@ export default function VisaFilterBar({
             {/* Destination Floating Dropdown Panel */}
             {countryOpen && (
               <div 
-                className="absolute left-0 top-full mt-2 w-72 bg-white rounded-2xl shadow-[0_20px_50px_rgba(8,43,97,0.22)] border border-slate-200/90 p-3 z-50 animate-in fade-in zoom-in-95 duration-150"
+                className="absolute left-0 top-full mt-2 w-72 max-w-[calc(100vw-2rem)] bg-white rounded-2xl shadow-[0_20px_50px_rgba(8,43,97,0.22)] border border-slate-200/90 p-3 z-50 animate-in fade-in zoom-in-95 duration-150"
                 onMouseEnter={handleCountryMouseEnter}
                 onMouseLeave={handleCountryMouseLeave}
               >
@@ -231,7 +224,6 @@ export default function VisaFilterBar({
               onClick={() => {
                 setTypeOpen(!typeOpen);
                 setCountryOpen(false);
-                setDocOpen(false);
               }}
               className="w-full flex items-center justify-between text-left focus:outline-none cursor-pointer group"
             >
@@ -254,10 +246,10 @@ export default function VisaFilterBar({
               />
             </button>
 
-            {/* Visa Type Floating Dropdown Panel with Mock Counts */}
+            {/* Visa Type Floating Dropdown Panel */}
             {typeOpen && (
               <div 
-                className="absolute left-0 top-full mt-2 w-64 bg-white rounded-2xl shadow-[0_20px_50px_rgba(8,43,97,0.22)] border border-slate-200/90 p-2.5 z-50 animate-in fade-in zoom-in-95 duration-150"
+                className="absolute left-0 top-full mt-2 w-64 max-w-[calc(100vw-2rem)] bg-white rounded-2xl shadow-[0_20px_50px_rgba(8,43,97,0.22)] border border-slate-200/90 p-2.5 z-50 animate-in fade-in zoom-in-95 duration-150"
                 onMouseEnter={handleTypeMouseEnter}
                 onMouseLeave={handleTypeMouseLeave}
               >
@@ -278,10 +270,7 @@ export default function VisaFilterBar({
                             : 'text-[#123B7A] hover:bg-slate-50'
                         }`}
                       >
-                        <div className="flex items-center gap-1.5">
-                          <span>{item.label}</span>
-                          <span className="text-[11px] text-slate-400 font-normal">• {item.count}</span>
-                        </div>
+                        <span>{item.label}</span>
                         {isSelected && <Check size={14} strokeWidth={2.5} />}
                       </button>
                     );
@@ -368,8 +357,8 @@ export default function VisaFilterBar({
 
             {selectedDate !== '' && (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-[#2563EB]/30 text-[#123B7A] text-xs font-bold shadow-sm">
-                <span>Date: {selectedDate}</span>
-                <button type="button" onClick={() => setSelectedDate('')} className="hover:text-red-500 cursor-pointer">
+                <span>Travel Date: {selectedDate}</span>
+                <button type="button" onClick={() => setSelectedDate('')} className="hover:text-red-500 cursor-pointer" aria-label="Clear intended travel date">
                   <X size={12} />
                 </button>
               </span>

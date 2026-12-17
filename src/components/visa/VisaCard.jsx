@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { ArrowRight, ShieldCheck, Clock } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { ArrowRight } from 'lucide-react';
 
 export default function VisaCard({ visa }) {
   const {
@@ -12,34 +12,42 @@ export default function VisaCard({ visa }) {
     image,
     visaType,
     validity,
-    processingTime,
     fees,
-    guaranteedDate,
-    availability = "Visa available for application"
+    governmentFee,
+    serviceFee
   } = visa;
 
   const [flagError, setFlagError] = useState(false);
-  const navigate = useNavigate();
-
-  const handleCardClick = () => {
-    navigate(`/visa/${id}`);
-  };
+  const [imageError, setImageError] = useState(false);
 
   const countryTitle = displayName || country;
+  const computedFeeTotal =
+    governmentFee !== undefined || serviceFee !== undefined
+      ? (Number(governmentFee) || 0) + (Number(serviceFee) || 0)
+      : null;
+  const displayFee =
+    fees || (computedFeeTotal !== null ? `₹${computedFeeTotal.toLocaleString('en-IN')}` : 'See details');
 
   return (
-    <div
-      onClick={handleCardClick}
+    <Link
+      to={`/visa/${id}`}
       className="group bg-white rounded-2xl sm:rounded-[22px] border border-slate-200/90 shadow-[0_2px_10px_-2px_rgba(8,43,97,0.06)] hover:shadow-[0_14px_28px_-4px_rgba(8,43,97,0.12)] hover:-translate-y-1 transition-all duration-300 overflow-hidden flex flex-col justify-between cursor-pointer select-none"
     >
       {/* 1. TOP: Destination Image with Badges */}
       <div className="relative h-44 sm:h-48 w-full overflow-hidden bg-slate-100 flex-shrink-0">
-        <img
-          src={image}
-          alt={countryTitle}
-          loading="lazy"
-          className="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-500 ease-out"
-        />
+        {image && !imageError ? (
+          <img
+            src={image}
+            alt={countryTitle}
+            loading="lazy"
+            onError={() => setImageError(true)}
+            className="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-500 ease-out"
+          />
+        ) : (
+          <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-100 to-slate-200 text-slate-400 text-4xl">
+            {flagEmoji || '🌍'}
+          </div>
+        )}
 
         {/* Top-Left: Visa Type Pill Badge */}
         <div className="absolute top-3 left-3 z-10">
@@ -59,7 +67,6 @@ export default function VisaCard({ visa }) {
 
       {/* 2. BOTTOM: Flag, Title, Circular Arrow Action, and 3-Column Stats */}
       <div className="p-4 sm:p-4.5 flex flex-col justify-between flex-1 bg-white">
-        
         {/* Row 1: Flag Circle + Country Name + Circular Arrow Action */}
         <div className="flex items-center justify-between gap-2 mb-3.5">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -91,7 +98,7 @@ export default function VisaCard({ visa }) {
         <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-100 text-left">
           {/* TYPE */}
           <div>
-            <span className="block text-[9.5px] font-bold uppercase tracking-wider text-slate-400 leading-none">
+            <span className="block text-[9.5px] font-bold uppercase tracking-wider text-slate-500 leading-none">
               TYPE
             </span>
             <span className="block text-xs font-bold text-[#082B61] mt-1 truncate">
@@ -101,7 +108,7 @@ export default function VisaCard({ visa }) {
 
           {/* VALIDITY */}
           <div className="border-x border-slate-100 px-2">
-            <span className="block text-[9.5px] font-bold uppercase tracking-wider text-slate-400 leading-none">
+            <span className="block text-[9.5px] font-bold uppercase tracking-wider text-slate-500 leading-none">
               VALIDITY
             </span>
             <span className="block text-xs font-bold text-[#082B61] mt-1 truncate">
@@ -111,16 +118,15 @@ export default function VisaCard({ visa }) {
 
           {/* FEES */}
           <div className="pl-1">
-            <span className="block text-[9.5px] font-bold uppercase tracking-wider text-slate-400 leading-none">
+            <span className="block text-[9.5px] font-bold uppercase tracking-wider text-slate-500 leading-none">
               FEES
             </span>
             <span className="block text-xs font-bold text-[#1479F5] mt-1 truncate">
-              {fees || 'From ₹999'}
+              {displayFee}
             </span>
           </div>
         </div>
-
       </div>
-    </div>
+    </Link>
   );
 }

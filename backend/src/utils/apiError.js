@@ -36,8 +36,20 @@ export class ApiError extends Error {
     return new ApiError(409, msg);
   }
 
+  static tooManyRequests(msg = 'Too many requests. Please try again later.') {
+    return new ApiError(429, msg);
+  }
+
   static internal(msg = 'Internal server error') {
     return new ApiError(500, msg);
+  }
+
+  static badGateway(msg = 'Bad Gateway') {
+    return new ApiError(502, msg);
+  }
+
+  static serviceUnavailable(msg = 'Service Temporarily Unavailable') {
+    return new ApiError(503, msg);
   }
 }
 

@@ -14,11 +14,13 @@ import {
   ArrowRight,
   FileCheck
 } from 'lucide-react';
-import { dummyTicketService, authService } from '../../services';
+import { dummyTicketService, authService, paymentService } from '../../services';
+import { useAuth } from '../../context/AuthContext';
 import AirportAutocomplete from '../../components/common/AirportAutocomplete';
 import VerifiedFieldBadge from '../../components/common/VerifiedFieldBadge';
 import { validateName } from '../../utils/nameValidator';
 import { validateEmail } from '../../utils/emailValidator';
+import { validatePhone } from '../../utils/phoneValidator';
 
 const DIAL_CODES = [
   { code: '+91', country: 'India' },
@@ -44,8 +46,19 @@ const PURPOSE_OPTIONS = [
 
 export default function DummyTicketsPage() {
   const navigate = useNavigate();
+  const { user, refreshUser } = useAuth();
 
-  // Trip Type: One Way | Return (Multi Trip removed per specification)
+  // Catalogue packages & dynamic backend quote
+  const [packages, setPackages] = useState([]);
+  const [selectedPackage, setSelectedPackage] = useState(null);
+  const [packagesLoading, setPackagesLoading] = useState(true);
+  const [liveQuote, setLiveQuote] = useState(null);
+  const [quoteError, setQuoteError] = useState('');
+  const [checkoutSessionId, setCheckoutSessionId] = useState(
+    () => `chk_flt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  );
+
+  // Trip Type: One Way | Return | Multi-City
   const [tripType, setTripType] = useState('Return');
 
   // Travellers List (Person 1, Person 2, ...)
@@ -69,14 +82,18 @@ export default function DummyTicketsPage() {
   const [isPhoneVerified, setIsPhoneVerified] = useState(false);
   const [emailValid, setEmailValid] = useState(false);
 
-  // Ticket / Flight Details with IATA codes
+  // Ticket / Flight Details with IATA codes + multi-city segments
   const [flight, setFlight] = useState({
     from: '',
     fromIata: '',
     to: '',
     toIata: '',
     departureDate: '',
-    returnDate: ''
+    returnDate: '',
+    segments: [
+      { from: '', fromIata: '', to: '', toIata: '', departureDate: '' },
+      { from: '', fromIata: '', to: '', toIata: '', departureDate: '' }
+    ]
   });
 
   // Other Details
@@ -85,44 +102,108 @@ export default function DummyTicketsPage() {
 
   // Receiving Details
   const [requiredDate, setRequiredDate] = useState('');
-  const [deliveryMethod, setDeliveryMethod] = useState('WhatsApp'); // 'WhatsApp' | 'Email'
+  const [deliveryMethod, setDeliveryMethod] = useState('WhatsApp');
 
-  // Submission & Validation States
+  // OTP + Checkout + Submission States
+  const [otpModalOpen, setOtpModalOpen] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpLoading, setOtpLoading] = useState(false);
+  const [otpError, setOtpError] = useState('');
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [verifiedTokenState, setVerifiedTokenState] = useState({ phone: '', token: '' });
+  const [createdOrder, setCreatedOrder] = useState(null);
+  const [priceChangedNotice, setPriceChangedNotice] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formErrors, setFormErrors] = useState({});
   const [submittedRequest, setSubmittedRequest] = useState(null);
 
-  // Autofill user details if logged in
   useEffect(() => {
-    try {
-      const user = (typeof authService.getUser === 'function' ? authService.getUser() : authService.getCurrentUser?.()) || null;
-      if (user) {
-        setContact((prev) => ({
-          ...prev,
-          email: prev.email || user.email || '',
-          phone: prev.phone || user.phone || ''
-        }));
-        if (travellers.length === 1 && !travellers[0].firstName && (user.firstName || user.name)) {
-          const parts = (user.name || '').split(' ');
-          setTravellers([
-            {
-              id: 1,
-              title: 'Mr',
-              firstName: user.firstName || parts[0] || '',
-              lastName: user.lastName || parts.slice(1).join(' ') || '',
-              dateOfBirth: '',
-              nationality: user.nationality || 'Indian'
-            }
-          ]);
+    if (otpCooldown <= 0) return undefined;
+    const timer = setTimeout(() => setOtpCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [otpCooldown]);
+
+  // Load active flight reservation packages from backend catalogue
+  useEffect(() => {
+    let mounted = true;
+    async function loadPackages() {
+      setPackagesLoading(true);
+      try {
+        const list = await dummyTicketService.getAllServices({ status: 'ACTIVE' });
+        if (mounted && Array.isArray(list) && list.length > 0) {
+          setPackages(list);
+          setSelectedPackage(list[0]);
         }
+      } catch (err) {
+        if (mounted) setQuoteError(err?.message || 'Unable to load flight reservation packages.');
+      } finally {
+        if (mounted) setPackagesLoading(false);
       }
-    } catch (err) {
-      console.warn('User load notice in DummyTicketsPage:', err);
     }
+    loadPackages();
+    return () => { mounted = false; };
   }, []);
 
-  // Add traveller
+  // Re-fetch authoritative quote whenever package, traveller count, or itinerary segment count changes
+  const segmentCount = tripType === 'Multi-City'
+    ? (flight.segments?.length || 2)
+    : (tripType === 'Return' ? 2 : 1);
+
+  useEffect(() => {
+    let mounted = true;
+    async function refreshQuote() {
+      if (!selectedPackage?._id && !selectedPackage?.slug) return;
+      setQuoteError('');
+      try {
+        const qRes = await dummyTicketService.quoteRequest({
+          serviceId: selectedPackage._id,
+          serviceSlug: selectedPackage.slug,
+          passengers: travellers.length,
+          segments: segmentCount,
+          tripType
+        });
+        if (mounted && qRes?.quote) {
+          setLiveQuote(qRes.quote);
+        }
+      } catch (err) {
+        if (mounted) {
+          setLiveQuote(null);
+          setQuoteError(err?.message || 'Pricing unavailable for this selection.');
+        }
+      }
+    }
+    refreshQuote();
+    return () => { mounted = false; };
+  }, [selectedPackage?._id, selectedPackage?.slug, travellers.length, segmentCount, tripType]);
+
+  // Autofill user details if logged in
+  useEffect(() => {
+    if (!user) return;
+    setContact((prev) => ({
+      ...prev,
+      email: prev.email || user.email || '',
+      phone: prev.phone || user.phone || ''
+    }));
+    if (travellers.length === 1 && !travellers[0].firstName && (user.firstName || user.name)) {
+      const parts = (user.name || '').split(' ');
+      setTravellers([
+        {
+          id: 1,
+          title: 'Mr',
+          firstName: user.firstName || parts[0] || '',
+          lastName: user.lastName || parts.slice(1).join(' ') || '',
+          dateOfBirth: '',
+          nationality: user.nationality || 'Indian'
+        }
+      ]);
+    }
+  }, [user]);
+
+  // Add traveller (enforcing configured maxPassengers)
   const handleAddPerson = () => {
+    const maxPax = Number(selectedPackage?.maxPassengers) || 9;
+    if (travellers.length >= maxPax) return;
     setTravellers((prev) => [
       ...prev,
       {
@@ -196,42 +277,66 @@ export default function DummyTicketsPage() {
     });
 
     // 2. Contact validation
+    const fullPhone = contact.phone?.trim().startsWith('+')
+      ? contact.phone.trim()
+      : `${contact.dialCode || '+91'}${contact.phone?.trim() || ''}`;
+    const phoneCheck = validatePhone(fullPhone);
     if (!contact.phone?.trim()) {
       errors.phone = 'Contact number is required';
-    } else if (!/^\d{6,15}$/.test(contact.phone.replace(/[\s-]/g, ''))) {
-      errors.phone = 'Please enter a valid phone number (6–15 digits)';
+    } else if (!phoneCheck.isValid) {
+      errors.phone = phoneCheck.error || 'Please enter a valid mobile number';
     }
 
-    const emailCheck = validateEmail(contact.email);
-    if (!emailCheck.isValid) {
-      errors.email = emailCheck.error;
-      setEmailValid(false);
-    } else {
-      setEmailValid(true);
+    if (contact.email?.trim()) {
+      const emailCheck = validateEmail(contact.email);
+      if (!emailCheck.isValid) {
+        errors.email = emailCheck.error;
+        setEmailValid(false);
+      } else {
+        setEmailValid(true);
+      }
     }
 
     // 3. Flight validation with strict airport selection & conflict prevention
-    if (!flight.from?.trim() || !flight.fromIata) {
-      errors.from = 'Please select a recognized origin airport from the suggestions';
-    }
-    if (!flight.to?.trim() || !flight.toIata) {
-      errors.to = 'Please select a recognized destination airport from the suggestions';
-    } else if (
-      flight.fromIata &&
-      flight.toIata &&
-      flight.fromIata.toUpperCase() === flight.toIata.toUpperCase()
-    ) {
-      errors.to = 'Origin and destination airports cannot be the same';
-    }
+    if (tripType === 'Multi-City') {
+      const segs = flight.segments || [];
+      if (segs.length < 2) {
+        errors.submit = 'Multi-City requires at least 2 flight segments.';
+      }
+      segs.forEach((seg, sIdx) => {
+        if (!seg.from?.trim() || !seg.fromIata) errors[`seg_${sIdx}_from`] = 'Select origin airport';
+        if (!seg.to?.trim() || !seg.toIata) errors[`seg_${sIdx}_to`] = 'Select destination airport';
+        else if (seg.fromIata && seg.toIata && seg.fromIata.toUpperCase() === seg.toIata.toUpperCase()) {
+          errors[`seg_${sIdx}_to`] = 'Origin & destination cannot match';
+        }
+        if (!seg.departureDate) errors[`seg_${sIdx}_date`] = 'Departure date required';
+        else if (sIdx > 0 && segs[sIdx - 1].departureDate && seg.departureDate < segs[sIdx - 1].departureDate) {
+          errors[`seg_${sIdx}_date`] = 'Must not precede previous segment';
+        }
+      });
+    } else {
+      if (!flight.from?.trim() || !flight.fromIata) {
+        errors.from = 'Please select a recognized origin airport from the suggestions';
+      }
+      if (!flight.to?.trim() || !flight.toIata) {
+        errors.to = 'Please select a recognized destination airport from the suggestions';
+      } else if (
+        flight.fromIata &&
+        flight.toIata &&
+        flight.fromIata.toUpperCase() === flight.toIata.toUpperCase()
+      ) {
+        errors.to = 'Origin and destination airports cannot be the same';
+      }
 
-    if (!flight.departureDate) {
-      errors.departureDate = 'Departure date is required';
-    }
-    if (tripType === 'Return') {
-      if (!flight.returnDate) {
-        errors.returnDate = 'Return date is required for Return trip';
-      } else if (flight.departureDate && flight.returnDate < flight.departureDate) {
-        errors.returnDate = 'Return date cannot be earlier than departure date';
+      if (!flight.departureDate) {
+        errors.departureDate = 'Departure date is required';
+      }
+      if (tripType === 'Return') {
+        if (!flight.returnDate) {
+          errors.returnDate = 'Return date is required for Return trip';
+        } else if (flight.departureDate && flight.returnDate < flight.departureDate) {
+          errors.returnDate = 'Return date cannot be earlier than departure date';
+        }
       }
     }
 
@@ -239,9 +344,209 @@ export default function DummyTicketsPage() {
     return Object.keys(errors).length === 0;
   };
 
+  const openPaymentCheckout = async (order) => {
+    const orderIdRef = order._id || order.id || order.requestId;
+    const totalDue = order.pricingSnapshot?.totalAmount ?? order.totalAmount ?? totalPrice;
+    if (order.paymentStatus === 'NO_PAYMENT_REQUIRED' || order.paymentStatus === 'SUCCESS' || totalDue === 0) {
+      setSubmittedRequest(order);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    const paymentInit = await paymentService.createPaymentOrder({
+      resourceType: 'DUMMY_TICKET_REQUEST',
+      resourceId: orderIdRef,
+      paymentMethod: 'UPI',
+      paymentStage: 'FULL_ORDER'
+    });
+
+    if (paymentInit?.noPaymentRequired) {
+      setSubmittedRequest(order);
+      return;
+    }
+
+    if (paymentInit?.provider === 'MOCK' || String(paymentInit?.orderId || '').startsWith('order_mock_')) {
+      const verifyRes = await paymentService.verifyPayment({
+        orderId: paymentInit.orderId,
+        paymentId: `pay_mock_${Date.now()}`,
+        signature: `sig_mock_${Date.now()}`,
+        resourceType: 'DUMMY_TICKET_REQUEST',
+        resourceId: orderIdRef
+      });
+      setSubmittedRequest(verifyRes?.order ? { ...order, ...verifyRes.order } : order);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    const loaded = await paymentService.loadRazorpayScript();
+    if (!loaded || !window.Razorpay) {
+      throw new Error('Unable to load Razorpay Checkout. Click Submit / Retry Payment to retry.');
+    }
+
+    await new Promise((resolve, reject) => {
+      const rzp = new window.Razorpay({
+        key: paymentInit.keyId,
+        amount: paymentInit.amountPaise,
+        currency: paymentInit.currency || 'INR',
+        name: 'NimuFly',
+        description: `${selectedPackage?.title || 'Flight Reservation'} (${order.requestId})`,
+        order_id: paymentInit.orderId,
+        prefill: {
+          name: `${travellers[0]?.firstName || ''} ${travellers[0]?.lastName || ''}`.trim(),
+          email: contact.email.trim(),
+          contact: contact.phone.trim()
+        },
+        handler: async (response) => {
+          try {
+            const verifyRes = await paymentService.verifyPayment({
+              orderId: response.razorpay_order_id,
+              paymentId: response.razorpay_payment_id,
+              signature: response.razorpay_signature,
+              resourceType: 'DUMMY_TICKET_REQUEST',
+              resourceId: orderIdRef
+            });
+            setSubmittedRequest(verifyRes?.order ? { ...order, ...verifyRes.order } : { ...order, paymentStatus: 'SUCCESS' });
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+            resolve();
+          } catch (vErr) {
+            reject(vErr);
+          }
+        },
+        modal: {
+          ondismiss: () => reject(new Error('Payment cancelled before completion. Click Retry Payment to continue safely.'))
+        }
+      });
+      rzp.on('payment.failed', (resp) => {
+        reject(new Error(resp?.error?.description || 'Payment failed at gateway. Please retry.'));
+      });
+      rzp.open();
+    });
+  };
+
+  const finalizeBookingAndPay = async (verificationTokenOverride = '') => {
+    setIsSubmitting(true);
+    setPriceChangedNotice(null);
+    setFormErrors((prev) => {
+      const next = { ...prev };
+      delete next.submit;
+      return next;
+    });
+
+    try {
+      if (createdOrder) {
+        await openPaymentCheckout(createdOrder);
+        return;
+      }
+
+      const payload = {
+        serviceId: selectedPackage?._id,
+        serviceSlug: selectedPackage?.slug,
+        checkoutSessionId,
+        verificationToken: verificationTokenOverride || verifiedTokenState.token,
+        expectedTotalAmount: liveQuote ? liveQuote.totalAmount : totalPrice,
+        expectedPricingUpdatedAt: liveQuote?.pricingUpdatedAt || selectedPackage?.updatedAt || undefined,
+        tripType,
+        travellers,
+        contact,
+        flight: tripType === 'Multi-City'
+          ? { segments: flight.segments }
+          : {
+              from: flight.from,
+              fromIata: flight.fromIata,
+              to: flight.to,
+              toIata: flight.toIata,
+              departureDate: flight.departureDate,
+              returnDate: tripType === 'Return' ? flight.returnDate : ''
+            },
+        purpose,
+        message,
+        requiredDate,
+        deliveryMethod
+      };
+
+      const order = await dummyTicketService.submitRequest(payload);
+      setCreatedOrder(order);
+      await openPaymentCheckout(order);
+    } catch (err) {
+      const apiErrors = err?.errors || err?.response?.data?.errors;
+      if (err?.status === 409 && Array.isArray(apiErrors) && apiErrors[0]?.code === 'PRICE_CHANGED' && apiErrors[0]?.quote) {
+        setLiveQuote(apiErrors[0].quote);
+        setPriceChangedNotice(apiErrors[0].quote);
+        setFormErrors((prev) => ({ ...prev, submit: 'Package price was updated. Please review the new total and click Continue to Payment to confirm.' }));
+      } else {
+        const msg = err?.response?.data?.message || err?.message || 'Failed to complete flight reservation order.';
+        setFormErrors((prev) => ({ ...prev, submit: msg }));
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const fullPhoneTarget = contact.phone?.trim().startsWith('+')
+    ? contact.phone.trim()
+    : `${contact.dialCode || '+91'}${contact.phone?.trim() || ''}`;
+
+  const handleSendOtp = async () => {
+    setOtpError('');
+    setOtpLoading(true);
+    try {
+      await authService.sendVerificationOtp({
+        target: fullPhoneTarget,
+        type: 'PHONE',
+        purpose: 'CHECKOUT_OTP',
+        checkoutSessionId,
+        serviceType: 'DUMMY_TICKET'
+      });
+      setOtpSent(true);
+      setOtpCooldown(60);
+    } catch (err) {
+      setOtpError(err?.message || 'Failed to send verification code.');
+    } finally {
+      setOtpLoading(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e) => {
+    e?.preventDefault();
+    setOtpError('');
+    if (!/^\d{6}$/.test(otpCode.trim())) {
+      setOtpError('Please enter the 6-digit verification code.');
+      return;
+    }
+    setOtpLoading(true);
+    try {
+      const leadName = `${travellers[0]?.firstName || ''} ${travellers[0]?.lastName || ''}`.trim();
+      const verifyRes = await authService.verifyOtp({
+        target: fullPhoneTarget,
+        type: 'PHONE',
+        code: otpCode.trim(),
+        purpose: 'CHECKOUT_OTP',
+        checkoutSessionId,
+        serviceType: 'DUMMY_TICKET',
+        applicantName: leadName,
+        contactName: leadName,
+        applicantEmail: contact.email.trim()
+      });
+      const token = verifyRes?.verificationToken;
+      if (!token) throw new Error('Verification proof was not returned.');
+      setVerifiedTokenState({ phone: fullPhoneTarget, token });
+      setOtpModalOpen(false);
+      await refreshUser?.();
+      await finalizeBookingAndPay(token);
+    } catch (err) {
+      setOtpError(err?.message || 'Invalid or expired verification code.');
+    } finally {
+      setOtpLoading(false);
+    }
+  };
+
   // Handle form submission
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (quoteError || !liveQuote) {
+      setFormErrors((prev) => ({ ...prev, submit: quoteError || 'Package pricing is not configured yet.' }));
+      return;
+    }
     if (!validateForm()) {
       const firstErrorEl = document.querySelector('.border-red-500');
       if (firstErrorEl) {
@@ -250,36 +555,20 @@ export default function DummyTicketsPage() {
       return;
     }
 
-    setIsSubmitting(true);
-    try {
-      const pricePerPerson = 499;
-      const payload = {
-        serviceTitle: 'Verified Flight Reservation',
-        tripType,
-        travellers,
-        contact,
-        flight,
-        purpose,
-        message,
-        requiredDate,
-        deliveryMethod,
-        price: pricePerPerson * travellers.length
-      };
+    if (createdOrder || (verifiedTokenState.token && verifiedTokenState.phone === fullPhoneTarget)) {
+      await finalizeBookingAndPay(verifiedTokenState.token);
+      return;
+    }
 
-      const result = await dummyTicketService.submitRequest(payload);
-      setSubmittedRequest(result);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    } catch (err) {
-      console.error('Failed to submit dummy ticket request:', err);
-      const msg = err?.response?.data?.message || err?.message || 'Failed to submit request. Please try again.';
-      setFormErrors((prev) => ({ ...prev, submit: msg }));
-    } finally {
-      setIsSubmitting(false);
+    setOtpModalOpen(true);
+    setOtpCode('');
+    setOtpError('');
+    if (!otpSent && otpCooldown === 0) {
+      handleSendOtp();
     }
   };
 
-  const pricePerPerson = 499;
-  const totalPrice = pricePerPerson * travellers.length;
+  const totalPrice = liveQuote ? Number(liveQuote.totalAmount || 0) : null;
 
   // ----------------------------------------------------
   // SUCCESS CONFIRMATION VIEW
@@ -324,29 +613,45 @@ export default function DummyTicketsPage() {
               <span className="font-bold text-[#2563EB]">{deliveryMethod}</span>
             </div>
             <div className="flex justify-between pt-1">
-              <span className="text-slate-500 font-medium">Total Amount</span>
-              <span className="font-bold text-[#082B61]">₹{totalPrice}</span>
+              <span className="text-slate-500 font-medium">Total Paid</span>
+              <span className="font-bold text-[#082B61]">
+                ₹{Number(submittedRequest.pricingSnapshot?.totalAmount ?? submittedRequest.totalAmount ?? totalPrice ?? 0).toLocaleString('en-IN')}
+              </span>
             </div>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-3 justify-center">
+            <Link
+              to="/account"
+              className="px-6 py-3 rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white font-bold text-xs sm:text-sm transition shadow-sm"
+            >
+              Track Order in My Account
+            </Link>
             <button
               onClick={() => {
                 setSubmittedRequest(null);
-                setFlight({ from: '', to: '', departureDate: '', returnDate: '' });
+                setCreatedOrder(null);
+                setVerifiedTokenState({ phone: '', token: '' });
+                setCheckoutSessionId(`chk_flt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+                setFlight({
+                  from: '',
+                  fromIata: '',
+                  to: '',
+                  toIata: '',
+                  departureDate: '',
+                  returnDate: '',
+                  segments: [
+                    { from: '', fromIata: '', to: '', toIata: '', departureDate: '' },
+                    { from: '', fromIata: '', to: '', toIata: '', departureDate: '' }
+                  ]
+                });
                 setMessage('');
                 setRequiredDate('');
               }}
-              className="px-6 py-3 rounded-xl bg-[#082B61] hover:bg-[#061e44] text-white font-bold text-xs sm:text-sm transition shadow-sm"
+              className="px-6 py-3 rounded-xl bg-[#082B61] hover:bg-[#061e44] text-white font-bold text-xs sm:text-sm transition shadow-sm cursor-pointer"
             >
               Book Another Ticket
             </button>
-            <Link
-              to="/"
-              className="px-6 py-3 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 font-bold text-xs sm:text-sm transition"
-            >
-              Back to Home
-            </Link>
           </div>
         </div>
       </div>
@@ -357,8 +662,62 @@ export default function DummyTicketsPage() {
   // MAIN FORM VIEW
   // ----------------------------------------------------
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] py-8 sm:py-12 px-4 sm:px-6">
-      <div className="max-w-2xl mx-auto space-y-10 sm:space-y-12">
+    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] pt-8 pb-24 sm:py-12 sm:pb-24 px-4 sm:px-6">
+      <div className="max-w-2xl mx-auto space-y-8 sm:space-y-10">
+
+        {/* Page Intro Header & Live Package Pricing Card */}
+        <div className="text-center space-y-3">
+          <span className="inline-block text-[11px] font-black uppercase tracking-[0.2em] text-[#2563EB]">
+            Travel Itinerary Service
+          </span>
+          <h1 className="text-3xl sm:text-4xl font-black text-[#082B61] tracking-tight">
+            Flight Reservation &amp; Dummy Tickets
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-600 font-medium max-w-xl mx-auto leading-relaxed">
+            Book a verifiable flight reservation itinerary for visa submissions, onward travel proof, or immigration verification.
+          </p>
+
+          {!packagesLoading && packages.length > 0 && (
+            <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
+              {packages.map((pkg) => {
+                const isSelected = (selectedPackage?._id || selectedPackage?.slug) === (pkg._id || pkg.slug);
+                return (
+                  <button
+                    key={pkg._id || pkg.slug}
+                    type="button"
+                    onClick={() => setSelectedPackage(pkg)}
+                    className={`px-4 py-2 rounded-2xl border text-xs font-bold transition-all cursor-pointer flex items-center gap-2 ${
+                      isSelected
+                        ? 'bg-[#082B61] text-white border-[#082B61] shadow-sm'
+                        : 'bg-white text-[#082B61] border-slate-200 hover:border-[#2563EB]/50'
+                    }`}
+                  >
+                    <span>{pkg.title}</span>
+                    {pkg.price !== undefined && (
+                      <span className={isSelected ? 'text-blue-200' : 'text-[#2563EB]'}>
+                        ₹{Number(pkg.price || 0).toLocaleString('en-IN')}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {selectedPackage && (
+            <div className="inline-flex flex-wrap items-center justify-center gap-3 px-4 py-2 rounded-2xl bg-white border border-slate-200/80 text-xs text-slate-600 shadow-2xs">
+              <span className="font-bold text-[#082B61]">{selectedPackage.title}</span>
+              <span>•</span>
+              <span>Estimated delivery: <strong className="text-[#082B61]">{selectedPackage.deliveryTime || '10–30 Minutes'}</strong></span>
+              {liveQuote && (
+                <>
+                  <span>•</span>
+                  <span>Current quote: <strong className="text-[#2563EB]">₹{Number(liveQuote.totalAmount || 0).toLocaleString('en-IN')}</strong></span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
 
         {/* Global Error Banner */}
         {formErrors.submit && (
@@ -648,32 +1007,165 @@ export default function DummyTicketsPage() {
               Ticket Details
             </h2>
 
-            {/* Trip Type Selector (One Way and Return only - Multi Trip removed) */}
-            <div className="flex items-center justify-center gap-3 mb-8">
-              <button
-                type="button"
-                onClick={() => setTripType('One Way')}
-                className={`px-6 py-2.5 rounded-lg text-sm font-bold transition ${
-                  tripType === 'One Way'
-                    ? 'bg-[#082B61] text-white shadow-sm'
-                    : 'bg-[#E2E8F0]/70 text-slate-700 hover:bg-[#E2E8F0]'
-                }`}
-              >
-                One Way
-              </button>
-              <button
-                type="button"
-                onClick={() => setTripType('Return')}
-                className={`px-6 py-2.5 rounded-lg text-sm font-bold transition ${
-                  tripType === 'Return'
-                    ? 'bg-[#082B61] text-white shadow-sm'
-                    : 'bg-[#E2E8F0]/70 text-slate-700 hover:bg-[#E2E8F0]'
-                }`}
-              >
-                Return
-              </button>
+            {/* Package Selection Banner (Database Driven) */}
+            {!packagesLoading && packages.length > 0 && (
+              <div className="mb-8 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {packages.map((pkg) => {
+                    const isSelected = selectedPackage?._id === pkg._id;
+                    return (
+                      <button
+                        key={pkg._id || pkg.slug}
+                        type="button"
+                        onClick={() => {
+                          setSelectedPackage(pkg);
+                          if (Array.isArray(pkg.supportedItineraryTypes) && pkg.supportedItineraryTypes.length > 0 && !pkg.supportedItineraryTypes.includes(tripType)) {
+                            setTripType(pkg.supportedItineraryTypes[0]);
+                          }
+                        }}
+                        className={`text-left p-4 rounded-2xl border-2 transition cursor-pointer ${
+                          isSelected
+                            ? 'border-[#082B61] bg-blue-50/40'
+                            : 'border-slate-200 bg-white hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-sm font-extrabold text-[#082B61]">{pkg.title}</span>
+                          <span className="text-sm font-black text-[#2563EB] shrink-0">
+                            ₹{Number(pkg.price || 0).toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          {pkg.pricingUnit === 'PER_PASSENGER'
+                            ? 'Per passenger'
+                            : pkg.pricingUnit === 'PER_BOOKING'
+                            ? 'Per booking'
+                            : 'Pricing unit pending admin configuration'} • {pkg.deliveryTime || 'Standard Delivery'}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Trip Type Selector */}
+            <div className="flex items-center justify-center gap-3 mb-8 flex-wrap">
+              {['One Way', 'Return', 'Multi-City'].map((tType) => {
+                const supported = !selectedPackage?.supportedItineraryTypes?.length || selectedPackage.supportedItineraryTypes.includes(tType);
+                if (!supported) return null;
+                return (
+                  <button
+                    key={tType}
+                    type="button"
+                    onClick={() => setTripType(tType)}
+                    className={`px-6 py-2.5 rounded-lg text-sm font-bold transition cursor-pointer ${
+                      tripType === tType
+                        ? 'bg-[#082B61] text-white shadow-sm'
+                        : 'bg-[#E2E8F0]/70 text-slate-700 hover:bg-[#E2E8F0]'
+                    }`}
+                  >
+                    {tType}
+                  </button>
+                );
+              })}
             </div>
 
+            {tripType === 'Multi-City' ? (
+              <div className="space-y-5">
+                {flight.segments.map((seg, sIdx) => (
+                  <div key={sIdx} className="p-4 rounded-2xl bg-white border border-slate-200 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-sm font-bold text-[#082B61]">Flight Segment {sIdx + 1}</h4>
+                      {flight.segments.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() => setFlight((prev) => ({ ...prev, segments: prev.segments.filter((_, idx) => idx !== sIdx) }))}
+                          className="text-xs font-semibold text-red-600 hover:underline cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <AirportAutocomplete
+                        id={`seg-${sIdx}-from`}
+                        label="Origin Airport"
+                        value={seg.from}
+                        selectedIata={seg.fromIata}
+                        disabledIata={seg.toIata}
+                        error={formErrors[`seg_${sIdx}_from`]}
+                        placeholder="Origin airport..."
+                        onChange={(selected) => {
+                          setFlight((prev) => ({
+                            ...prev,
+                            segments: prev.segments.map((s, idx) => idx === sIdx ? { ...s, from: selected.label, fromIata: selected.iata } : s)
+                          }));
+                        }}
+                        onClear={() => {
+                          setFlight((prev) => ({
+                            ...prev,
+                            segments: prev.segments.map((s, idx) => idx === sIdx ? { ...s, from: '', fromIata: '' } : s)
+                          }));
+                        }}
+                      />
+                      <AirportAutocomplete
+                        id={`seg-${sIdx}-to`}
+                        label="Destination Airport"
+                        value={seg.to}
+                        selectedIata={seg.toIata}
+                        disabledIata={seg.fromIata}
+                        error={formErrors[`seg_${sIdx}_to`]}
+                        placeholder="Destination airport..."
+                        onChange={(selected) => {
+                          setFlight((prev) => ({
+                            ...prev,
+                            segments: prev.segments.map((s, idx) => idx === sIdx ? { ...s, to: selected.label, toIata: selected.iata } : s)
+                          }));
+                        }}
+                        onClear={() => {
+                          setFlight((prev) => ({
+                            ...prev,
+                            segments: prev.segments.map((s, idx) => idx === sIdx ? { ...s, to: '', toIata: '' } : s)
+                          }));
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-[#082B61] mb-1">Departure Date</label>
+                      <input
+                        type="date"
+                        min={new Date().toISOString().split('T')[0]}
+                        value={seg.departureDate}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setFlight((prev) => ({
+                            ...prev,
+                            segments: prev.segments.map((s, idx) => idx === sIdx ? { ...s, departureDate: val } : s)
+                          }));
+                        }}
+                        className="w-full bg-[#E2E8F0]/50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-[#082B61]"
+                      />
+                      {formErrors[`seg_${sIdx}_date`] && (
+                        <p className="text-[11px] text-red-600 mt-1 font-medium">{formErrors[`seg_${sIdx}_date`]}</p>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {flight.segments.length < (Number(selectedPackage?.maxSegments) || 6) && (
+                  <button
+                    type="button"
+                    onClick={() => setFlight((prev) => ({
+                      ...prev,
+                      segments: [...prev.segments, { from: '', fromIata: '', to: '', toIata: '', departureDate: '' }]
+                    }))}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-[#2563EB] hover:underline cursor-pointer"
+                  >
+                    <Plus size={14} /> Add Another Flight Segment
+                  </button>
+                )}
+              </div>
+            ) : (
             <div className="space-y-4">
               <h3 className="text-base sm:text-lg font-bold text-[#082B61]">
                 Flight 1
@@ -799,6 +1291,7 @@ export default function DummyTicketsPage() {
                 )}
               </div>
             </div>
+            )}
           </div>
 
           {/* ==================================================== */}
@@ -923,41 +1416,61 @@ export default function DummyTicketsPage() {
           </div>
 
           {/* ==================================================== */}
-          {/* SUBMIT BUTTON & PRICE */}
+          {/* SUBMIT BUTTON & DYNAMIC QUOTE PRICE */}
           {/* ==================================================== */}
           {(() => {
+            const hasFlightReady = tripType === 'Multi-City'
+              ? flight.segments.every((s) => s.from?.trim() && s.fromIata && s.to?.trim() && s.toIata && s.departureDate)
+              : Boolean(flight.from?.trim() && flight.fromIata && flight.to?.trim() && flight.toIata && flight.departureDate);
             const isFormComplete =
+              Boolean(liveQuote) &&
+              !quoteError &&
               travellers.length > 0 &&
               travellers.every((t) => t.firstName?.trim() && t.lastName?.trim()) &&
               contact.phone?.trim() &&
-              contact.email?.trim() &&
-              flight.from?.trim() &&
-              flight.fromIata &&
-              flight.to?.trim() &&
-              flight.toIata &&
-              flight.departureDate &&
-              Object.keys(formErrors).length === 0;
+              hasFlightReady;
 
             return (
               <div className="pt-6 border-t border-slate-200">
+                {quoteError && (
+                  <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold">
+                    {quoteError}
+                  </div>
+                )}
+                {priceChangedNotice && (
+                  <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold">
+                    Updated price: ₹{Number(priceChangedNotice.totalAmount || 0).toLocaleString('en-IN')}. Confirm below to continue payment.
+                  </div>
+                )}
                 <div className="flex items-center justify-between text-sm sm:text-base font-bold text-[#082B61] mb-4 px-1">
-                  <span>Total Price ({travellers.length} Traveller{travellers.length > 1 ? 's' : ''})</span>
-                  <span className="text-xl font-black text-[#2563EB]">₹{totalPrice}</span>
+                  <span>
+                    Total Price ({travellers.length} Traveller{travellers.length > 1 ? 's' : ''}
+                    {liveQuote?.pricingUnit === 'PER_BOOKING' ? ' • Flat Booking Rate' : liveQuote?.pricingUnit === 'PER_PASSENGER' ? ' • Per Passenger' : ''})
+                  </span>
+                  <span className="text-xl font-black text-[#2563EB]">
+                    {totalPrice !== null ? `₹${totalPrice.toLocaleString('en-IN')}` : '—'}
+                  </span>
                 </div>
 
                 <button
                   type="submit"
                   disabled={isSubmitting || !isFormComplete}
-                  className="w-full py-4 px-6 rounded-xl bg-[#082B61] hover:bg-[#061e44] text-white font-extrabold text-base tracking-wide transition shadow-md disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                  className="w-full py-4 px-6 rounded-xl bg-[#082B61] hover:bg-[#061e44] text-white font-extrabold text-base tracking-wide transition shadow-md disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {isSubmitting ? (
                     <>
                       <Loader2 size={20} className="animate-spin" />
-                      <span>Submitting Request...</span>
+                      <span>Processing Checkout...</span>
                     </>
                   ) : (
                     <>
-                      <span>Submit Flight Reservation Request</span>
+                      <span>
+                        {createdOrder
+                          ? `Retry Payment (₹${(totalPrice ?? 0).toLocaleString('en-IN')})`
+                          : totalPrice === 0
+                          ? 'Verify & Submit Order'
+                          : `Continue to Payment (₹${(totalPrice ?? 0).toLocaleString('en-IN')})`}
+                      </span>
                       <ArrowRight size={18} />
                     </>
                   )}
@@ -968,6 +1481,69 @@ export default function DummyTicketsPage() {
 
         </form>
       </div>
+
+      {/* Mobile OTP Verification Modal */}
+      {otpModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs px-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-xl border border-slate-200 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-extrabold text-[#082B61]">Verify Your Mobile Number</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Enter the 6-digit verification code sent to <strong className="text-[#082B61]">{fullPhoneTarget}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOtpModalOpen(false)}
+                className="text-xs font-bold text-slate-400 hover:text-slate-700 px-2 py-1"
+              >
+                Close
+              </button>
+            </div>
+
+            {otpError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                {otpError}
+              </div>
+            )}
+
+            <form onSubmit={handleVerifyOtp} className="space-y-4">
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={otpCode}
+                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="Enter 6-digit OTP"
+                className="w-full px-4 py-3 rounded-xl border border-slate-300 text-center text-lg tracking-[0.4em] font-mono font-bold text-[#082B61] focus:outline-none focus:border-[#2563EB]"
+              />
+
+              <p className="text-[11px] text-slate-500 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200/70">
+                Your verified mobile number will be used to securely access your NimuFly account and manage your applications. If you don't have an account, we'll create one automatically.
+              </p>
+
+              <div className="flex items-center justify-between text-xs">
+                <button
+                  type="button"
+                  disabled={otpLoading || otpCooldown > 0}
+                  onClick={handleSendOtp}
+                  className="font-bold text-[#2563EB] hover:underline disabled:text-slate-400 cursor-pointer"
+                >
+                  {otpCooldown > 0 ? `Resend in ${otpCooldown}s` : (otpSent ? 'Resend OTP' : 'Send OTP')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={otpLoading || otpCode.length !== 6}
+                  className="px-6 py-2.5 rounded-full bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold transition disabled:opacity-50 cursor-pointer"
+                >
+                  {otpLoading ? 'Verifying...' : 'Verify & Proceed'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -70,6 +70,7 @@ export default function AdminVisasPage() {
   const [countries, setCountries] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
+  const [actionFeedback, setActionFeedback] = useState(null);
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
@@ -150,8 +151,8 @@ export default function AdminVisasPage() {
     setLoadError(null);
     try {
       const [visasList, countriesList] = await Promise.all([
-        visaService.getAllVisas(),
-        countryService.getAllCountries()
+        visaService.getAllVisas({ authContext: 'admin' }),
+        countryService.getAllCountries({ authContext: 'admin' })
       ]);
       setVisas(Array.isArray(visasList) ? visasList : []);
       setCountries(Array.isArray(countriesList) ? countriesList : []);
@@ -196,9 +197,10 @@ export default function AdminVisasPage() {
     if (!file) return;
     const allowed = ['image/jpeg', 'image/png', 'image/webp'];
     if (!allowed.includes(file.type)) {
-      alert('Please upload a JPG, PNG, or WEBP image.');
+      setActionFeedback({ type: 'error', message: 'Please upload a JPG, PNG, or WEBP image.' });
       return;
     }
+    setActionFeedback(null);
     setIsUploadingImage(true);
     try {
       const result = await adminService.uploadImage(file);
@@ -207,7 +209,7 @@ export default function AdminVisasPage() {
       }
     } catch (err) {
       console.error('Failed to upload image:', err);
-      alert(err.message || 'Image upload failed. Please try again.');
+      setActionFeedback({ type: 'error', message: err.message || 'Image upload failed. Please try again.' });
     } finally {
       setIsUploadingImage(false);
     }
@@ -273,7 +275,7 @@ export default function AdminVisasPage() {
         requiredDocuments: editFormData.requiredDocuments
       };
 
-      const updated = await visaService.updateVisa(id, payload);
+      const updated = await visaService.updateVisa(id, payload, { authContext: 'admin' });
       setVisas((prev) => prev.map((v) => ((v._id || v.id) === id ? updated : v)));
       setSaveEditSuccess(true);
       setTimeout(() => {
@@ -320,7 +322,7 @@ export default function AdminVisasPage() {
         requiredDocuments: addFormData.requiredDocuments
       };
 
-      const created = await visaService.createVisa(payload);
+      const created = await visaService.createVisa(payload, { authContext: 'admin' });
       setVisas((prev) => [created, ...prev]);
       setIsAddModalOpen(false);
     } catch (err) {
@@ -334,24 +336,26 @@ export default function AdminVisasPage() {
   // Quick Toggle Active/Inactive
   const handleToggleStatus = async (visa) => {
     const id = visa._id || visa.id;
+    setActionFeedback(null);
     try {
       const nextStatus = visa.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
-      const updated = await visaService.updateVisa(id, { status: nextStatus });
+      const updated = await visaService.updateVisa(id, { status: nextStatus }, { authContext: 'admin' });
       setVisas((prev) => prev.map((v) => ((v._id || v.id) === id ? updated : v)));
     } catch (err) {
-      alert(err.message || 'Failed to toggle status');
+      setActionFeedback({ type: 'error', message: err.message || 'Failed to toggle status' });
     }
   };
 
   // Quick Toggle Popularity ON / OFF (Requirement 5)
   const handleTogglePopular = async (visa) => {
     const id = visa._id || visa.id;
+    setActionFeedback(null);
     try {
       const nextPopular = !visa.isPopular;
-      const updated = await visaService.updateVisa(id, { isPopular: nextPopular });
+      const updated = await visaService.updateVisa(id, { isPopular: nextPopular }, { authContext: 'admin' });
       setVisas((prev) => prev.map((v) => ((v._id || v.id) === id ? updated : v)));
     } catch (err) {
-      alert(err.message || 'Failed to toggle popularity');
+      setActionFeedback({ type: 'error', message: err.message || 'Failed to toggle popularity' });
     }
   };
 
@@ -362,7 +366,7 @@ export default function AdminVisasPage() {
     setDeleteError(null);
     try {
       const id = deleteTargetVisa._id || deleteTargetVisa.id;
-      await visaService.deleteVisa(id);
+      await visaService.deleteVisa(id, { authContext: 'admin' });
       setVisas((prev) => prev.filter((v) => (v._id || v.id) !== id));
       setDeleteTargetVisa(null);
     } catch (err) {
@@ -399,6 +403,29 @@ export default function AdminVisasPage() {
       </div>
 
       {/* Search & Filter Bar */}
+      {(actionFeedback || loadError) && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs sm:text-sm font-semibold flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle size={16} className="flex-shrink-0 text-rose-600" />
+            <span>{actionFeedback?.message || loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setActionFeedback(null);
+              setLoadError(null);
+            }}
+            aria-label="Dismiss error message"
+            className="text-rose-500 hover:text-rose-800 cursor-pointer"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs">
         <div className="relative flex-1 max-w-md">
           <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -550,8 +577,8 @@ export default function AdminVisasPage() {
                       <span className="font-bold text-[#082B61]">₹{visa.serviceFee || 0}</span>
                     </div>
                     <div>
-                      <span className="text-[10px] font-semibold text-slate-400 block">Stay / Process</span>
-                      <span className="font-bold text-[#2563EB] truncate block">{visa.stayPeriod || '30D'}</span>
+                      <span className="text-[10px] font-semibold text-slate-400 block">Total Cost</span>
+                      <span className="font-bold text-[#2563EB] truncate block">₹{totalFee.toLocaleString('en-IN')}</span>
                     </div>
                   </div>
 

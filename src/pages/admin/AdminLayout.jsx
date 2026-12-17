@@ -16,7 +16,15 @@ import {
   Menu,
   X
 } from 'lucide-react';
-import { tokenStore, apiClient } from '../../services/apiClient';
+import {
+  adminTokenStore,
+  customerTokenStore,
+  apiClient,
+  AUTH_CONTEXTS,
+  hasAdminSessionFlag,
+  setAdminSessionFlag,
+  restoreAdminSessionToken
+} from '../../services/apiClient';
 
 export default function AdminLayout() {
   const location = useLocation();
@@ -27,25 +35,76 @@ export default function AdminLayout() {
   const isVisasActive = location.pathname.includes('/admin/visas');
   const isDocumentationActive = location.pathname.includes('/admin/documentation');
   const isDummyTicketsActive = location.pathname.includes('/admin/dummy-tickets');
+  const isHotelActive = location.pathname.includes('/admin/hotel');
+  const isSupportActive = location.pathname.includes('/admin/support');
 
-  // Admin authentication and RBAC state
-  const [token, setToken] = useState(() => tokenStore.getToken());
-  const [user, setUser] = useState(() => tokenStore.getUser());
+  // Admin authentication and RBAC state (Strictly in-memory access token + HttpOnly cookie refresh)
+  const [token, setToken] = useState(() => adminTokenStore.getToken());
+  const [user, setUser] = useState(() => adminTokenStore.getUser());
+  const [isRestoringAdmin, setIsRestoringAdmin] = useState(() => !adminTokenStore.getToken() && hasAdminSessionFlag());
+  const customerUser = !token && customerTokenStore.getToken() ? customerTokenStore.getUser() : null;
   const isAdmin = Boolean(token && user && (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'));
-  const [showLoginModal, setShowLoginModal] = useState(!tokenStore.getToken());
+  const [showLoginModal, setShowLoginModal] = useState(() => !adminTokenStore.getToken() && !hasAdminSessionFlag());
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    const restoreAdminSession = async () => {
+      if (adminTokenStore.getToken() || !hasAdminSessionFlag()) {
+        if (active) setIsRestoringAdmin(false);
+        return;
+      }
+      try {
+        const freshToken = await restoreAdminSessionToken();
+        const freshUser = adminTokenStore.getUser();
+        if (!active) return;
+        if (freshToken && freshUser && (freshUser.role === 'ADMIN' || freshUser.role === 'SUPER_ADMIN')) {
+          setToken(freshToken);
+          setUser(freshUser);
+          setShowLoginModal(false);
+        } else {
+          adminTokenStore.clearAuth();
+          setAdminSessionFlag(false);
+          setShowLoginModal(true);
+        }
+      } catch {
+        if (!active) return;
+        adminTokenStore.clearAuth();
+        setAdminSessionFlag(false);
+        setShowLoginModal(true);
+      } finally {
+        if (active) setIsRestoringAdmin(false);
+      }
+    };
+    restoreAdminSession();
+
+    const handleAdminExpired = () => {
+      adminTokenStore.clearAuth();
+      setAdminSessionFlag(false);
+      setToken(null);
+      setUser(null);
+      setLoginError('Your admin session has expired. Please sign in again.');
+      setShowLoginModal(true);
+    };
+    window.addEventListener('admin:auth:expired', handleAdminExpired);
+    return () => {
+      active = false;
+      window.removeEventListener('admin:auth:expired', handleAdminExpired);
+    };
+  }, []);
 
   const handleAdminLogin = async (e) => {
     e.preventDefault();
     setLoginLoading(true);
     setLoginError('');
     try {
-      const res = await apiClient('/auth/login', {
+      const res = await apiClient('/auth/admin/login', {
         method: 'POST',
-        body: { email: email.trim(), password }
+        body: { email: email.trim(), password },
+        authContext: AUTH_CONTEXTS.NONE
       });
       const receivedToken = res?.data?.tokens?.accessToken || res?.tokens?.accessToken;
       const loggedUser = res?.data?.user || res?.user;
@@ -58,16 +117,17 @@ export default function AdminLayout() {
         throw new Error('Access denied: This account does not possess administrator privileges.');
       }
 
-      tokenStore.setAuth({
+      adminTokenStore.setAuth({
         accessToken: receivedToken,
-        refreshToken: res?.data?.tokens?.refreshToken || res?.tokens?.refreshToken,
         user: loggedUser
       });
+      setAdminSessionFlag(true);
 
       setToken(receivedToken);
       setUser(loggedUser);
+      setEmail('');
+      setPassword('');
       setShowLoginModal(false);
-      window.location.reload();
     } catch (err) {
       console.error('Admin login error:', err);
       setLoginError(err.message || 'Invalid admin credentials');
@@ -76,18 +136,37 @@ export default function AdminLayout() {
     }
   };
 
-  const handleAdminLogout = () => {
-    tokenStore.clearToken();
-    setToken(null);
-    setUser(null);
-    setShowLoginModal(true);
+  const handleAdminLogout = async () => {
+    const activeToken = adminTokenStore.getToken();
+    try {
+      if (activeToken || hasAdminSessionFlag()) {
+        await apiClient('/auth/admin/logout', {
+          method: 'POST',
+          body: {},
+          authContext: AUTH_CONTEXTS.ADMIN
+        });
+      }
+    } catch (err) {
+      console.warn('Admin logout notification notice:', err);
+    } finally {
+      adminTokenStore.clearAuth();
+      setAdminSessionFlag(false);
+      setToken(null);
+      setUser(null);
+      setEmail('');
+      setPassword('');
+      setLoginError('');
+      setShowLoginModal(true);
+    }
   };
 
   const navLinks = [
     { name: 'Applications', path: '/admin/applications', active: isApplicationsActive, icon: FileText },
     { name: 'Visas', path: '/admin/visas', active: isVisasActive, icon: Globe },
     { name: 'Documentation', path: '/admin/documentation', active: isDocumentationActive, icon: Layers },
-    { name: 'Dummy Tickets', path: '/admin/dummy-tickets', active: isDummyTicketsActive, icon: Plane }
+    { name: 'Dummy Tickets', path: '/admin/dummy-tickets', active: isDummyTicketsActive, icon: Plane },
+    { name: 'Hotels', path: '/admin/hotel', active: isHotelActive, icon: MapPin },
+    { name: 'Support', path: '/admin/support', active: isSupportActive, icon: AlertCircle }
   ];
 
   return (
@@ -108,14 +187,14 @@ export default function AdminLayout() {
             </Link>
 
             {/* Desktop Navigation Links */}
-            <nav className="hidden md:flex items-center gap-1 border-l border-slate-200/80 pl-4 sm:pl-6 text-xs font-semibold">
+            <nav className="hidden xl:flex items-center gap-1 border-l border-slate-200/80 pl-6 text-xs font-semibold">
               {navLinks.map((item) => {
                 const Icon = item.icon;
                 return (
                   <Link
                     key={item.path}
                     to={item.path}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all duration-150 whitespace-nowrap ${
+                    className={`flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 rounded-lg transition-all duration-150 whitespace-nowrap ${
                       item.active
                         ? 'bg-blue-50/90 text-[#2563EB] font-bold shadow-2xs'
                         : 'text-slate-600 hover:text-[#082B61] hover:bg-slate-50'
@@ -174,11 +253,13 @@ export default function AdminLayout() {
               )}
             </div>
 
-            {/* Mobile Menu Toggle Button */}
+            {/* Mobile / Tablet Menu Toggle Button */}
             <button
               type="button"
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="md:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+              aria-label={mobileMenuOpen ? 'Close admin navigation' : 'Open admin navigation'}
+              aria-expanded={mobileMenuOpen}
+              className="xl:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
             >
               {mobileMenuOpen ? <X size={20} /> : <Menu size={20} />}
             </button>
@@ -186,9 +267,9 @@ export default function AdminLayout() {
 
         </div>
 
-        {/* Mobile Navigation Drawer */}
+        {/* Mobile / Tablet Navigation Drawer */}
         {mobileMenuOpen && (
-          <div className="md:hidden border-t border-slate-100 bg-white px-4 py-3 space-y-1">
+          <div className="xl:hidden border-t border-slate-100 bg-white px-4 py-3 space-y-1">
             {navLinks.map((item) => {
               const Icon = item.icon;
               return (
@@ -224,7 +305,39 @@ export default function AdminLayout() {
 
       {/* 2. MAIN ADMIN CONTENT */}
       <main className="flex-grow max-w-[1400px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
-        {!token ? (
+        {isRestoringAdmin ? (
+          <div className="flex flex-col items-center justify-center py-24 text-center">
+            <Loader2 size={28} className="animate-spin text-[#2563EB] mb-3" />
+            <p className="text-xs font-semibold text-slate-500">Verifying secure administrator session...</p>
+          </div>
+        ) : !token && customerUser && customerUser.role === 'CUSTOMER' ? (
+          <div className="flex flex-col items-center justify-center py-20 text-center">
+            <div className="w-14 h-14 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-center text-red-600 mb-4 shadow-2xs">
+              <AlertCircle size={24} />
+            </div>
+            <h2 className="text-xl font-black text-red-950 mb-1.5">Access Denied: Customer Account Detected</h2>
+            <p className="text-xs sm:text-sm text-slate-600 max-w-md mb-2 font-medium">
+              You are currently authenticated as a standard customer (<span className="font-semibold text-slate-900">{customerUser?.email || 'Customer'}</span>).
+            </p>
+            <p className="text-xs text-slate-400 max-w-md mb-5">
+              Administrative and immigration operator privileges are strictly required to view this console.
+            </p>
+            <div className="flex items-center gap-3">
+              <Link
+                to="/account"
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-all"
+              >
+                Go to Customer Dashboard
+              </Link>
+              <button
+                onClick={() => setShowLoginModal(true)}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-xl transition-all shadow-sm cursor-pointer"
+              >
+                Sign In with Admin Account
+              </button>
+            </div>
+          </div>
+        ) : !token ? (
           <div className="flex flex-col items-center justify-center py-20 text-center">
             <div className="w-14 h-14 rounded-2xl bg-blue-50 border border-blue-200/80 flex items-center justify-center text-[#2563EB] mb-4 shadow-2xs">
               <KeyRound size={24} />
@@ -245,27 +358,16 @@ export default function AdminLayout() {
             <div className="w-14 h-14 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-center text-red-600 mb-4 shadow-2xs">
               <AlertCircle size={24} />
             </div>
-            <h2 className="text-xl font-black text-red-950 mb-1.5">Access Denied: Customer Account Detected</h2>
-            <p className="text-xs sm:text-sm text-slate-600 max-w-md mb-2 font-medium">
-              You are currently authenticated as a standard customer (<span className="font-semibold text-slate-900">{user?.email || 'Customer'}</span>).
-            </p>
-            <p className="text-xs text-slate-400 max-w-md mb-5">
+            <h2 className="text-xl font-black text-red-950 mb-1.5">Access Denied: Insufficient Privileges</h2>
+            <p className="text-xs sm:text-sm text-slate-600 max-w-md mb-5 font-medium">
               Administrative and immigration operator privileges are strictly required to view this console.
             </p>
-            <div className="flex items-center gap-3">
-              <Link
-                to="/account"
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-all"
-              >
-                Go to Customer Dashboard
-              </Link>
-              <button
-                onClick={handleAdminLogout}
-                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-xl transition-all shadow-sm cursor-pointer"
-              >
-                Sign In with Admin Account
-              </button>
-            </div>
+            <button
+              onClick={handleAdminLogout}
+              className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-xl transition-all shadow-sm cursor-pointer"
+            >
+              Sign In with Admin Account
+            </button>
           </div>
         ) : (
           <Outlet />
@@ -316,7 +418,7 @@ export default function AdminLayout() {
                 />
               </div>
 
-              <div className="pt-2">
+              <div className="pt-2 space-y-3">
                 <button
                   type="submit"
                   disabled={loginLoading}
@@ -334,6 +436,11 @@ export default function AdminLayout() {
                     </>
                   )}
                 </button>
+                <div className="text-center">
+                  <Link to="/" className="text-xs font-semibold text-slate-500 hover:text-[#2563EB] transition-colors">
+                    ← Return to Customer Storefront
+                  </Link>
+                </div>
               </div>
 
 

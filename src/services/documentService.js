@@ -3,8 +3,67 @@
  * Handles uploading, fetching presigned URLs, and document normalization.
  */
 
-import { apiClient } from './apiClient.js';
+import { apiClient, AUTH_CONTEXTS } from './apiClient.js';
 import { isMockMode } from './apiConfig.js';
+
+const UPLOAD_SESSION_STORAGE_PREFIX = 'nimufly_upload_session_token';
+const uploadSessionTokenMap = new Map();
+
+function normalizeUploadContext(contextId = '') {
+  const clean = String(contextId || '').trim();
+  return clean || 'default';
+}
+
+function getStorageKeyForContext(contextId = '') {
+  const ctx = normalizeUploadContext(contextId);
+  return ctx === 'default' ? UPLOAD_SESSION_STORAGE_PREFIX : `${UPLOAD_SESSION_STORAGE_PREFIX}_${ctx}`;
+}
+
+export function getUploadSessionToken(contextId = '') {
+  const ctx = normalizeUploadContext(contextId);
+  if (uploadSessionTokenMap.has(ctx)) {
+    return uploadSessionTokenMap.get(ctx) || '';
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const stored = sessionStorage.getItem(getStorageKeyForContext(ctx));
+      if (stored) {
+        uploadSessionTokenMap.set(ctx, stored);
+        return stored;
+      }
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return '';
+}
+
+export function setUploadSessionToken(token, contextId = '') {
+  const clean = String(token || '').trim();
+  if (!clean) return '';
+  const ctx = normalizeUploadContext(contextId);
+  uploadSessionTokenMap.set(ctx, clean);
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(getStorageKeyForContext(ctx), clean);
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return clean;
+}
+
+export function clearUploadSessionToken(contextId = '') {
+  const ctx = normalizeUploadContext(contextId);
+  uploadSessionTokenMap.delete(ctx);
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(getStorageKeyForContext(ctx));
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
 
 /**
  * Detects the file format (JPG, PNG, WEBP, PDF, DOC, DOCX, etc.) dynamically
@@ -155,6 +214,11 @@ export function normalizeDocument(rawDoc, applicationId = '', travellerId = '') 
       documentId: String(docObj.documentId || id),
       applicationId: String(docObj.applicationId || applicationId || ''),
       travellerId: String(docObj.travellerId || travellerId || ''),
+      applicableTravellerIds: Array.isArray(docObj.applicableTravellerIds) ? docObj.applicableTravellerIds : [],
+      documentCategory: docObj.documentCategory || 'TRAVELLER',
+      requirementKey: docObj.requirementKey || '',
+      correctionRequestId: docObj.correctionRequestId || '',
+      reviewHistory: Array.isArray(docObj.reviewHistory) ? docObj.reviewHistory : [],
       documentType: docObj.documentType || docObj.type || docObj.name || 'DOCUMENT',
       name: docObj.name || docObj.documentType || 'Uploaded Document',
       originalFilename: orig,
@@ -163,10 +227,12 @@ export function normalizeDocument(rawDoc, applicationId = '', travellerId = '') 
       fileFormat: format,
       format,
       storageKey: docObj.storageKey || '',
-      status: docObj.status || docObj.verificationStatus || 'Verified',
-      verificationStatus: docObj.verificationStatus || docObj.status || 'Verified',
+      status: docObj.status || docObj.verificationStatus || 'PENDING',
+      verificationStatus: docObj.verificationStatus || docObj.status || 'PENDING',
       rejectionReason: docObj.rejectionReason || docObj.note || undefined,
       note: docObj.note || docObj.rejectionReason || undefined,
+      downloadLocked: Boolean(docObj.downloadLocked),
+      lockReason: docObj.lockReason || '',
       fileUrl: docObj.fileUrl || docObj.signedUrl || docObj.url || '',
       signedUrl: docObj.signedUrl || docObj.fileUrl || docObj.url || '',
       uploadedAt: docObj.uploadedAt || new Date().toISOString()
@@ -198,9 +264,9 @@ export function normalizeDocument(rawDoc, applicationId = '', travellerId = '') 
 
 class DocumentService {
   /**
-   * Upload a document for a specific application
+   * Upload a document for a specific application (supports FormData + explicit authContext)
    */
-  async uploadDocument(applicationId, documentData) {
+  async uploadDocument(applicationId, documentData, options = {}) {
     if (isMockMode()) {
       return normalizeDocument({
         id: `mock_doc_${Date.now()}`,
@@ -209,41 +275,75 @@ class DocumentService {
       });
     }
 
-    // Supports FormData directly or JSON payload
-    const isFormData = typeof FormData !== 'undefined' && documentData instanceof FormData;
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
+    const headers = {};
+    if (options?.uploadSessionToken) headers['x-upload-session-token'] = options.uploadSessionToken;
+    if (options?.checkoutSessionId) headers['x-checkout-session-id'] = options.checkoutSessionId;
+
     const raw = await apiClient(`/applications/${encodeURIComponent(applicationId)}/documents`, {
       method: 'POST',
       body: documentData,
-      ...(isFormData ? { headers: {} } : {})
+      headers,
+      authContext
     });
     return normalizeDocument(raw.data || raw, applicationId);
   }
 
   /**
-   * Upload a document via dedicated /documents/upload route with verification key
+   * Admin: Update single document status & review reason cleanly via PATCH /documents/:id/status
    */
-  async uploadDocumentDirect(formData, verificationKey = '') {
+  async updateDocumentStatus(documentId, { status, rejectionReason = '', note = '' }, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
+    const raw = await apiClient(`/documents/${encodeURIComponent(documentId)}/status`, {
+      method: 'PATCH',
+      body: { status, rejectionReason, note },
+      authContext
+    });
+    return normalizeDocument(raw.data || raw);
+  }
+
+  /**
+   * Upload a document via dedicated /documents/upload route with temporary upload session or auth
+   */
+  async uploadDocumentDirect(formData, verificationKey = '', options = {}) {
     const headers = {};
     if (verificationKey) {
       headers['x-verification-key'] = verificationKey;
+    }
+    const checkoutSessionId = String(
+      options?.checkoutSessionId ||
+      (typeof formData?.get === 'function' ? formData.get('checkoutSessionId') : '') ||
+      ''
+    ).trim();
+    const uploadSessionToken = options?.uploadSessionToken || getUploadSessionToken(checkoutSessionId);
+    if (uploadSessionToken) {
+      headers['x-upload-session-token'] = uploadSessionToken;
+    }
+    if (checkoutSessionId) {
+      headers['x-checkout-session-id'] = checkoutSessionId;
     }
     const raw = await apiClient('/documents/upload', {
       method: 'POST',
       body: formData,
       headers
     });
-    return normalizeDocument(raw.data || raw);
+    const payload = raw.data || raw;
+    if (payload?.uploadSessionToken) {
+      setUploadSessionToken(payload.uploadSessionToken, checkoutSessionId);
+    }
+    return normalizeDocument(payload);
   }
 
   /**
    * Fetch all documents for an application with fresh signed URLs
    */
-  async getDocumentsByApplication(applicationId) {
+  async getDocumentsByApplication(applicationId, options = {}) {
     if (isMockMode()) {
       return [];
     }
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
     try {
-      const raw = await apiClient(`/applications/${encodeURIComponent(applicationId)}/documents`);
+      const raw = await apiClient(`/applications/${encodeURIComponent(applicationId)}/documents`, { authContext });
       const list = raw.data || raw;
       return Array.isArray(list) ? list.map((d) => normalizeDocument(d, applicationId)) : [];
     } catch (err) {
@@ -255,16 +355,17 @@ class DocumentService {
   /**
    * Retrieve a secure, presigned preview/view URL for an uploaded document
    */
-  async getDocumentPreviewUrl(docOrId, applicationId = '') {
+  async getDocumentPreviewUrl(docOrId, applicationId = '', options = {}) {
     const docId = typeof docOrId === 'object' ? (docOrId.id || docOrId.documentId || docOrId.storageKey) : docOrId;
     if (isMockMode()) {
       return 'https://placehold.co/600x400?text=Document+Preview';
     }
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
     let endpoint = `/documents/${encodeURIComponent(docId)}/url?mode=preview`;
     if (applicationId) {
       endpoint = `/applications/${encodeURIComponent(applicationId)}/documents/${encodeURIComponent(docId)}/url?mode=preview`;
     }
-    const raw = await apiClient(endpoint);
+    const raw = await apiClient(endpoint, { authContext });
     const data = raw.data || raw;
     return data.signedUrl || data.fileUrl || data.url || '';
   }
@@ -272,9 +373,10 @@ class DocumentService {
   /**
    * Retrieve a secure, presigned download URL for an uploaded document
    */
-  async getDocumentDownloadUrl(docOrId, applicationId = '') {
+  async getDocumentDownloadUrl(docOrId, applicationId = '', options = {}) {
     const docId = typeof docOrId === 'object' ? (docOrId.id || docOrId.documentId || docOrId.storageKey) : docOrId;
     const docObj = typeof docOrId === 'object' ? docOrId : {};
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
 
     if (isMockMode()) {
       return {
@@ -287,7 +389,7 @@ class DocumentService {
     if (applicationId) {
       endpoint = `/applications/${encodeURIComponent(applicationId)}/documents/${encodeURIComponent(docId)}/url?mode=download`;
     }
-    const raw = await apiClient(endpoint);
+    const raw = await apiClient(endpoint, { authContext });
     const data = raw.data || raw;
     return {
       downloadUrl: data.signedUrl || data.fileUrl || data.url || '',
@@ -298,23 +400,22 @@ class DocumentService {
   /**
    * Retrieve signed URL (backward compatibility)
    */
-  async getDocumentUrl(documentId) {
-    return this.getDocumentPreviewUrl(documentId);
+  async getDocumentUrl(documentId, options = {}) {
+    return this.getDocumentPreviewUrl(documentId, '', options);
   }
 
-  async getDocumentSignedUrl(documentId) {
-    return this.getDocumentPreviewUrl(documentId);
+  async getDocumentSignedUrl(documentId, options = {}) {
+    return this.getDocumentPreviewUrl(documentId, '', options);
   }
 
   /**
    * Triggers an immediate browser download of the original document
    */
-  async downloadDocument(docOrId, applicationId = '') {
-    const docId = typeof docOrId === 'object' ? (docOrId.id || docOrId.documentId || docOrId.storageKey) : docOrId;
+  async downloadDocument(docOrId, applicationId = '', options = {}) {
     const docObj = typeof docOrId === 'object' ? docOrId : {};
 
     // 1. Get authenticated signed download URL & filename from backend
-    const { downloadUrl, filename } = await this.getDocumentDownloadUrl(docOrId, applicationId);
+    const { downloadUrl, filename } = await this.getDocumentDownloadUrl(docOrId, applicationId, options);
     const targetFilename = filename || docObj.downloadFilename || docObj.originalFilename || getSensibleFilename(docObj);
 
     if (!downloadUrl) throw new Error('Could not obtain document download URL');
@@ -348,12 +449,19 @@ class DocumentService {
   /**
    * Soft-delete / remove an uploaded document
    */
-  async deleteDocument(documentId) {
+  async deleteDocument(documentId, options = {}) {
     if (isMockMode()) {
       return { success: true };
     }
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
+    const headers = {};
+    if (options?.uploadSessionToken) {
+      headers['x-upload-session-token'] = options.uploadSessionToken;
+    }
     const raw = await apiClient(`/documents/${encodeURIComponent(documentId)}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      headers,
+      authContext
     });
     return raw.data || raw;
   }

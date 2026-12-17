@@ -92,14 +92,17 @@ const validMobiles = [
   '8123456789',
   '7000123456',
   '6234567890',
-  '+919876543210'
+  '+919876543210',
+  '+91 9876543210',
+  ' 9876543210 ',
+  '919876543210'
 ];
 
 validMobiles.forEach((mob) => {
   const fe = frontendValidatePhone(mob, { country: 'IN', nationality: 'Indian' });
   const be = backendValidatePhone(mob, { country: 'IN', nationality: 'Indian' });
-  assert(fe.isValid && fe.cleanNumber.length === 10, `Frontend accepts valid 10-digit: ${mob}`);
-  assert(be.isValid && be.cleanNumber.length === 10, `Backend accepts valid 10-digit: ${mob}`);
+  assert(fe.isValid && fe.cleanNumber.length === 10, `Frontend accepts valid 10-digit: "${mob}"`);
+  assert(be.isValid && be.cleanNumber.length === 10, `Backend accepts valid 10-digit: "${mob}"`);
 });
 
 // -----------------------------------------------------------------
@@ -108,10 +111,9 @@ validMobiles.forEach((mob) => {
 console.log('\nTest 4: Reject letters, spaces, hyphens, brackets, symbols, wrong length');
 const invalidMobiles = [
   { phone: '98765 43210', reason: 'Internal spaces' },
-  { phone: ' 9876543210 ', reason: 'Leading/trailing spaces' },
   { phone: '98765-43210', reason: 'Hyphens' },
   { phone: '(987)6543210', reason: 'Brackets' },
-  { phone: '+91 9876543210', reason: 'Spaces after country code' },
+  { phone: '+91 98765 43210', reason: 'Internal spaces after country code' },
   { phone: '987654321', reason: '9 digits' },
   { phone: '98765432101', reason: '11 digits' },
   { phone: '98765abcde', reason: 'Letters' },

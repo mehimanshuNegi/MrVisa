@@ -21,9 +21,11 @@ import {
   Phone,
   Mail,
   Calendar,
-  MessageSquare
+  MessageSquare,
+  Upload,
+  FileText
 } from 'lucide-react';
-import { dummyTicketService } from '../../services';
+import { dummyTicketService, documentService } from '../../services';
 import AdminDropdown from '../../components/admin/AdminDropdown';
 import AdminStatusBadge from '../../components/admin/AdminStatusBadge';
 import DeleteConfirmationModal from '../../components/admin/DeleteConfirmationModal';
@@ -83,6 +85,10 @@ export default function AdminDummyTicketsPage() {
   const [selectedReqNotes, setSelectedReqNotes] = useState('');
   const [isUpdatingRequest, setIsUpdatingRequest] = useState(false);
   const [requestUpdateSuccess, setRequestUpdateSuccess] = useState(false);
+  const [requestDocs, setRequestDocs] = useState([]);
+  const [deliverableUploading, setDeliverableUploading] = useState(false);
+  const [correctionReason, setCorrectionReason] = useState('');
+  const [actionError, setActionError] = useState('');
 
   // ==========================================
   // 2. PACKAGES & PRICING STATE (For Regression & Catalog)
@@ -101,8 +107,14 @@ export default function AdminDummyTicketsPage() {
     shortDescription: '',
     description: '',
     price: 499,
+    additionalCharges: 0,
+    pricingUnit: 'PER_BOOKING',
+    maxPassengers: 9,
+    maxSegments: 6,
+    supportedItineraryTypes: ['One Way', 'Return', 'Multi-City'],
+    limitations: '',
     deliveryTime: '10–30 Minutes',
-    validity: '2–3 Weeks (Live PNR Verifiable)',
+    validity: 'Subject to itinerary & airline window',
     features: [],
     icon: 'Plane',
     displayOrder: 0,
@@ -120,14 +132,19 @@ export default function AdminDummyTicketsPage() {
     shortDescription: '',
     description: '',
     price: 499,
+    additionalCharges: 0,
+    pricingUnit: 'PER_BOOKING',
+    maxPassengers: 9,
+    maxSegments: 6,
+    supportedItineraryTypes: ['One Way', 'Return', 'Multi-City'],
+    limitations: '',
     deliveryTime: '10–30 Minutes',
-    validity: '2–3 Weeks (Live PNR Verifiable)',
+    validity: 'Subject to itinerary & airline window',
     features: [
-      'Live 6-character airline PNR code',
-      'Directly verifiable on airline website',
-      'Embassy & consulate visa compliant',
-      'Delivered instantly via WhatsApp and Email',
-      'Free date modification if visa delayed'
+      'Formatted flight itinerary for visa submissions',
+      'Onward, return, and multi-city itinerary options',
+      'Booking reference details included in PDF delivery',
+      'Delivered digitally to customer account & notifications'
     ],
     icon: 'Plane',
     displayOrder: 0,
@@ -151,7 +168,7 @@ export default function AdminDummyTicketsPage() {
       const data = await dummyTicketService.getAllRequests({
         status: requestStatusFilter === 'All' ? undefined : requestStatusFilter,
         query: requestSearchQuery.trim() || undefined
-      });
+      }, { authContext: 'admin' });
       const items = Array.isArray(data) ? data : data?.items || [];
       setRequests(items);
     } catch (err) {
@@ -167,7 +184,7 @@ export default function AdminDummyTicketsPage() {
     setIsLoadingPackages(true);
     setPackagesError(null);
     try {
-      const data = await dummyTicketService.getAllServices();
+      const data = await dummyTicketService.getAllServices({}, { authContext: 'admin' });
       setTickets(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error('Failed to load packages:', err);
@@ -210,17 +227,69 @@ export default function AdminDummyTicketsPage() {
   }, [requests, requestSearchQuery, requestStatusFilter]);
 
   // Open Request Modal
-  const handleOpenRequestModal = (req) => {
+  const handleOpenRequestModal = async (req) => {
     setSelectedRequest(req);
     setSelectedReqStatus(req.status || 'New');
     setSelectedReqNotes(req.adminNotes || '');
     setRequestUpdateSuccess(false);
+    setCorrectionReason('');
+    setRequestDocs([]);
+    try {
+      const docs = await dummyTicketService.getRequestDocuments(req._id || req.id, { authContext: 'admin' });
+      setRequestDocs(Array.isArray(docs) ? docs : []);
+    } catch {
+      setRequestDocs([]);
+    }
+  };
+
+  const handleUploadDeliverablePdf = async (file) => {
+    if (!selectedRequest || !file) return;
+    setDeliverableUploading(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('documentName', `${selectedRequest.flight?.fromIata || ''}-${selectedRequest.flight?.toIata || ''} Flight Itinerary PDF`);
+      const res = await dummyTicketService.uploadDeliverablePdf(selectedRequest._id || selectedRequest.id, fd, { authContext: 'admin' });
+      const updated = res?.request || selectedRequest;
+      setSelectedRequest(updated);
+      setSelectedReqStatus(updated.status);
+      setRequests((prev) => prev.map((r) => ((r._id || r.id) === (updated._id || updated.id) ? updated : r)));
+      const docs = await dummyTicketService.getRequestDocuments(updated._id || updated.id, { authContext: 'admin' });
+      setRequestDocs(Array.isArray(docs) ? docs : []);
+      setRequestUpdateSuccess(true);
+    } catch (err) {
+      setActionError(err?.message || 'Failed to upload itinerary PDF');
+    } finally {
+      setDeliverableUploading(false);
+    }
+  };
+
+  const handleIssueFlightCorrection = async () => {
+    if (!selectedRequest || !correctionReason.trim()) return;
+    setIsUpdatingRequest(true);
+    setActionError('');
+    try {
+      const updated = await dummyTicketService.requestCorrections(
+        selectedRequest._id || selectedRequest.id,
+        { title: 'Flight Reservation Clarification', reason: correctionReason.trim(), adminMessage: correctionReason.trim() },
+        { authContext: 'admin' }
+      );
+      setSelectedRequest(updated);
+      setSelectedReqStatus(updated.status);
+      setRequests((prev) => prev.map((r) => ((r._id || r.id) === (updated._id || updated.id) ? updated : r)));
+      setCorrectionReason('');
+    } catch (err) {
+      setActionError(err?.message || 'Failed to issue correction request');
+    } finally {
+      setIsUpdatingRequest(false);
+    }
   };
 
   // Save Request Status / Notes
   const handleSaveRequestUpdate = async (newStatusOverride = null) => {
     if (!selectedRequest) return;
     setIsUpdatingRequest(true);
+    setActionError('');
     try {
       const targetStatus = newStatusOverride || selectedReqStatus;
       const updated = await dummyTicketService.updateRequestStatus(
@@ -228,7 +297,8 @@ export default function AdminDummyTicketsPage() {
         {
           status: targetStatus,
           adminNotes: selectedReqNotes
-        }
+        },
+        { authContext: 'admin' }
       );
       setSelectedRequest(updated);
       setSelectedReqStatus(updated.status);
@@ -241,7 +311,7 @@ export default function AdminDummyTicketsPage() {
       setTimeout(() => setRequestUpdateSuccess(false), 2500);
     } catch (err) {
       console.error('Failed to update request:', err);
-      alert(err.message || 'Failed to update request');
+      setActionError(err.message || 'Failed to update request');
     } finally {
       setIsUpdatingRequest(false);
     }
@@ -276,9 +346,17 @@ export default function AdminDummyTicketsPage() {
       type: ticket.type || 'Round Trip / Onward Reservation',
       shortDescription: ticket.shortDescription || '',
       description: ticket.description || '',
-      price: ticket.price || 499,
+      price: ticket.price !== undefined && ticket.price !== null ? Number(ticket.price) : 0,
+      additionalCharges: ticket.additionalCharges ?? 0,
+      pricingUnit: ticket.pricingUnit || '',
+      maxPassengers: ticket.maxPassengers ?? 9,
+      maxSegments: ticket.maxSegments ?? 6,
+      supportedItineraryTypes: Array.isArray(ticket.supportedItineraryTypes) && ticket.supportedItineraryTypes.length > 0
+        ? ticket.supportedItineraryTypes
+        : ['One Way', 'Return', 'Multi-City'],
+      limitations: ticket.limitations || '',
       deliveryTime: ticket.deliveryTime || '10–30 Minutes',
-      validity: ticket.validity || '2–3 Weeks (Live PNR Verifiable)',
+      validity: ticket.validity || 'Subject to itinerary & airline window',
       features: Array.isArray(ticket.features) ? [...ticket.features] : [],
       icon: ticket.icon || 'Plane',
       displayOrder: ticket.displayOrder || 0,
@@ -295,7 +373,7 @@ export default function AdminDummyTicketsPage() {
     setSavePackageError(null);
     try {
       const id = editingTicket._id || editingTicket.id;
-      const updated = await dummyTicketService.updateService(id, editFormData);
+      const updated = await dummyTicketService.updateService(id, editFormData, { authContext: 'admin' });
       setTickets((prev) => prev.map((t) => ((t._id || t.id) === id ? updated : t)));
       setSavePackageSuccess(true);
       setTimeout(() => {
@@ -311,24 +389,26 @@ export default function AdminDummyTicketsPage() {
 
   const handleTogglePackageStatus = async (ticket) => {
     const id = ticket._id || ticket.id;
+    setActionError('');
     try {
-      const updated = await dummyTicketService.toggleServiceStatus(id);
+      const updated = await dummyTicketService.toggleServiceStatus(id, { authContext: 'admin' });
       setTickets((prev) => prev.map((t) => ((t._id || t.id) === id ? updated : t)));
     } catch (err) {
-      alert(err.message || 'Failed to toggle package status');
+      setActionError(err.message || 'Failed to toggle package status');
     }
   };
 
   const handleConfirmDeletePackage = async () => {
     if (!deleteTargetTicket) return;
     setIsDeletingTicket(true);
+    setActionError('');
     try {
       const id = deleteTargetTicket._id || deleteTargetTicket.id;
-      await dummyTicketService.deleteService(id);
+      await dummyTicketService.deleteService(id, { authContext: 'admin' });
       setTickets((prev) => prev.filter((t) => (t._id || t.id) !== id));
       setDeleteTargetTicket(null);
     } catch (err) {
-      alert(err.message || 'Failed to delete package');
+      setActionError(err.message || 'Failed to delete package');
     } finally {
       setIsDeletingTicket(false);
     }
@@ -339,7 +419,7 @@ export default function AdminDummyTicketsPage() {
     setIsCreatingPackage(true);
     setCreatePackageError(null);
     try {
-      const created = await dummyTicketService.createService(addFormData);
+      const created = await dummyTicketService.createService(addFormData, { authContext: 'admin' });
       setTickets((prev) => [created, ...prev]);
       setIsAddModalOpen(false);
     } catch (err) {
@@ -392,6 +472,26 @@ export default function AdminDummyTicketsPage() {
       {/* ============================================================== */}
       {/* TAB 1: CUSTOMER BOOKING REQUESTS                                */}
       {/* ============================================================== */}
+      {actionError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle size={15} className="flex-shrink-0 text-rose-600" />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError('')}
+            aria-label="Dismiss error message"
+            className="text-rose-500 hover:text-rose-800 cursor-pointer"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {activeTab === 'requests' && (
         <div className="space-y-4">
           {/* Controls Bar */}
@@ -603,8 +703,11 @@ export default function AdminDummyTicketsPage() {
 
                   <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
                     <div>
-                      <span className="text-[10px] text-slate-400 block font-semibold">Price</span>
+                      <span className="text-[10px] text-slate-400 block font-semibold">Price & Unit</span>
                       <span className="text-base font-black text-[#082B61]">₹{ticket.price}</span>
+                      <span className={`ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded ${ticket.pricingUnit ? 'bg-blue-50 text-[#2563EB]' : 'bg-amber-100 text-amber-800'}`}>
+                        {ticket.pricingUnit || 'NEEDS PRICING UNIT'}
+                      </span>
                     </div>
                     <div>
                       <span className="text-[10px] text-slate-400 block font-semibold">Delivery</span>
@@ -805,11 +908,60 @@ export default function AdminDummyTicketsPage() {
                     </label>
                     <input
                       type="text"
-                      placeholder="e.g. Issued on EK PNR: ABC123"
+                      placeholder="e.g. Itinerary prepared & attached"
                       value={selectedReqNotes}
                       onChange={(e) => setSelectedReqNotes(e.target.value)}
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61] bg-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/20"
                     />
+                  </div>
+                </div>
+
+                {/* Deliverable Upload & Corrections */}
+                <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <span className="font-bold text-[#082B61]">Deliverable PDFs ({requestDocs.length})</span>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer">
+                      <Upload size={12} />
+                      <span>{deliverableUploading ? 'Uploading PDF...' : 'Upload Itinerary PDF'}</span>
+                      <input
+                        type="file"
+                        accept="application/pdf"
+                        className="hidden"
+                        disabled={deliverableUploading}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) handleUploadDeliverablePdf(f);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {requestDocs.map((d) => (
+                    <div key={d.documentId || d.id} className="flex items-center justify-between bg-white px-3 py-1.5 rounded-lg border border-slate-200">
+                      <span className="font-semibold text-slate-700">{d.name}</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const url = await documentService.getDocumentPreviewUrl(d, '', { authContext: 'admin' });
+                          if (url) window.open(url, '_blank', 'noopener,noreferrer');
+                        }}
+                        className="text-[#2563EB] font-bold hover:underline cursor-pointer"
+                      >
+                        Preview
+                      </button>
+                    </div>
+                  ))}
+                  <div className="flex gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={correctionReason}
+                      onChange={(e) => setCorrectionReason(e.target.value)}
+                      placeholder="Request clarification / correction from customer..."
+                      className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
+                    />
+                    <button type="button" onClick={handleIssueFlightCorrection} disabled={!correctionReason.trim() || isUpdatingRequest} className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-bold disabled:opacity-50 cursor-pointer">
+                      Request Action
+                    </button>
                   </div>
                 </div>
               </div>
@@ -887,16 +1039,30 @@ export default function AdminDummyTicketsPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="text-xs font-bold text-slate-700 block mb-1">Price (₹)</label>
                   <input
                     type="number"
+                    min="0"
                     value={editFormData.price}
                     onChange={(e) => setEditFormData((prev) => ({ ...prev, price: Number(e.target.value) }))}
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61]"
                     required
                   />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">Pricing Unit *</label>
+                  <select
+                    value={editFormData.pricingUnit}
+                    onChange={(e) => setEditFormData((prev) => ({ ...prev, pricingUnit: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61]"
+                    required
+                  >
+                    <option value="">-- Select Pricing Unit --</option>
+                    <option value="PER_BOOKING">PER_BOOKING (Flat)</option>
+                    <option value="PER_PASSENGER">PER_PASSENGER</option>
+                  </select>
                 </div>
                 <div>
                   <label className="text-xs font-bold text-slate-700 block mb-1">Delivery Time</label>
@@ -908,6 +1074,21 @@ export default function AdminDummyTicketsPage() {
                   />
                 </div>
               </div>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">Additional Fee (₹)</label>
+                  <input type="number" min="0" value={editFormData.additionalCharges || 0} onChange={(e) => setEditFormData((prev) => ({ ...prev, additionalCharges: Number(e.target.value) }))} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61]" />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">Max Passengers</label>
+                  <input type="number" min="1" max="20" value={editFormData.maxPassengers || 9} onChange={(e) => setEditFormData((prev) => ({ ...prev, maxPassengers: Number(e.target.value) }))} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61]" />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">Max Segments</label>
+                  <input type="number" min="1" max="10" value={editFormData.maxSegments || 6} onChange={(e) => setEditFormData((prev) => ({ ...prev, maxSegments: Number(e.target.value) }))} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61]" />
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500">Changes apply to future orders only.</p>
 
               <div>
                 <label className="text-xs font-bold text-slate-700 block mb-1">Description</label>
@@ -974,16 +1155,29 @@ export default function AdminDummyTicketsPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="text-xs font-bold text-slate-700 block mb-1">Price (₹)</label>
                   <input
                     type="number"
+                    min="0"
                     value={addFormData.price}
                     onChange={(e) => setAddFormData((prev) => ({ ...prev, price: Number(e.target.value) }))}
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61]"
                     required
                   />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">Pricing Unit *</label>
+                  <select
+                    value={addFormData.pricingUnit}
+                    onChange={(e) => setAddFormData((prev) => ({ ...prev, pricingUnit: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61]"
+                    required
+                  >
+                    <option value="PER_BOOKING">PER_BOOKING (Flat)</option>
+                    <option value="PER_PASSENGER">PER_PASSENGER</option>
+                  </select>
                 </div>
                 <div>
                   <label className="text-xs font-bold text-slate-700 block mb-1">Delivery Time</label>
@@ -1035,9 +1229,10 @@ export default function AdminDummyTicketsPage() {
           onClose={() => setDeleteTargetTicket(null)}
           onConfirm={handleConfirmDeletePackage}
           title={`Delete Package "${deleteTargetTicket.title}"?`}
-          message="Are you sure you want to delete this dummy ticket package offering? It will be removed from customer listings."
+          entityName={deleteTargetTicket.title}
+          entityType="Flight Package"
+          warningMessage={deleteError || 'Are you sure you want to delete this flight reservation package? It will be removed from customer listings.'}
           isDeleting={isDeletingTicket}
-          error={deleteError}
         />
       )}
     </div>

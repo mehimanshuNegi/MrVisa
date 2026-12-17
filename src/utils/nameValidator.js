@@ -121,6 +121,14 @@ export function validateLastName(rawName) {
   return validatePersonalName(rawName, 'Last name', { minLength: 1, required: true });
 }
 
+/**
+ * Optional Name / Surname validator (permits empty values, e.g. single-word passport names
+ * or optional guardian fields, while validating characters when non-empty)
+ */
+export function validateOptionalName(rawName, fieldLabel = 'Name', minLength = 1) {
+  return validatePersonalName(rawName, fieldLabel, { minLength, required: false });
+}
+
 export const validateSurname = validateLastName;
 
 /**

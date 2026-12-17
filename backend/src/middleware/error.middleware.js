@@ -18,11 +18,18 @@ export function errorHandler(err, req, res, next) {
     error = ApiError.badRequest(message);
   }
 
-  // Handle Mongoose Duplicate Key Error (E11000)
+  // Handle MongoDB connection / pool wait queue saturation gracefully
+  if (['MongoWaitQueueTimeoutError', 'MongoServerSelectionError', 'MongoNetworkTimeoutError'].includes(err.name)) {
+    error = ApiError.serviceUnavailable('Database temporarily busy. Please retry shortly.');
+  }
+
+  // Handle Mongoose Duplicate Key Error (E11000) without leaking raw field value in production
   if (err.code === 11000) {
     const field = Object.keys(err.keyValue || {})[0] || 'field';
     const val = err.keyValue ? err.keyValue[field] : '';
-    const message = `Duplicate value: '${val}' already exists for ${field}`;
+    const message = isProduction
+      ? `Duplicate value conflict on ${field}`
+      : `Duplicate value: '${val}' already exists for ${field}`;
     error = ApiError.conflict(message);
   }
 
@@ -36,10 +43,13 @@ export function errorHandler(err, req, res, next) {
     error = ApiError.badRequest(`File upload error: ${err.message}`);
   }
 
+  const isServerError = (error.statusCode || 500) >= 500;
   const response = {
     success: false,
-    message: error.message || 'Something went wrong',
-    errors: error.errors || []
+    message: isProduction && isServerError ? 'Internal Server Error' : (error.message || 'Something went wrong'),
+    ...(error.code ? { code: error.code } : {}),
+    ...(error.data && !(isProduction && isServerError) ? { data: error.data } : {}),
+    errors: isProduction && isServerError ? [] : (error.errors || [])
   };
 
   // Only include stack trace in development
@@ -58,6 +68,9 @@ export function errorHandler(err, req, res, next) {
     logger.warn(`[Client Error ${error.statusCode}] ${req.method} ${req.originalUrl}: ${error.message}`);
   }
 
+  if (error.retryAfterSeconds) {
+    res.setHeader('Retry-After', String(error.retryAfterSeconds));
+  }
   res.status(error.statusCode || 500).json(response);
 }
 

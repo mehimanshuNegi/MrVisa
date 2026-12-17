@@ -1153,10 +1153,14 @@ export function extractBackPageDetails(ocrText = '') {
 
     // Check Old Passport
     if (!oldPassportNumber && oldPassportLabelRegex.test(line)) {
-      // Avoid matching words like WITH, DATE, PLACE, ISSUE
-      const stripped = line.replace(/.*(?:old\s+passport\s*(?:no\.?|number)?(?:\s+with\s+date\s+and\s+place\s+of\s+issue)?)/i, '').trim();
-      if (isValidPassportNumberFormat(stripped)) {
-        oldPassportNumber = stripped.toUpperCase();
+      // Avoid matching words like WITH, DATE, PLACE, ISSUE and strip leading delimiters like ": "
+      const stripped = line
+        .replace(/.*(?:old\s+passport\s*(?:no\.?|number)?(?:\s+with\s+date\s+and\s+place\s+of\s+issue)?)/i, '')
+        .replace(/^[:.\s-]+/, '')
+        .trim();
+      const firstToken = stripped.split(/\s+/)[0] || '';
+      if (isValidPassportNumberFormat(firstToken)) {
+        oldPassportNumber = firstToken.toUpperCase();
       } else if (i + 1 < cleanLines.length) {
         const nextFirstWord = cleanLines[i + 1].trim().split(/\s+/)[0];
         if (isValidPassportNumberFormat(nextFirstWord)) {
@@ -1384,6 +1388,14 @@ export function mergePassportFrontBack({
     confidence: placeConf
   };
 
+  // Place of Birth
+  const placeOfBirthVal = frontData.placeOfBirth || '';
+  fields.placeOfBirth = {
+    value: placeOfBirthVal,
+    source: placeOfBirthVal ? 'FRONT_PAGE_VIZ' : 'MISSING',
+    confidence: frontFieldStatus.placeOfBirth || (placeOfBirthVal ? 'HIGH' : 'MISSING')
+  };
+
   // Nationality
   const natVal = mrzData?.nationality || frontData.nationality || 'Indian';
   fields.nationality = {
@@ -1439,6 +1451,7 @@ export function mergePassportFrontBack({
     passportIssuedOn: fields.issueDate.value,
     expiryDate: fields.expiryDate.value,
     placeOfIssue: fields.placeOfIssue.value,
+    placeOfBirth: fields.placeOfBirth.value,
     fatherName: fields.fatherName.value,
     motherName: fields.motherName.value,
     spouseName: fields.spouseName.value,

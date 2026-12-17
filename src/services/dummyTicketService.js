@@ -1,91 +1,121 @@
 /**
- * Dummy Ticket Client Data Access Service
+ * Dummy Ticket / Flight Reservation Client Data Access Service
  * Communicates with backend REST API endpoints via apiClient.
- * Single source of truth: MongoDB Atlas
  */
 
-import { apiClient } from './apiClient';
+import { apiClient, AUTH_CONTEXTS } from './apiClient.js';
+import { getUploadSessionToken } from './documentService.js';
 
 class DummyTicketServiceApiClient {
-  // ==========================================
-  // CUSTOMER BOOKING REQUESTS
-  // ==========================================
-
-  /**
-   * Submit a new dummy ticket booking request
-   */
-  async submitRequest(data) {
-    const raw = await apiClient('/dummy-tickets/requests', {
+  async quoteRequest(payload) {
+    const raw = await apiClient('/dummy-tickets/requests/quote', {
       method: 'POST',
-      body: data
+      body: payload
     });
     return raw?.data || raw;
   }
 
-  /**
-   * Fetch customer's own dummy ticket requests
-   */
-  async getMyRequests(email = null) {
-    const raw = await apiClient('/dummy-tickets/requests/my', {
-      params: email ? { email } : {}
+  async submitRequest(data) {
+    const checkoutSessionId = data?.checkoutSessionId || '';
+    const uploadSessionToken = getUploadSessionToken(checkoutSessionId);
+    const headers = {};
+    if (checkoutSessionId) headers['x-checkout-session-id'] = checkoutSessionId;
+    if (uploadSessionToken) headers['x-upload-session-token'] = uploadSessionToken;
+
+    const raw = await apiClient('/dummy-tickets/requests', {
+      method: 'POST',
+      body: data,
+      headers
     });
+    return raw?.data || raw;
+  }
+
+  async getMyRequests(params = {}) {
+    const raw = await apiClient('/dummy-tickets/requests/my', { params });
     return Array.isArray(raw) ? raw : raw?.data || [];
   }
 
-  /**
-   * Fetch all dummy ticket requests (Admin only)
-   */
-  async getAllRequests(params = {}) {
-    const raw = await apiClient('/dummy-tickets/requests', { params });
-    return raw?.data || raw;
+  async getAllRequests(params = {}, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
+    const raw = await apiClient('/dummy-tickets/requests', { params, authContext });
+    const items = Array.isArray(raw?.data) ? raw.data : (raw?.data?.items || raw?.items || []);
+    return {
+      items,
+      pagination: raw?.pagination || raw?.data?.pagination || { page: 1, limit: 50, total: items.length, totalPages: 1 }
+    };
   }
 
-  /**
-   * Fetch single request by ID (Admin or Customer owner)
-   */
-  async getRequestById(id) {
+  async getRequestById(id, options = {}) {
     if (!id) return null;
-    const raw = await apiClient(`/dummy-tickets/requests/${encodeURIComponent(id)}`);
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
+    const raw = await apiClient(`/dummy-tickets/requests/${encodeURIComponent(id)}`, { authContext });
     return raw?.data || raw;
   }
 
-  /**
-   * Update request status & admin notes (Admin only)
-   */
-  async updateRequestStatus(id, { status, adminNotes }) {
+  async getRequestDocuments(id, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
+    const raw = await apiClient(`/dummy-tickets/requests/${encodeURIComponent(id)}/documents`, { authContext });
+    return Array.isArray(raw?.data) ? raw.data : raw?.data || [];
+  }
+
+  async updateRequestStatus(id, { status, adminNotes, adminMessage }, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     const raw = await apiClient(`/dummy-tickets/requests/${encodeURIComponent(id)}/status`, {
       method: 'PATCH',
-      body: { status, adminNotes }
+      body: { status, adminNotes, adminMessage },
+      authContext
     });
     return raw?.data || raw;
   }
 
-  /**
-   * Soft-delete request (Admin only)
-   */
-  async deleteRequest(id) {
+  async requestCorrections(id, payload, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
+    const raw = await apiClient(`/dummy-tickets/requests/${encodeURIComponent(id)}/corrections`, {
+      method: 'PATCH',
+      body: payload,
+      authContext
+    });
+    return raw?.data || raw;
+  }
+
+  async submitCorrection(id, payload) {
+    const checkoutSessionId = payload?.checkoutSessionId || '';
+    const uploadSessionToken = getUploadSessionToken(checkoutSessionId);
+    const headers = {};
+    if (uploadSessionToken) headers['x-upload-session-token'] = uploadSessionToken;
+    const raw = await apiClient(`/dummy-tickets/requests/${encodeURIComponent(id)}/corrections`, {
+      method: 'POST',
+      body: payload,
+      headers
+    });
+    return raw?.data || raw;
+  }
+
+  async uploadDeliverablePdf(id, formData, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
+    const raw = await apiClient(`/dummy-tickets/requests/${encodeURIComponent(id)}/deliverable`, {
+      method: 'POST',
+      body: formData,
+      authContext
+    });
+    return raw?.data || raw;
+  }
+
+  async deleteRequest(id, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     await apiClient(`/dummy-tickets/requests/${encodeURIComponent(id)}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      authContext
     });
     return true;
   }
 
-  // ==========================================
-  // DUMMY TICKET SERVICE PACKAGES / CATALOG
-  // ==========================================
-
-  /**
-   * Fetch all active dummy ticket packages/services
-   */
-  async getAllServices(params = {}) {
-    const raw = await apiClient('/dummy-tickets', { params });
-    const items = Array.isArray(raw) ? raw : raw?.data || [];
-    return items;
+  async getAllServices(params = {}, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.CUSTOMER;
+    const raw = await apiClient('/dummy-tickets', { params, authContext });
+    return Array.isArray(raw) ? raw : raw?.data || [];
   }
 
-  /**
-   * Fetch a single dummy ticket service by slug or ObjectId
-   */
   async getServiceBySlug(slugOrId) {
     if (!slugOrId) return null;
     const clean = String(slugOrId).trim().toLowerCase();
@@ -98,44 +128,40 @@ class DummyTicketServiceApiClient {
     }
   }
 
-  /**
-   * Create a new dummy ticket package (Admin only)
-   */
-  async createService(data) {
+  async createService(data, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     const raw = await apiClient('/dummy-tickets', {
       method: 'POST',
-      body: data
+      body: data,
+      authContext
     });
     return raw?.data || raw;
   }
 
-  /**
-   * Update an existing dummy ticket package (Admin only)
-   */
-  async updateService(id, updates) {
+  async updateService(id, updates, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     const raw = await apiClient(`/dummy-tickets/${encodeURIComponent(id)}`, {
       method: 'PUT',
-      body: updates
+      body: updates,
+      authContext
     });
     return raw?.data || raw;
   }
 
-  /**
-   * Toggle active/inactive status (Admin only)
-   */
-  async toggleServiceStatus(id) {
+  async toggleServiceStatus(id, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     const raw = await apiClient(`/dummy-tickets/${encodeURIComponent(id)}/status`, {
-      method: 'PATCH'
+      method: 'PATCH',
+      authContext
     });
     return raw?.data || raw;
   }
 
-  /**
-   * Soft-delete dummy ticket package (Admin only)
-   */
-  async deleteService(id) {
+  async deleteService(id, options = {}) {
+    const authContext = options?.authContext || AUTH_CONTEXTS.ADMIN;
     await apiClient(`/dummy-tickets/${encodeURIComponent(id)}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      authContext
     });
     return true;
   }

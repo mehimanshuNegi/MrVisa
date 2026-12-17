@@ -15,7 +15,7 @@ import {
   Plane,
   X
 } from 'lucide-react';
-import { countryService } from '../../services';
+import { countryService, supportService } from '../../services';
 import { SUPPORT_CONFIG } from '../../constants/contactConfig';
 
 export default function ContactPage() {
@@ -25,6 +25,9 @@ export default function ContactPage() {
   const [searchCountries, setSearchCountries] = useState(() => countryService.getSearchCountries() || ['Georgia']);
   const [showForm, setShowForm] = useState(shouldOpenAsk);
   const [formSubmitted, setFormSubmitted] = useState(false);
+  const [submittedTicket, setSubmittedTicket] = useState(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState('');
 
   useEffect(() => {
     let isMounted = true;
@@ -47,6 +50,8 @@ export default function ContactPage() {
     email: '',
     phone: '',
     country: 'Georgia',
+    category: 'GENERAL_INQUIRY',
+    applicationRef: '',
     message: ''
   });
 
@@ -73,7 +78,7 @@ export default function ContactPage() {
     },
     {
       q: "Are visa approvals issued directly by official embassies?",
-      a: "Yes, 100%. NimuFly is an accredited visa facilitation agency. All issued e-visas and stamp approvals originate straight from the respective country's Ministry of Foreign Affairs and Immigration Directorate."
+      a: "Yes. NimuFly is an independent private visa assistance and documentation platform. All official visas and immigration approval decisions originate solely from the respective country's embassy, consulate, or government immigration authority."
     },
     {
       q: "Can I apply for group or family visas simultaneously?",
@@ -81,19 +86,41 @@ export default function ContactPage() {
     }
   ];
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    setFormSubmitted(true);
+    setSubmitError('');
+    setIsSubmitting(true);
+    try {
+      const created = await supportService.submitRequest({
+        name: formData.fullName.trim(),
+        email: formData.email.trim(),
+        phone: formData.phone.trim(),
+        category: formData.category,
+        subject: `Inquiry (${formData.country})`,
+        applicationRef: formData.applicationRef.trim(),
+        message: formData.message.trim()
+      });
+      setSubmittedTicket(created);
+      setFormSubmitted(true);
+    } catch (err) {
+      setSubmitError(err?.message || 'Unable to submit support inquiry. Please review your details and retry.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleResetForm = () => {
     setFormSubmitted(false);
+    setSubmittedTicket(null);
+    setSubmitError('');
     setShowForm(false);
     setFormData({
       fullName: '',
       email: '',
       phone: '',
       country: 'Georgia',
+      category: 'GENERAL_INQUIRY',
+      applicationRef: '',
       message: ''
     });
   };
@@ -121,8 +148,11 @@ export default function ContactPage() {
             <div className="lg:col-span-5 hidden sm:flex justify-end">
               <div className="relative w-full max-w-[420px] h-[190px] rounded-2xl overflow-hidden shadow-md border border-slate-200/80">
                 <img
-                  src="/travel-support-hero.jpg"
+                  src="/travel-support-hero.webp"
                   alt="Travel support luggage and passport"
+                  width={420}
+                  height={190}
+                  decoding="async"
                   className="w-full h-full object-cover"
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/20 via-transparent to-transparent pointer-events-none" />
@@ -212,7 +242,7 @@ export default function ContactPage() {
                       {SUPPORT_CONFIG.email}
                     </span>
                     <span className="block text-xs text-slate-500 font-medium">
-                      {SUPPORT_CONFIG.workingHours} • Guaranteed response
+                      {SUPPORT_CONFIG.workingHours} • Monitored daily
                     </span>
                   </div>
                 </div>
@@ -313,10 +343,18 @@ export default function ContactPage() {
                     <CheckCircle2 size={30} strokeWidth={2.5} />
                   </div>
                   <h3 className="text-2xl font-black text-[#0B2A63]">
-                    Thanks! We'll get back to you soon.
+                    Thanks! Support ticket recorded.
                   </h3>
+                  {submittedTicket?.referenceNumber && (
+                    <div className="inline-block px-4 py-1.5 rounded-full bg-white border border-blue-200 text-xs font-mono font-extrabold text-[#1479F5]">
+                      Reference: {submittedTicket.referenceNumber}
+                    </div>
+                  )}
                   <p className="text-sm text-slate-600 max-w-md mx-auto font-medium">
-                    Your inquiry has been received. One of our dedicated visa specialists will reach out via email shortly.
+                    Your inquiry has been saved for our travel support team.
+                    {submittedTicket?.emailNotificationStatus === 'UNAVAILABLE'
+                      ? ' Automatic email confirmation is not active right now; our team will still review your request in our support queue.'
+                      : ' Our specialists will respond shortly.'}
                   </p>
                   <div className="pt-2">
                     <button
@@ -350,6 +388,11 @@ export default function ContactPage() {
                     </button>
                   </div>
 
+                  {submitError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                      {submitError}
+                    </div>
+                  )}
                   <form onSubmit={handleSubmit} className="space-y-3.5">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                       {/* Full Name */}
@@ -415,6 +458,38 @@ export default function ContactPage() {
                       </div>
                     </div>
 
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      <div>
+                        <label className="block text-xs font-bold text-[#0B2A63] uppercase tracking-wider mb-1">
+                          Topic
+                        </label>
+                        <select
+                          value={formData.category}
+                          onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                          className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm font-medium text-[#0B2A63] focus:outline-none focus:border-[#1479F5] transition-colors cursor-pointer"
+                        >
+                          <option value="GENERAL_INQUIRY">General Inquiry</option>
+                          <option value="VISA_INQUIRY">Visa Requirements</option>
+                          <option value="APPLICATION_HELP">Application Status / Corrections</option>
+                          <option value="DOCUMENTATION">Documentation Services</option>
+                          <option value="FLIGHT_RESERVATION">Flight Reservation</option>
+                          <option value="PAYMENT_ISSUE">Payment & Billing</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-[#0B2A63] uppercase tracking-wider mb-1">
+                          Reference ID (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={formData.applicationRef}
+                          onChange={(e) => setFormData({ ...formData, applicationRef: e.target.value })}
+                          placeholder="e.g. MV-..., DOC-..., DT-..."
+                          className="w-full h-10 px-3 rounded-xl bg-white border border-slate-200 text-sm font-medium text-[#0B2A63] focus:outline-none focus:border-[#1479F5] transition-colors"
+                        />
+                      </div>
+                    </div>
+
                     {/* Question / Message */}
                     <div>
                       <label className="block text-xs font-bold text-[#0B2A63] uppercase tracking-wider mb-1">
@@ -422,6 +497,7 @@ export default function ContactPage() {
                       </label>
                       <textarea
                         required
+                        minLength={10}
                         rows={3}
                         value={formData.message}
                         onChange={(e) => setFormData({ ...formData, message: e.target.value })}
@@ -434,9 +510,10 @@ export default function ContactPage() {
                     <div className="pt-1">
                       <button
                         type="submit"
-                        className="w-full h-11 bg-[#1479F5] hover:bg-[#0B2A63] text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 shadow-md shadow-[#1479F5]/25 transition-colors duration-200 cursor-pointer"
+                        disabled={isSubmitting}
+                        className="w-full h-11 bg-[#1479F5] hover:bg-[#0B2A63] text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 shadow-md shadow-[#1479F5]/25 transition-colors duration-200 cursor-pointer disabled:opacity-50"
                       >
-                        <span>Send Question</span>
+                        <span>{isSubmitting ? 'Submitting...' : 'Send Question'}</span>
                         <ArrowRight size={16} strokeWidth={2.4} />
                       </button>
                     </div>

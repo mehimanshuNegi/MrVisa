@@ -13,12 +13,12 @@ async function startServer() {
     // 2. Initialize Express application
     const app = createApp();
 
-    // 3. Start listening
-    server = app.listen(env.PORT, () => {
+    // 3. Start listening (localhost-only in development unless HOST overridden)
+    server = app.listen(env.PORT, env.HOST, () => {
       logger.info(`====================================================`);
-      logger.info(`🚀 Nimufly API Server running on port ${env.PORT}`);
+      logger.info(`🚀 Nimufly API Server running on ${env.HOST}:${env.PORT}`);
       logger.info(`   Environment: ${env.NODE_ENV}`);
-      logger.info(`   Health check: http://localhost:${env.PORT}/api/v1/health`);
+      logger.info(`   Health check: http://${env.HOST === '0.0.0.0' ? 'localhost' : env.HOST}:${env.PORT}/api/v1/health`);
       logger.info(`   Client URL:   ${env.CLIENT_URL}`);
       logger.info(`====================================================`);
     });

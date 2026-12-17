@@ -8,7 +8,7 @@
  * - Automatic 401 token refresh interceptor using HttpOnly cookie rotation.
  */
 
-import { API_CONFIG } from './apiConfig';
+import { API_CONFIG, resolveApiBaseUrl } from './apiConfig.js';
 
 export class ApiError extends Error {
   constructor(message, status = 500, data = null) {
@@ -22,11 +22,27 @@ export class ApiError extends Error {
 // In-memory customer authentication state (Strictly ephemeral, zero localStorage persistence)
 let customerAccessToken = null;
 let customerUser = null;
+let customerAuthEpoch = 0;
+let activeCustomerRefreshAbort = null;
+
+function abortPendingCustomerRefresh() {
+  if (activeCustomerRefreshAbort) {
+    try {
+      activeCustomerRefreshAbort.abort();
+    } catch {
+      // ignore
+    }
+    activeCustomerRefreshAbort = null;
+  }
+}
 
 export const customerTokenStore = {
   getToken: () => customerAccessToken,
   getUser: () => customerUser,
+  getEpoch: () => customerAuthEpoch,
   setAuth: ({ accessToken, user }) => {
+    abortPendingCustomerRefresh();
+    customerAuthEpoch++;
     if (accessToken) customerAccessToken = accessToken;
     if (user) customerUser = user;
   },
@@ -34,78 +50,250 @@ export const customerTokenStore = {
     customerUser = user;
   },
   clearAuth: () => {
+    abortPendingCustomerRefresh();
+    customerAuthEpoch++;
     customerAccessToken = null;
     customerUser = null;
   }
 };
 
-// Isolated Admin Token Store (Retained for existing /admin management consoles)
-export const adminTokenStore = {
-  getToken: () => {
-    try {
-      return localStorage.getItem('mrvisa_admin_token') || localStorage.getItem('mrvisa_auth_token') || null;
-    } catch {
-      return null;
+// Purges any legacy localStorage admin JWT keys once on load/clear
+function purgeLegacyAdminLocalStorage() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('mrvisa_admin_token');
+      localStorage.removeItem('mrvisa_auth_token');
+      localStorage.removeItem('mrvisa_admin_user');
+      localStorage.removeItem('mrvisa_user');
     }
-  },
-  getUser: () => {
+  } catch {
+    // ignore
+  }
+}
+
+purgeLegacyAdminLocalStorage();
+
+// In-memory Admin Token Store (Strictly ephemeral, zero localStorage JWT persistence)
+let adminAccessToken = null;
+let adminUser = null;
+let adminAuthEpoch = 0;
+let activeAdminRefreshAbort = null;
+
+function abortPendingAdminRefresh() {
+  if (activeAdminRefreshAbort) {
     try {
-      const u = localStorage.getItem('mrvisa_admin_user') || localStorage.getItem('mrvisa_user');
-      return u ? JSON.parse(u) : null;
-    } catch {
-      return null;
-    }
-  },
-  setAuth: ({ accessToken, user }) => {
-    try {
-      if (accessToken) {
-        localStorage.setItem('mrvisa_admin_token', accessToken);
-        localStorage.setItem('mrvisa_auth_token', accessToken);
-      }
-      if (user) {
-        localStorage.setItem('mrvisa_admin_user', JSON.stringify(user));
-        localStorage.setItem('mrvisa_user', JSON.stringify(user));
-      }
+      activeAdminRefreshAbort.abort();
     } catch {
       // ignore
     }
+    activeAdminRefreshAbort = null;
+  }
+}
+
+export function hasAdminSessionFlag() {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem('nimufly_has_admin_session') === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setAdminSessionFlag(isActive) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (isActive) {
+      localStorage.setItem('nimufly_has_admin_session', 'true');
+    } else {
+      localStorage.removeItem('nimufly_has_admin_session');
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export const adminTokenStore = {
+  getToken: () => adminAccessToken,
+  getUser: () => adminUser,
+  getEpoch: () => adminAuthEpoch,
+  setAuth: ({ accessToken, user }) => {
+    purgeLegacyAdminLocalStorage();
+    abortPendingAdminRefresh();
+    adminAuthEpoch++;
+    if (accessToken) adminAccessToken = accessToken;
+    if (user) adminUser = user;
   },
   clearAuth: () => {
-    try {
-      localStorage.removeItem('mrvisa_admin_token');
-      localStorage.removeItem('mrvisa_admin_user');
-      localStorage.removeItem('mrvisa_auth_token');
-      localStorage.removeItem('mrvisa_user');
-    } catch {
-      // ignore
-    }
+    abortPendingAdminRefresh();
+    adminAuthEpoch++;
+    adminAccessToken = null;
+    adminUser = null;
+    purgeLegacyAdminLocalStorage();
   }
 };
 
-// Unified token accessor maintaining full backwards compatibility for existing code
-export const tokenStore = {
-  getToken: (endpoint = '') => {
-    if (endpoint.includes('/admin')) {
-      return adminTokenStore.getToken() || customerTokenStore.getToken();
+export const AUTH_CONTEXTS = Object.freeze({
+  AUTO: 'auto',
+  CUSTOMER: 'customer',
+  ADMIN: 'admin',
+  NONE: 'none'
+});
+
+function isAdminOnlyEndpoint(endpoint = '') {
+  return endpoint === '/admin' || endpoint.startsWith('/admin/');
+}
+
+/**
+ * Resolves which authentication store should supply credentials for a request.
+ * Never globally attaches admin tokens to shared endpoints.
+ */
+export function resolveAuthContext(endpoint = '', explicitContext = AUTH_CONTEXTS.AUTO) {
+  if (
+    explicitContext === AUTH_CONTEXTS.CUSTOMER ||
+    explicitContext === AUTH_CONTEXTS.ADMIN ||
+    explicitContext === AUTH_CONTEXTS.NONE
+  ) {
+    return explicitContext;
+  }
+  return isAdminOnlyEndpoint(endpoint) ? AUTH_CONTEXTS.ADMIN : AUTH_CONTEXTS.CUSTOMER;
+}
+
+function clearCustomerSessionFlag() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('nimufly_has_session');
     }
-    return customerTokenStore.getToken() || adminTokenStore.getToken();
+  } catch {
+    // ignore
+  }
+}
+
+// Unified token accessor with explicit context isolation (no cross-store token leakage)
+export const tokenStore = {
+  getToken: (endpoint = '', options = {}) => {
+    const context = resolveAuthContext(endpoint, options?.authContext);
+    if (context === AUTH_CONTEXTS.ADMIN) {
+      return adminTokenStore.getToken();
+    }
+    if (context === AUTH_CONTEXTS.CUSTOMER) {
+      return customerTokenStore.getToken();
+    }
+    return null;
   },
-  getUser: () => customerTokenStore.getUser() || adminTokenStore.getUser(),
-  setAuth: ({ accessToken, user, role }) => {
-    if (role === 'ADMIN' || role === 'SUPER_ADMIN' || user?.role === 'ADMIN') {
+  getUser: (authContext = AUTH_CONTEXTS.CUSTOMER) => {
+    if (authContext === AUTH_CONTEXTS.ADMIN) {
+      return adminTokenStore.getUser();
+    }
+    return customerTokenStore.getUser();
+  },
+  setAuth: ({ accessToken, user, role, authContext }) => {
+    const effectiveRole = role || user?.role;
+    if (
+      authContext === AUTH_CONTEXTS.ADMIN ||
+      effectiveRole === 'ADMIN' ||
+      effectiveRole === 'SUPER_ADMIN'
+    ) {
       adminTokenStore.setAuth({ accessToken, user });
     } else {
       customerTokenStore.setAuth({ accessToken, user });
     }
   },
+  clearToken: (authContext = 'all') => {
+    if (authContext === AUTH_CONTEXTS.ADMIN) {
+      adminTokenStore.clearAuth();
+    } else if (authContext === AUTH_CONTEXTS.CUSTOMER) {
+      customerTokenStore.clearAuth();
+    } else {
+      customerTokenStore.clearAuth();
+      adminTokenStore.clearAuth();
+    }
+  }
+};
+
+// Strictly in-memory scoped hosted testing token (zero localStorage/sessionStorage/URL persistence)
+let hostedTestSessionToken = null;
+let hostedTestingHydrationPromise = null;
+let hostedTestingHydrator = null;
+let hostedTestingHydrationAttempted = false;
+
+export function setHostedTestingHydrationPromise(promise) {
+  hostedTestingHydrationPromise = promise || null;
+}
+
+export function markHostedTestingHydrated(attempted = true) {
+  hostedTestingHydrationAttempted = Boolean(attempted);
+}
+
+export function registerHostedTestingHydrator(fn) {
+  hostedTestingHydrator = typeof fn === 'function' ? fn : null;
+}
+
+export const hostedTestTokenStore = {
+  getToken: () => hostedTestSessionToken,
+  setToken: (token) => {
+    hostedTestSessionToken = token ? String(token).trim() : null;
+  },
   clearToken: () => {
-    customerTokenStore.clearAuth();
-    adminTokenStore.clearAuth();
+    hostedTestSessionToken = null;
   }
 };
 
 let isRefreshing = false;
 let refreshQueue = [];
+
+let isAdminRefreshing = false;
+let adminRefreshQueue = [];
+
+async function runWithCrossTabRefreshLock(lockName, fn) {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request(lockName, fn);
+  }
+
+  // Fallback cross-tab advisory mutex using localStorage when navigator.locks is unavailable
+  const lockKey = `nimufly_lock_${lockName}`;
+  const ownerId = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+  const TTL_MS = 4000;
+  let acquired = false;
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const deadline = Date.now() + TTL_MS;
+      while (Date.now() < deadline) {
+        const now = Date.now();
+        const existingRaw = localStorage.getItem(lockKey);
+        let expired = true;
+        if (existingRaw) {
+          const [, expStr] = existingRaw.split(':');
+          expired = !expStr || Number(expStr) <= now;
+        }
+        if (expired) {
+          localStorage.setItem(lockKey, `${ownerId}:${now + TTL_MS}`);
+          // Re-read immediately to reduce concurrent acquisition races
+          if ((localStorage.getItem(lockKey) || '').startsWith(`${ownerId}:`)) {
+            acquired = true;
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
+  } catch {
+    // Storage disabled -> degrade gracefully to per-tab execution
+  }
+
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      try {
+        if (typeof localStorage !== 'undefined' && (localStorage.getItem(lockKey) || '').startsWith(`${ownerId}:`)) {
+          localStorage.removeItem(lockKey);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
 
 function processRefreshQueue(error, newAccessToken = null) {
   refreshQueue.forEach((prom) => {
@@ -118,14 +306,180 @@ function processRefreshQueue(error, newAccessToken = null) {
   refreshQueue = [];
 }
 
+function processAdminRefreshQueue(error, newAccessToken = null) {
+  adminRefreshQueue.forEach((prom) => {
+    if (error) {
+      prom.reject(error);
+    } else {
+      prom.resolve(newAccessToken);
+    }
+  });
+  adminRefreshQueue = [];
+}
+
+export async function restoreAdminSessionToken() {
+  const existing = adminTokenStore.getToken();
+  if (existing) return existing;
+
+  if (!hasAdminSessionFlag()) {
+    throw new Error('No active admin session');
+  }
+
+  if (isAdminRefreshing) {
+    return new Promise((resolve, reject) => {
+      adminRefreshQueue.push({ resolve, reject });
+    });
+  }
+
+  isAdminRefreshing = true;
+  const adminStartEpoch = adminTokenStore.getEpoch();
+  try {
+    const freshAdminToken = await runWithCrossTabRefreshLock('nimufly_refresh_admin', async () => {
+      const alreadyPresent = adminTokenStore.getToken();
+      if (alreadyPresent) return alreadyPresent;
+
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      activeAdminRefreshAbort = ctrl;
+      let adminRefreshRes;
+      try {
+        adminRefreshRes = await fetch(`${resolveApiBaseUrl('/auth/admin/refresh')}/auth/admin/refresh`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest'
+          },
+          body: JSON.stringify({}),
+          credentials: 'include',
+          ...(ctrl ? { signal: ctrl.signal } : {})
+        });
+      } finally {
+        if (activeAdminRefreshAbort === ctrl) activeAdminRefreshAbort = null;
+      }
+      if (!adminRefreshRes.ok) {
+        throw new Error('Admin refresh token rejected');
+      }
+      const adminRefreshData = await adminRefreshRes.json();
+      const tok =
+        adminRefreshData?.data?.tokens?.accessToken ||
+        adminRefreshData?.tokens?.accessToken;
+      const freshAdminUser = adminRefreshData?.data?.user || adminRefreshData?.user;
+      if (!tok) {
+        throw new Error('No admin access token returned');
+      }
+      if (adminTokenStore.getEpoch() !== adminStartEpoch) {
+        throw new Error('Admin session changed during token refresh (logout or newer login)');
+      }
+      adminTokenStore.setAuth({
+        accessToken: tok,
+        user: freshAdminUser || adminTokenStore.getUser()
+      });
+      return tok;
+    });
+    isAdminRefreshing = false;
+    processAdminRefreshQueue(null, freshAdminToken);
+    return freshAdminToken;
+  } catch (adminRefreshErr) {
+    isAdminRefreshing = false;
+    processAdminRefreshQueue(adminRefreshErr, null);
+    if (adminTokenStore.getEpoch() === adminStartEpoch) {
+      adminTokenStore.clearAuth();
+      setAdminSessionFlag(false);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('admin:auth:expired'));
+      }
+    }
+    throw adminRefreshErr;
+  }
+}
+
+export async function restoreCustomerSessionToken() {
+  const existing = customerTokenStore.getToken();
+  if (existing) return existing;
+
+  if (isRefreshing) {
+    return new Promise((resolve, reject) => {
+      refreshQueue.push({ resolve, reject });
+    });
+  }
+
+  isRefreshing = true;
+  const custStartEpoch = customerTokenStore.getEpoch();
+  try {
+    const newAccessToken = await runWithCrossTabRefreshLock('nimufly_refresh_customer', async () => {
+      const alreadyPresent = customerTokenStore.getToken();
+      if (alreadyPresent) return alreadyPresent;
+
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      activeCustomerRefreshAbort = ctrl;
+      let refreshRes;
+      try {
+        refreshRes = await fetch(`${resolveApiBaseUrl('/auth/refresh')}/auth/refresh`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest'
+          },
+          body: JSON.stringify({}),
+          credentials: 'include', // Sends HttpOnly cookie automatically
+          ...(ctrl ? { signal: ctrl.signal } : {})
+        });
+      } finally {
+        if (activeCustomerRefreshAbort === ctrl) activeCustomerRefreshAbort = null;
+      }
+
+      if (!refreshRes.ok) {
+        throw new Error('Refresh token was rejected');
+      }
+
+      const refreshData = await refreshRes.json();
+      const tok =
+        refreshData?.data?.tokens?.accessToken ||
+        refreshData?.tokens?.accessToken ||
+        refreshData?.data?.accessToken;
+      const freshUser = refreshData?.data?.user || refreshData?.user;
+
+      if (!tok) {
+        throw new Error('No access token returned from refresh endpoint');
+      }
+      if (customerTokenStore.getEpoch() !== custStartEpoch) {
+        throw new Error('Customer session changed during token refresh (logout or newer login)');
+      }
+
+      // Save fresh token strictly in-memory
+      customerTokenStore.setAuth({
+        accessToken: tok,
+        user: freshUser || customerTokenStore.getUser()
+      });
+      return tok;
+    });
+
+    isRefreshing = false;
+    processRefreshQueue(null, newAccessToken);
+    return newAccessToken;
+  } catch (refreshErr) {
+    isRefreshing = false;
+    processRefreshQueue(refreshErr, null);
+    if (customerTokenStore.getEpoch() === custStartEpoch) {
+      customerTokenStore.clearAuth();
+      clearCustomerSessionFlag();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('auth:expired'));
+      }
+    }
+    throw refreshErr;
+  }
+}
+
 /**
- * Performs a normalized HTTP request to the backend API with automatic 401 token refresh
+ * Performs a normalized HTTP request to the backend API with explicit auth-context isolation
+ * and automatic 401 token refresh for customer sessions.
  */
 export async function apiClient(
   endpoint,
-  { method = 'GET', body, headers = {}, params, _isRetry = false } = {}
+  { method = 'GET', body, headers = {}, params, authContext = AUTH_CONTEXTS.AUTO, _isRetry = false } = {}
 ) {
-  let url = `${API_CONFIG.BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+  const baseUrl = resolveApiBaseUrl(endpoint);
+  let url = `${baseUrl}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
 
   if (params && Object.keys(params).length > 0) {
     const searchParams = new URLSearchParams();
@@ -140,16 +494,46 @@ export async function apiClient(
     }
   }
 
-  // Determine token: Admin token for /admin endpoints, in-memory customer token for customer endpoints
-  const token = endpoint.includes('/admin')
-    ? adminTokenStore.getToken() || customerTokenStore.getToken()
-    : customerTokenStore.getToken() || adminTokenStore.getToken();
+  // Explicit auth context resolution: admin vs customer vs unauthenticated
+  const effectiveContext = resolveAuthContext(endpoint, authContext);
+  const token =
+    effectiveContext === AUTH_CONTEXTS.ADMIN
+      ? adminTokenStore.getToken()
+      : effectiveContext === AUTH_CONTEXTS.CUSTOMER
+        ? customerTokenStore.getToken()
+        : null;
+
+  // Ensure hosted testing token is hydrated after a page reload before uploads/API calls run
+  const normalizedEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  const isHostedTestingEndpoint =
+    normalizedEndpoint === '/auth/testing' || normalizedEndpoint.startsWith('/auth/testing/');
+  if (!isHostedTestingEndpoint && !hostedTestTokenStore.getToken()) {
+    let waitPromise = hostedTestingHydrationPromise;
+    if (!waitPromise && !hostedTestingHydrationAttempted && hostedTestingHydrator && typeof window !== 'undefined') {
+      hostedTestingHydrationAttempted = true;
+      try {
+        waitPromise = hostedTestingHydrator();
+      } catch {
+        waitPromise = null;
+      }
+    }
+    if (waitPromise) {
+      try {
+        await waitPromise;
+      } catch {
+        // Ignore hydration failure so normal request handling continues
+      }
+    }
+  }
 
   const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
+  const hostedTestToken = hostedTestTokenStore.getToken();
   const requestHeaders = {
     ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     Accept: 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(hostedTestToken ? { 'X-Hosted-Test-Token': hostedTestToken } : {}),
     ...headers
   };
 
@@ -160,7 +544,11 @@ export async function apiClient(
     const response = await fetch(url, {
       method,
       headers: requestHeaders,
-      body: isFormData ? body : (body ? JSON.stringify(body) : undefined),
+      body: isFormData
+        ? body
+        : (body !== undefined && body !== null
+          ? (typeof body === 'string' ? body : JSON.stringify(body))
+          : undefined),
       signal: controller.signal,
       credentials: 'include' // Always include cookies for cross-origin and HttpOnly refresh token
     });
@@ -177,62 +565,67 @@ export async function apiClient(
     }
 
     if (!response.ok) {
-      // 401 Token Refresh Interceptor (Works seamlessly with HttpOnly cookie)
+      // 401 Token Refresh Interceptor (Customer context only; Admin context clears stale admin store)
       const isAuthEndpoint =
         endpoint.includes('/auth/refresh') ||
         endpoint.includes('/auth/login') ||
         endpoint.includes('/auth/register') ||
+        endpoint === '/auth/google' ||
         endpoint.includes('/auth/forgot-password') ||
         endpoint.includes('/auth/reset-password');
 
       if (response.status === 401 && !_isRetry && !isAuthEndpoint) {
-        if (isRefreshing) {
-          // Another request is already refreshing; queue this request
-          return new Promise((resolve, reject) => {
-            refreshQueue.push({ resolve, reject });
-          }).then((freshToken) => {
+        const errorMessage =
+          (typeof responseData === 'object' && responseData !== null
+            ? responseData.message || responseData.error
+            : responseData) || `Request failed with status ${response.status}`;
+
+        if (effectiveContext === AUTH_CONTEXTS.NONE) {
+          throw new ApiError(errorMessage, 401, responseData);
+        }
+
+        if (effectiveContext === AUTH_CONTEXTS.ADMIN) {
+          if (!hasAdminSessionFlag()) {
+            adminTokenStore.clearAuth();
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('admin:auth:expired'));
+            }
+            throw new ApiError('Your admin session has expired. Please sign in again.', 401, responseData);
+          }
+
+          try {
+            const freshAdminToken = await restoreAdminSessionToken();
             return apiClient(endpoint, {
               method,
               body,
-              headers: { ...headers, Authorization: `Bearer ${freshToken}` },
+              headers: { ...headers, Authorization: `Bearer ${freshAdminToken}` },
               params,
+              authContext: effectiveContext,
               _isRetry: true
             });
-          });
+          } catch {
+            throw new ApiError('Your admin session has expired. Please sign in again.', 401, responseData);
+          }
         }
 
-        isRefreshing = true;
+        // Customer context: only attempt refresh if the client had an active customer session
+        const hasSession = (() => {
+          try {
+            return (
+              (typeof localStorage !== 'undefined' && localStorage.getItem('nimufly_has_session') === 'true') ||
+              Boolean(customerTokenStore.getToken())
+            );
+          } catch {
+            return Boolean(customerTokenStore.getToken());
+          }
+        })();
+
+        if (!hasSession) {
+          throw new ApiError(errorMessage, 401, responseData);
+        }
+
         try {
-          const refreshRes = await fetch(`${API_CONFIG.BASE_URL}/auth/refresh`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({}),
-            credentials: 'include' // Sends HttpOnly cookie automatically
-          });
-
-          if (!refreshRes.ok) {
-            throw new Error('Refresh token was rejected');
-          }
-
-          const refreshData = await refreshRes.json();
-          const newAccessToken =
-            refreshData?.data?.tokens?.accessToken ||
-            refreshData?.tokens?.accessToken ||
-            refreshData?.data?.accessToken;
-          const freshUser = refreshData?.data?.user || refreshData?.user;
-
-          if (!newAccessToken) {
-            throw new Error('No access token returned from refresh endpoint');
-          }
-
-          // Save fresh token strictly in-memory
-          customerTokenStore.setAuth({
-            accessToken: newAccessToken,
-            user: freshUser || customerTokenStore.getUser()
-          });
-
-          isRefreshing = false;
-          processRefreshQueue(null, newAccessToken);
+          const newAccessToken = await restoreCustomerSessionToken();
 
           // Retry the original request with the fresh in-memory access token
           return apiClient(endpoint, {
@@ -240,15 +633,10 @@ export async function apiClient(
             body,
             headers: { ...headers, Authorization: `Bearer ${newAccessToken}` },
             params,
+            authContext: effectiveContext,
             _isRetry: true
           });
-        } catch (refreshErr) {
-          isRefreshing = false;
-          processRefreshQueue(refreshErr, null);
-          customerTokenStore.clearAuth();
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('auth:expired'));
-          }
+        } catch {
           throw new ApiError('Your session has expired. Please sign in again.', 401);
         }
       }

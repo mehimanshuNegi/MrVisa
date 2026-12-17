@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -31,7 +31,8 @@ import {
   Ship,
   ChevronRight
 } from 'lucide-react';
-import { documentationService, documentService } from '../../services';
+import { documentationService, documentService, authService, paymentService } from '../../services';
+import { useAuth } from '../../context/AuthContext';
 import { validateName } from '../../utils/nameValidator';
 import { validateEmail } from '../../utils/emailValidator';
 import { validatePhone } from '../../utils/phoneValidator';
@@ -121,8 +122,9 @@ const FALLBACK_SERVICES = {
     shortDescription: '10-digit DGFT Import Export Code license for global trade and international business.',
     description: 'Obtain your official 10-digit Import Export Code issued by the Directorate General of Foreign Trade (DGFT), Ministry of Commerce.',
     processingTime: '1–2 Business Days',
-    price: 1499,
+    governmentFee: 500,
     serviceFee: 1499,
+    price: 1999,
     currency: 'INR',
     requirements: [
       { id: 'req_entity', title: 'Entity Type', category: 'Entity Selection', required: true, inputType: 'select', options: ['Proprietorship', 'Partnership', 'Company', 'LLP'] },
@@ -173,35 +175,62 @@ const FORM_STEPS = [
 export default function DocumentationApplyPlaceholderPage() {
   const { slug } = useParams();
   const navigate = useNavigate();
+  const { user, refreshUser } = useAuth();
   const [service, setService] = useState(null);
+  const [liveQuote, setLiveQuote] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [checkoutSessionId] = useState(() => `chk_doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
 
   // Multi-step navigation state (1: Contact, 2: Questionnaire, 3: Documents, 4: Review)
   const [currentStep, setCurrentStep] = useState(1);
 
   // Applicant contact form state
   const [applicant, setApplicant] = useState({
-    name: '',
-    email: '',
-    phone: ''
+    name: user?.name || '',
+    email: user?.email || '',
+    phone: user?.phone || ''
   });
   const [applicantErrors, setApplicantErrors] = useState({});
-  const [emailFormatValid, setEmailFormatValid] = useState(false);
-  const [mobileFormatValid, setMobileFormatValid] = useState(false);
+  const [emailFormatValid, setEmailFormatValid] = useState(Boolean(user?.email));
+  const [mobileFormatValid, setMobileFormatValid] = useState(Boolean(user?.phone));
 
-  // Dynamic answers to text/select/date requirement fields: { [fieldId]: string }
+  // Dynamic answers to text/select/date/multi-select requirement fields
   const [fieldAnswers, setFieldAnswers] = useState({});
   const [fieldErrors, setFieldErrors] = useState({});
 
-  // Uploaded document records: { [reqId]: { storageKey, documentId, name, originalFilename, fileSize, mimeType, uploaded, error, isUploading } }
+  // Uploaded document records
   const [documentStates, setDocumentStates] = useState({});
   const [documentErrors, setDocumentErrors] = useState({});
   const fileInputRefs = useRef({});
 
-  // Submission state
+  // OTP + Checkout + Payment states
+  const [otpModalOpen, setOtpModalOpen] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpLoading, setOtpLoading] = useState(false);
+  const [otpError, setOtpError] = useState('');
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [verifiedTokenState, setVerifiedTokenState] = useState({ phone: '', token: '' });
+  const [createdOrder, setCreatedOrder] = useState(null);
+  const [priceChangedNotice, setPriceChangedNotice] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submissionSuccess, setSubmissionSuccess] = useState(null);
   const [submitError, setSubmitError] = useState('');
+
+  useEffect(() => {
+    if (!user) return;
+    setApplicant((prev) => ({
+      name: prev.name || user.name || '',
+      email: prev.email || user.email || '',
+      phone: prev.phone || user.phone || ''
+    }));
+  }, [user]);
+
+  useEffect(() => {
+    if (otpCooldown <= 0) return undefined;
+    const timer = setTimeout(() => setOtpCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [otpCooldown]);
 
   // Scroll to top on step changes
   useEffect(() => {
@@ -226,6 +255,19 @@ export default function DocumentationApplyPlaceholderPage() {
 
         if (isMounted && data) {
           setService(data);
+          try {
+            if (data._id || data.slug) {
+              const qRes = await documentationService.quoteRequest({
+                serviceId: data._id || undefined,
+                serviceSlug: data.slug || slug
+              });
+              if (isMounted && qRes?.quote) {
+                setLiveQuote(qRes.quote);
+              }
+            }
+          } catch {
+            // Live quote unavailable when service inactive or offline
+          }
 
           const initialDocs = {};
           const initialAnswers = {};
@@ -235,7 +277,8 @@ export default function DocumentationApplyPlaceholderPage() {
 
           reqs.forEach((r, idx) => {
             const key = r._id || r.id || `req_${idx}`;
-            if (r.inputType === 'file' || !r.inputType) {
+            const it = String(r.inputType || 'file').toLowerCase();
+            if (it === 'file') {
               initialDocs[key] = {
                 storageKey: '',
                 documentId: '',
@@ -246,10 +289,11 @@ export default function DocumentationApplyPlaceholderPage() {
                 isUploading: false,
                 error: null
               };
+            } else if (it === 'multi-select' || it === 'checkbox') {
+              initialAnswers[key] = [];
             } else {
               initialAnswers[key] = '';
-              // Sensible initial dropdown selections
-              if (r.inputType === 'select' && Array.isArray(r.options) && r.options.length > 0) {
+              if (it === 'select' && Array.isArray(r.options) && r.options.length > 0) {
                 initialAnswers[key] = r.options[0];
               }
             }
@@ -281,7 +325,7 @@ export default function DocumentationApplyPlaceholderPage() {
   }, [service, slug]);
 
   // Helper to determine if a conditional requirement is currently visible
-  const isRequirementVisible = (req) => {
+  const isRequirementVisible = useCallback((req) => {
     if (!req.conditionField || !req.conditionValue) return true;
 
     // Find the value of conditionField in answers or applicant
@@ -314,21 +358,21 @@ export default function DocumentationApplyPlaceholderPage() {
     const targets = req.conditionValue.split(',').map((t) => t.trim().toLowerCase());
     const valLower = String(currentVal).toLowerCase().trim();
     return targets.some((target) => valLower.includes(target) || target.includes(valLower));
-  };
+  }, [allRequirements, fieldAnswers, applicant]);
 
   // Filtered visible question fields (non-file)
   const visibleQuestionFields = useMemo(() => {
     return allRequirements
       .filter((r) => r.inputType && r.inputType !== 'file')
       .filter(isRequirementVisible);
-  }, [allRequirements, fieldAnswers, applicant]);
+  }, [allRequirements, isRequirementVisible]);
 
   // Filtered visible document uploads
   const visibleDocumentFields = useMemo(() => {
     return allRequirements
       .filter((r) => r.inputType === 'file' || !r.inputType)
       .filter(isRequirementVisible);
-  }, [allRequirements, fieldAnswers, applicant]);
+  }, [allRequirements, isRequirementVisible]);
 
   // Group questionnaire fields by category
   const categorizedQuestions = useMemo(() => {
@@ -371,6 +415,9 @@ export default function DocumentationApplyPlaceholderPage() {
     if (field === 'phone') {
       const check = validatePhone(value);
       setMobileFormatValid(check.isValid);
+      if (verifiedTokenState.phone && verifiedTokenState.phone !== value.trim()) {
+        setVerifiedTokenState({ phone: '', token: '' });
+      }
       if (applicantErrors.phone) {
         setApplicantErrors((prev) => {
           const next = { ...prev };
@@ -490,11 +537,14 @@ export default function DocumentationApplyPlaceholderPage() {
       const formData = new FormData();
       formData.append('file', file);
       formData.append('documentType', doc.title || 'Documentation File');
+      formData.append('documentCategory', 'SUPPORTING');
+      formData.append('requirementKey', key);
       formData.append('serviceType', 'DOCUMENTATION');
+      formData.append('checkoutSessionId', checkoutSessionId);
       if (service?._id) formData.append('serviceId', service._id);
       if (prevStorageKey) formData.append('previousStorageKey', prevStorageKey);
 
-      const result = await documentService.uploadDocumentDirect(formData);
+      const result = await documentService.uploadDocumentDirect(formData, '', { checkoutSessionId });
 
       if (!result || !result.storageKey) {
         throw new Error('Upload was not confirmed by Cloudflare storage server.');
@@ -577,7 +627,9 @@ export default function DocumentationApplyPlaceholderPage() {
       if (isReq) {
         const key = q._id || q.id;
         const val = fieldAnswers[key];
-        const strVal = typeof val === 'string' ? val.trim() : (val !== undefined && val !== null ? String(val).trim() : '');
+        const strVal = Array.isArray(val)
+          ? val.filter(Boolean).join(', ')
+          : (typeof val === 'string' ? val.trim() : (val !== undefined && val !== null ? String(val).trim() : ''));
         if (!strVal) {
           errors[key] = `${q.title} is required.`;
         }
@@ -628,11 +680,225 @@ export default function DocumentationApplyPlaceholderPage() {
     }
   };
 
-  // Final Submission to Backend
+  const govFeeAmount = liveQuote
+    ? Number(liveQuote.governmentFee || 0)
+    : Number(service?.governmentFee || 0);
+  const svcFeeAmount = liveQuote
+    ? Number(liveQuote.serviceFee || 0)
+    : Number(service?.serviceFee !== undefined ? service.serviceFee : (service?.price || 0));
+  const additionalAmount = liveQuote
+    ? Number(liveQuote.additionalCharges || 0)
+    : Number(service?.additionalCharges || 0);
+  const totalPayableAmount = liveQuote
+    ? Number(liveQuote.totalAmount || 0)
+    : (govFeeAmount + svcFeeAmount + additionalAmount);
+
+  const openPaymentCheckout = async (order) => {
+    const orderIdRef = order._id || order.id || order.requestId;
+    if (order.paymentStatus === 'NO_PAYMENT_REQUIRED' || order.paymentStatus === 'SUCCESS' || totalPayableAmount === 0) {
+      setSubmissionSuccess(order);
+      return;
+    }
+
+    const paymentInit = await paymentService.createPaymentOrder({
+      resourceType: 'DOCUMENTATION_REQUEST',
+      resourceId: orderIdRef,
+      paymentMethod: 'UPI',
+      paymentStage: 'FULL_ORDER'
+    });
+
+    if (paymentInit?.noPaymentRequired) {
+      setSubmissionSuccess(order);
+      return;
+    }
+
+    if (paymentInit?.provider === 'MOCK' || String(paymentInit?.orderId || '').startsWith('order_mock_')) {
+      const verifyRes = await paymentService.verifyPayment({
+        orderId: paymentInit.orderId,
+        paymentId: `pay_mock_${Date.now()}`,
+        signature: `sig_mock_${Date.now()}`,
+        resourceType: 'DOCUMENTATION_REQUEST',
+        resourceId: orderIdRef
+      });
+      setSubmissionSuccess(verifyRes?.order ? { ...order, ...verifyRes.order } : order);
+      return;
+    }
+
+    const loaded = await paymentService.loadRazorpayScript();
+    if (!loaded || !window.Razorpay) {
+      throw new Error('Unable to load Razorpay Checkout. Please check your connection and retry payment from your order summary.');
+    }
+
+    await new Promise((resolve, reject) => {
+      const rzp = new window.Razorpay({
+        key: paymentInit.keyId,
+        amount: paymentInit.amountPaise,
+        currency: paymentInit.currency || 'INR',
+        name: 'NimuFly',
+        description: `${serviceTitle} (${order.requestId || order.referenceNumber})`,
+        order_id: paymentInit.orderId,
+        prefill: {
+          name: applicant.name.trim(),
+          email: applicant.email.trim(),
+          contact: applicant.phone.trim()
+        },
+        handler: async (response) => {
+          try {
+            const verifyRes = await paymentService.verifyPayment({
+              orderId: response.razorpay_order_id,
+              paymentId: response.razorpay_payment_id,
+              signature: response.razorpay_signature,
+              resourceType: 'DOCUMENTATION_REQUEST',
+              resourceId: orderIdRef
+            });
+            setSubmissionSuccess(verifyRes?.order ? { ...order, ...verifyRes.order } : { ...order, paymentStatus: 'SUCCESS' });
+            resolve();
+          } catch (vErr) {
+            reject(vErr);
+          }
+        },
+        modal: {
+          ondismiss: () => reject(new Error('Payment cancelled before completion. Click Continue to Payment to retry safely.'))
+        }
+      });
+      rzp.on('payment.failed', (resp) => {
+        reject(new Error(resp?.error?.description || 'Payment failed at gateway. Please retry safely.'));
+      });
+      rzp.open();
+    });
+  };
+
+  const finalizeOrderAndPay = async (verificationTokenOverride = '') => {
+    setSubmitError('');
+    setPriceChangedNotice(null);
+    setIsSubmitting(true);
+    try {
+      if (createdOrder) {
+        await openPaymentCheckout(createdOrder);
+        return;
+      }
+
+      const docsToSubmit = Object.entries(documentStates)
+        .filter(([_, state]) => state.uploaded && state.storageKey)
+        .map(([key, state]) => {
+          const reqItem = allRequirements.find((r) => (r._id || r.id) === key);
+          return {
+            requirementKey: key,
+            documentId: state.documentId || '',
+            documentType: reqItem?.title || state.name || 'Supporting Document',
+            name: state.name || state.originalFilename || 'Document',
+            originalFilename: state.originalFilename || state.name,
+            storageKey: state.storageKey,
+            mimeType: state.mimeType,
+            fileSize: state.fileSize
+          };
+        });
+
+      const formattedAnswers = { ...fieldAnswers };
+      visibleQuestionFields.forEach((q) => {
+        const key = q._id || q.id;
+        if (fieldAnswers[key] !== undefined) {
+          formattedAnswers[q.title] = Array.isArray(fieldAnswers[key])
+            ? fieldAnswers[key].join(', ')
+            : fieldAnswers[key];
+        }
+      });
+
+      const payload = {
+        serviceId: service?._id || undefined,
+        serviceSlug: service?.slug || slug,
+        checkoutSessionId,
+        verificationToken: verificationTokenOverride || verifiedTokenState.token,
+        expectedTotalAmount: liveQuote ? liveQuote.totalAmount : totalPayableAmount,
+        expectedPricingUpdatedAt: liveQuote?.pricingUpdatedAt || service?.updatedAt || undefined,
+        applicant: {
+          name: applicant.name.trim(),
+          email: applicant.email.trim(),
+          phone: applicant.phone.trim()
+        },
+        details: formattedAnswers,
+        documents: docsToSubmit
+      };
+
+      const order = await documentationService.submitRequest(payload);
+      setCreatedOrder(order);
+      await openPaymentCheckout(order);
+    } catch (err) {
+      const apiErrors = err?.errors || err?.response?.data?.errors;
+      if (err?.status === 409 && Array.isArray(apiErrors) && apiErrors[0]?.code === 'PRICE_CHANGED' && apiErrors[0]?.quote) {
+        setLiveQuote(apiErrors[0].quote);
+        setPriceChangedNotice(apiErrors[0].quote);
+        setSubmitError('Service pricing was updated by an administrator. Please review the updated total below and confirm to continue.');
+      } else {
+        setSubmitError(err?.response?.data?.message || err?.message || 'Failed to complete order. Please retry.');
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSendCheckoutOtp = async () => {
+    setOtpError('');
+    const phoneCheck = validatePhone(applicant.phone);
+    if (!phoneCheck.isValid) {
+      setOtpError(phoneCheck.error || 'Please enter a valid 10-digit mobile number.');
+      return;
+    }
+    setOtpLoading(true);
+    try {
+      await authService.sendVerificationOtp({
+        target: applicant.phone.trim(),
+        type: 'PHONE',
+        purpose: 'CHECKOUT_OTP',
+        checkoutSessionId,
+        serviceType: 'DOCUMENTATION'
+      });
+      setOtpSent(true);
+      setOtpCooldown(60);
+    } catch (err) {
+      setOtpError(err?.message || 'Failed to send verification code.');
+    } finally {
+      setOtpLoading(false);
+    }
+  };
+
+  const handleVerifyCheckoutOtp = async (e) => {
+    e?.preventDefault();
+    setOtpError('');
+    if (!/^\d{6}$/.test(otpCode.trim())) {
+      setOtpError('Please enter the 6-digit verification code.');
+      return;
+    }
+    setOtpLoading(true);
+    try {
+      const verifyRes = await authService.verifyOtp({
+        target: applicant.phone.trim(),
+        type: 'PHONE',
+        code: otpCode.trim(),
+        purpose: 'CHECKOUT_OTP',
+        checkoutSessionId,
+        serviceType: 'DOCUMENTATION',
+        applicantName: applicant.name.trim(),
+        contactName: applicant.name.trim(),
+        applicantEmail: applicant.email.trim()
+      });
+      const token = verifyRes?.verificationToken;
+      if (!token) throw new Error('Verification proof was not returned by server.');
+      setVerifiedTokenState({ phone: applicant.phone.trim(), token });
+      setOtpModalOpen(false);
+      await refreshUser?.();
+      await finalizeOrderAndPay(token);
+    } catch (err) {
+      setOtpError(err?.message || 'Invalid or expired verification code.');
+    } finally {
+      setOtpLoading(false);
+    }
+  };
+
+  // Final Checkout Button Click
   const handleSubmitApplication = async () => {
     setSubmitError('');
 
-    // Re-verify all steps before submitting
     if (!validateStep1()) {
       setCurrentStep(1);
       return;
@@ -646,61 +912,27 @@ export default function DocumentationApplyPlaceholderPage() {
       return;
     }
 
-    setIsSubmitting(true);
+    if (createdOrder) {
+      await finalizeOrderAndPay(verifiedTokenState.token);
+      return;
+    }
 
-    try {
-      const docsToSubmit = Object.entries(documentStates)
-        .filter(([_, state]) => state.uploaded && state.storageKey)
-        .map(([key, state]) => {
-          const reqItem = allRequirements.find((r) => (r._id || r.id) === key);
-          return {
-            documentType: reqItem?.title || state.name || 'Supporting Document',
-            name: state.name || state.originalFilename || 'Document',
-            originalFilename: state.originalFilename || state.name,
-            storageKey: state.storageKey,
-            mimeType: state.mimeType,
-            fileSize: state.fileSize
-          };
-        });
+    if (verifiedTokenState.token && verifiedTokenState.phone === applicant.phone.trim()) {
+      await finalizeOrderAndPay(verifiedTokenState.token);
+      return;
+    }
 
-      // Format answers map cleanly with readable labels
-      const formattedAnswers = { ...fieldAnswers };
-      visibleQuestionFields.forEach((q) => {
-        const key = q._id || q.id;
-        if (fieldAnswers[key] !== undefined) {
-          formattedAnswers[q.title] = fieldAnswers[key];
-        }
-      });
-
-      const payload = {
-        serviceId: service?._id || null,
-        serviceSlug: service?.slug || slug,
-        serviceTitle: service?.title || (slug ? slug.replace(/-/g, ' ').toUpperCase() : 'Documentation Service'),
-        applicant: {
-          name: applicant.name.trim(),
-          email: applicant.email.trim(),
-          phone: applicant.phone.trim()
-        },
-        details: formattedAnswers,
-        documents: docsToSubmit,
-        price: service?.serviceFee || service?.price || 999
-      };
-
-      const result = await documentationService.submitRequest(payload);
-      setSubmissionSuccess(result);
-    } catch (err) {
-      console.error('Submission error:', err);
-      const errMsg = err?.response?.data?.message || err?.message || 'Failed to submit application. Please check all fields and try again.';
-      setSubmitError(errMsg);
-    } finally {
-      setIsSubmitting(false);
+    // Open mobile OTP modal and automatically send code
+    setOtpModalOpen(true);
+    setOtpCode('');
+    setOtpError('');
+    if (!otpSent && otpCooldown === 0) {
+      handleSendCheckoutOtp();
     }
   };
 
   const serviceTitle = service?.title || (slug ? slug.replace(/-/g, ' ').toUpperCase() : 'Documentation Service');
-  const servicePrice = service?.serviceFee !== undefined
-    ? `₹${Number(service.serviceFee).toLocaleString('en-IN')}`
-    : (service?.price ? `₹${Number(service.price).toLocaleString('en-IN')}` : '₹999');
+  const servicePrice = `₹${Number(totalPayableAmount || 0).toLocaleString('en-IN')}`;
 
   const formatBytes = (bytes) => {
     if (!bytes) return '';
@@ -783,16 +1015,16 @@ export default function DocumentationApplyPlaceholderPage() {
           {/* Actions */}
           <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
             <Link
+              to="/account"
+              className="w-full sm:w-auto px-6 py-2.5 rounded-full bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold transition text-center shadow-xs"
+            >
+              Track Order in My Account
+            </Link>
+            <Link
               to="/documentation"
               className="w-full sm:w-auto px-6 py-2.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition text-center"
             >
-              Back to Documentation Services
-            </Link>
-            <Link
-              to="/"
-              className="w-full sm:w-auto px-6 py-2.5 rounded-full bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold transition text-center shadow-xs"
-            >
-              Return to Homepage
+              Browse Documentation Services
             </Link>
           </div>
         </div>
@@ -850,7 +1082,7 @@ export default function DocumentationApplyPlaceholderPage() {
             </div>
             <div className="flex items-center gap-1.5 text-slate-400">
               <Lock size={12} className="text-[#2563EB]" />
-              <span>Encrypted Cloudflare R2 Storage</span>
+              <span>Private Encrypted Storage</span>
             </div>
           </div>
         </div>
@@ -1094,8 +1326,38 @@ export default function DocumentationApplyPlaceholderPage() {
                               {field.title} {isRequired ? <span className="text-rose-500">*</span> : <span className="text-[10px] text-slate-400 font-normal">(Optional)</span>}
                             </label>
 
-                            {/* SELECT INPUT */}
-                            {field.inputType === 'select' ? (
+                            {/* MULTI-SELECT / CHECKBOX INPUT */}
+                            {['multi-select', 'checkbox'].includes(String(field.inputType || '').toLowerCase()) ? (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {(field.options || []).map((opt, i) => {
+                                  const currentArr = Array.isArray(fieldAnswers[key]) ? fieldAnswers[key] : [];
+                                  const checked = currentArr.includes(opt);
+                                  return (
+                                    <label
+                                      key={i}
+                                      className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition ${
+                                        checked
+                                          ? 'border-[#2563EB] bg-blue-50/70 text-[#082B61]'
+                                          : 'border-slate-200 bg-slate-50/50 text-slate-700 hover:bg-slate-100/70'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => {
+                                          const next = checked
+                                            ? currentArr.filter((v) => v !== opt)
+                                            : [...currentArr, opt];
+                                          handleAnswerChange(key, next);
+                                        }}
+                                        className="rounded border-slate-300 text-[#2563EB]"
+                                      />
+                                      <span>{opt}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            ) : field.inputType === 'select' ? (
                               <select
                                 value={fieldAnswers[key] || ''}
                                 onChange={(e) => handleAnswerChange(key, e.target.value)}
@@ -1189,7 +1451,7 @@ export default function DocumentationApplyPlaceholderPage() {
             <div>
               <h2 className="text-lg sm:text-xl font-extrabold text-[#082B61]">3. Upload Supporting Documents</h2>
               <p className="text-xs text-slate-500 font-medium mt-1">
-                Upload clear, high-resolution scans or photos. Files are directly stored in private, encrypted Cloudflare R2 storage.
+                Upload clear, high-resolution scans or photos. Files are stored securely with private encrypted access.
               </p>
             </div>
 
@@ -1267,7 +1529,7 @@ export default function DocumentationApplyPlaceholderPage() {
                                 {docState.isUploading ? (
                                   <div className="flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-50 text-[#2563EB] text-xs font-bold border border-blue-200">
                                     <Loader2 size={14} className="animate-spin" />
-                                    <span>Uploading to Cloudflare...</span>
+                                    <span>Uploading securely...</span>
                                   </div>
                                 ) : docState.uploaded ? (
                                   <div className="flex items-center gap-2">
@@ -1416,7 +1678,9 @@ export default function DocumentationApplyPlaceholderPage() {
                       <div key={key}>
                         <span className="text-slate-400 font-medium block text-[10px]">{q.title}</span>
                         <span className="font-bold text-slate-800">
-                          {val ? String(val) : <em className="text-slate-400 font-normal">Not provided</em>}
+                          {Array.isArray(val)
+                            ? (val.length > 0 ? val.join(', ') : <em className="text-slate-400 font-normal">Not provided</em>)
+                            : (val ? String(val) : <em className="text-slate-400 font-normal">Not provided</em>)}
                         </span>
                       </div>
                     );
@@ -1475,14 +1739,25 @@ export default function DocumentationApplyPlaceholderPage() {
               </div>
             </div>
 
-            {/* Price Confirmation & Disclaimer */}
+            {/* Price Confirmation & Breakdown */}
+            {priceChangedNotice && (
+              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-medium">
+                Price updated to ₹{Number(priceChangedNotice.totalAmount || 0).toLocaleString('en-IN')}. Review the updated summary below and click Continue to Payment to confirm.
+              </div>
+            )}
             <div className="p-5 rounded-2xl bg-blue-50/40 border border-blue-200/60 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <span className="text-[10px] font-bold uppercase tracking-wider text-[#2563EB] block">Payable Summary</span>
-                <h4 className="text-sm font-extrabold text-[#082B61]">{serviceTitle} Professional Fee</h4>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Includes document preparation, consulate standard formatting, and CA/specialist verification.
-                </p>
+                <h4 className="text-sm font-extrabold text-[#082B61]">{serviceTitle} Total Fee</h4>
+                <div className="text-[11px] text-slate-600 mt-1 space-y-0.5">
+                  {govFeeAmount > 0 && (
+                    <p>Official Government / Portal Fee: <strong className="text-[#082B61]">₹{govFeeAmount.toLocaleString('en-IN')}</strong></p>
+                  )}
+                  <p>NimuFly Assistance Fee: <strong className="text-[#082B61]">₹{svcFeeAmount.toLocaleString('en-IN')}</strong></p>
+                  {additionalAmount > 0 && (
+                    <p>Additional Charges: <strong className="text-[#082B61]">₹{additionalAmount.toLocaleString('en-IN')}</strong></p>
+                  )}
+                </div>
               </div>
 
               <div className="shrink-0 text-left sm:text-right">
@@ -1491,12 +1766,12 @@ export default function DocumentationApplyPlaceholderPage() {
               </div>
             </div>
 
-            {/* Step 4 Actions: Final Submit */}
+            {/* Step 4 Actions: Final Submit & Payment */}
             <div className="pt-4 border-t border-slate-100 flex items-center justify-between">
               <button
                 type="button"
                 onClick={handlePrevStep}
-                disabled={isSubmitting}
+                disabled={isSubmitting || Boolean(createdOrder)}
                 className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer disabled:opacity-50"
               >
                 <ArrowLeft size={14} />
@@ -1512,11 +1787,11 @@ export default function DocumentationApplyPlaceholderPage() {
                 {isSubmitting ? (
                   <>
                     <Loader2 size={16} className="animate-spin" />
-                    <span>Submitting Application...</span>
+                    <span>Processing Checkout...</span>
                   </>
                 ) : (
                   <>
-                    <span>Confirm & Submit Application</span>
+                    <span>{totalPayableAmount === 0 ? 'Verify & Submit Order' : createdOrder ? `Retry Payment (${servicePrice})` : `Continue to Payment (${servicePrice})`}</span>
                     <CheckCircle2 size={16} />
                   </>
                 )}
@@ -1526,6 +1801,69 @@ export default function DocumentationApplyPlaceholderPage() {
         )}
 
       </div>
+
+      {/* Mobile OTP Verification Modal */}
+      {otpModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs px-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-xl border border-slate-200 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-extrabold text-[#082B61]">Verify Your Mobile Number</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Enter the 6-digit verification code sent to <strong className="text-[#082B61]">{applicant.phone}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOtpModalOpen(false)}
+                className="text-xs font-bold text-slate-400 hover:text-slate-700 px-2 py-1"
+              >
+                Close
+              </button>
+            </div>
+
+            {otpError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                {otpError}
+              </div>
+            )}
+
+            <form onSubmit={handleVerifyCheckoutOtp} className="space-y-4">
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={otpCode}
+                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="Enter 6-digit OTP"
+                className="w-full px-4 py-3 rounded-xl border border-slate-300 text-center text-lg tracking-[0.4em] font-mono font-bold text-[#082B61] focus:outline-none focus:border-[#2563EB]"
+              />
+
+              <p className="text-[11px] text-slate-500 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200/70">
+                Your verified mobile number will be used to securely access your NimuFly account and manage your applications. If you don't have an account, we'll create one automatically.
+              </p>
+
+              <div className="flex items-center justify-between text-xs">
+                <button
+                  type="button"
+                  disabled={otpLoading || otpCooldown > 0}
+                  onClick={handleSendCheckoutOtp}
+                  className="font-bold text-[#2563EB] hover:underline disabled:text-slate-400 cursor-pointer"
+                >
+                  {otpCooldown > 0 ? `Resend in ${otpCooldown}s` : (otpSent ? 'Resend OTP' : 'Send OTP')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={otpLoading || otpCode.length !== 6}
+                  className="px-6 py-2.5 rounded-full bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold transition disabled:opacity-50 cursor-pointer"
+                >
+                  {otpLoading ? 'Verifying...' : 'Verify & Proceed'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

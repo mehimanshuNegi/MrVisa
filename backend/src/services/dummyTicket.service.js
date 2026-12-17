@@ -5,6 +5,8 @@ import { auditService } from './audit.service.js';
 import { AUDIT_ACTIONS, AUDIT_ENTITIES } from '../constants/statuses.js';
 import { generateSlug } from './country.service.js';
 import { escapeRegex } from '../utils/sanitize.js';
+import { pricingService } from './pricing.service.js';
+import { publicCache } from '../utils/publicCache.js';
 
 class DummyTicketServicesService {
   /**
@@ -17,40 +19,53 @@ class DummyTicketServicesService {
     limit = 50,
     includeDeleted = false
   } = {}) {
-    const filter = {};
-    if (!includeDeleted) filter.isDeleted = false;
+    const cleanPage = Math.max(1, Number(page) || 1);
+    const cleanLimit = Math.min(100, Math.max(1, Number(limit) || 50));
+    const cleanQuery = typeof query === 'string' ? query.trim() : '';
 
-    if (status === 'ACTIVE') filter.isActive = true;
-    if (status === 'INACTIVE') filter.isActive = false;
+    const runQuery = async () => {
+      const filter = {};
+      if (!includeDeleted) filter.isDeleted = false;
 
-    if (query) {
-      const q = escapeRegex(query.trim());
-      filter.$or = [
-        { title: { $regex: q, $options: 'i' } },
-        { slug: { $regex: q, $options: 'i' } },
-        { shortDescription: { $regex: q, $options: 'i' } },
-        { description: { $regex: q, $options: 'i' } }
-      ];
-    }
+      if (status === 'ACTIVE') filter.isActive = true;
+      if (status === 'INACTIVE') filter.isActive = false;
 
-    const skip = (Math.max(1, page) - 1) * limit;
-    const [services, total] = await Promise.all([
-      DummyTicketService.find(filter)
-        .sort({ displayOrder: 1, createdAt: 1 })
-        .skip(skip)
-        .limit(limit),
-      DummyTicketService.countDocuments(filter)
-    ]);
-
-    return {
-      items: services,
-      pagination: {
-        page: Number(page),
-        limit: Number(limit),
-        total,
-        totalPages: Math.ceil(total / limit) || 1
+      if (cleanQuery) {
+        const q = escapeRegex(cleanQuery);
+        filter.$or = [
+          { title: { $regex: q, $options: 'i' } },
+          { slug: { $regex: q, $options: 'i' } },
+          { shortDescription: { $regex: q, $options: 'i' } },
+          { description: { $regex: q, $options: 'i' } }
+        ];
       }
+
+      const skip = (cleanPage - 1) * cleanLimit;
+      const [services, total] = await Promise.all([
+        DummyTicketService.find(filter)
+          .select('-__v')
+          .sort({ displayOrder: 1, createdAt: 1 })
+          .skip(skip)
+          .limit(cleanLimit)
+          .lean(),
+        DummyTicketService.countDocuments(filter)
+      ]);
+
+      return {
+        items: services,
+        pagination: {
+          page: cleanPage,
+          limit: cleanLimit,
+          total,
+          totalPages: Math.ceil(total / cleanLimit) || 1
+        }
+      };
     };
+
+    if (!includeDeleted && !cleanQuery && status === 'ACTIVE') {
+      return publicCache.getOrFetch('dummyTickets', { status, page: cleanPage, limit: cleanLimit }, runQuery);
+    }
+    return runQuery();
   }
 
   /**
@@ -96,31 +111,47 @@ class DummyTicketServicesService {
       uniqueSlug = `${baseSlug}-${counter++}`;
     }
 
-    let price = Number(data.price);
-    if (isNaN(price)) {
-      const raw = String(data.price || '499').replace(/[^0-9]/g, '');
-      price = parseInt(raw, 10) || 499;
+    let parsedPrice = data.price;
+    if (typeof parsedPrice === 'string') {
+      const cleaned = parsedPrice.replace(/[^0-9.]/g, '');
+      parsedPrice = cleaned ? Number(cleaned) : undefined;
     }
+
+    const validatedPricing = pricingService.validateAdminPricingConfig('DUMMY_TICKET_SERVICE', {
+      price: parsedPrice,
+      additionalCharges: data.additionalCharges ?? 0,
+      pricingUnit: data.pricingUnit,
+      maxPassengers: data.maxPassengers ?? 9,
+      maxSegments: data.maxSegments ?? 6,
+      currency: data.currency || 'INR'
+    });
 
     const service = await DummyTicketService.create({
       title,
       slug: uniqueSlug,
       shortDescription: data.shortDescription || '',
       description: data.description || '',
-      price,
-      currency: data.currency || 'INR',
+      price: validatedPricing.price,
+      additionalCharges: validatedPricing.additionalCharges,
+      pricingUnit: validatedPricing.pricingUnit,
+      maxPassengers: validatedPricing.maxPassengers,
+      maxSegments: validatedPricing.maxSegments,
+      supportedItineraryTypes: Array.isArray(data.supportedItineraryTypes) && data.supportedItineraryTypes.length > 0
+        ? data.supportedItineraryTypes
+        : ['One Way', 'Return', 'Multi-City'],
+      limitations: String(data.limitations || '').trim(),
+      currency: validatedPricing.currency,
       type: data.type || 'Round Trip / Onward Reservation',
       deliveryTime: data.deliveryTime || '10–30 Minutes',
-      validity: data.validity || '2–3 Weeks (Live PNR Verifiable)',
+      validity: data.validity || 'Subject to itinerary & airline window',
       icon: data.icon || 'Plane',
       features: Array.isArray(data.features) && data.features.length > 0
         ? data.features
         : [
-            'Live 6-character airline PNR code',
-            'Directly verifiable on airline website',
-            'Embassy & consulate visa compliant',
-            'Delivered instantly via WhatsApp and Email',
-            'Free date modification if visa delayed'
+            'Formatted flight itinerary for visa submissions',
+            'Onward, return, and multi-city itinerary options',
+            'Booking reference details included in PDF delivery',
+            'Delivered digitally to customer account & notifications'
           ],
       displayOrder: Number(data.displayOrder) || 0,
       isActive: data.status === 'INACTIVE' ? false : data.isActive !== false
@@ -134,6 +165,7 @@ class DummyTicketServicesService {
       req
     });
 
+    publicCache.invalidateNamespace('dummyTickets');
     return service;
   }
 
@@ -170,11 +202,53 @@ class DummyTicketServicesService {
     if (Array.isArray(updates.features)) {
       service.features = updates.features.map(f => String(f).trim()).filter(Boolean);
     }
+    if (Array.isArray(updates.supportedItineraryTypes)) {
+      service.supportedItineraryTypes = updates.supportedItineraryTypes;
+    }
+    if (updates.limitations !== undefined) {
+      service.limitations = String(updates.limitations || '').trim();
+    }
 
-    if (updates.price !== undefined) {
-      const raw = String(updates.price).replace(/[^0-9]/g, '');
-      const parsed = parseInt(raw, 10);
-      if (!isNaN(parsed) && parsed >= 0) service.price = parsed;
+    let priceChanged = false;
+    if (
+      updates.price !== undefined ||
+      updates.additionalCharges !== undefined ||
+      updates.pricingUnit !== undefined ||
+      updates.maxPassengers !== undefined ||
+      updates.maxSegments !== undefined ||
+      updates.currency !== undefined
+    ) {
+      let nextPrice = updates.price;
+      if (typeof nextPrice === 'string') {
+        const cleaned = nextPrice.replace(/[^0-9.]/g, '');
+        nextPrice = cleaned ? Number(cleaned) : undefined;
+      }
+      if (nextPrice === undefined) nextPrice = service.price;
+
+      const validatedPricing = pricingService.validateAdminPricingConfig('DUMMY_TICKET_SERVICE', {
+        price: nextPrice,
+        additionalCharges: updates.additionalCharges !== undefined ? updates.additionalCharges : (service.additionalCharges ?? 0),
+        pricingUnit: updates.pricingUnit !== undefined ? updates.pricingUnit : service.pricingUnit,
+        maxPassengers: updates.maxPassengers !== undefined ? updates.maxPassengers : (service.maxPassengers ?? 9),
+        maxSegments: updates.maxSegments !== undefined ? updates.maxSegments : (service.maxSegments ?? 6),
+        currency: updates.currency !== undefined ? updates.currency : (service.currency || 'INR')
+      });
+
+      if (
+        service.price !== validatedPricing.price ||
+        (service.additionalCharges || 0) !== validatedPricing.additionalCharges ||
+        service.pricingUnit !== validatedPricing.pricingUnit ||
+        (service.currency || 'INR') !== validatedPricing.currency
+      ) {
+        priceChanged = true;
+      }
+
+      service.price = validatedPricing.price;
+      service.additionalCharges = validatedPricing.additionalCharges;
+      service.pricingUnit = validatedPricing.pricingUnit;
+      service.maxPassengers = validatedPricing.maxPassengers;
+      service.maxSegments = validatedPricing.maxSegments;
+      service.currency = validatedPricing.currency;
     }
 
     if (updates.status !== undefined) {
@@ -184,9 +258,10 @@ class DummyTicketServicesService {
     }
 
     await service.save();
+    publicCache.invalidateNamespace('dummyTickets');
 
     await auditService.log({
-      action: AUDIT_ACTIONS.UPDATE,
+      action: priceChanged ? AUDIT_ACTIONS.PRICE_UPDATE : AUDIT_ACTIONS.UPDATE,
       entity: AUDIT_ENTITIES.DUMMY_TICKET_SERVICE,
       entityId: service._id,
       previousValues: previous,
@@ -216,6 +291,7 @@ class DummyTicketServicesService {
     service.isDeleted = true;
     service.isActive = false;
     await service.save();
+    publicCache.invalidateNamespace('dummyTickets');
 
     await auditService.log({
       action: AUDIT_ACTIONS.DELETE,

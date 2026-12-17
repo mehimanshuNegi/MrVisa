@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import {
+  createUploadSession,
   uploadDocument,
   getDocumentById,
   getSignedUrl,
@@ -8,21 +9,26 @@ import {
   updateDocumentStatus,
   serveLocalRawFile
 } from '../controllers/document.controller.js';
-import { processPassportOcr } from '../controllers/application.controller.js';
+import { processPassportOcr, ocrPreUploadAdmissionMiddleware } from '../controllers/application.controller.js';
 import { authenticate, optionalAuthenticate, authorize } from '../middleware/auth.middleware.js';
+import { requireHostedTestAccessIfEnabled } from '../middleware/hostedTesting.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
-import { uploadMiddleware, flexibleUploadMiddleware, passportUploadMiddleware } from '../middleware/upload.middleware.js';
+import { flexibleUploadMiddleware, passportUploadMiddleware } from '../middleware/upload.middleware.js';
+import { uploadLimiter } from '../middleware/rateLimiter.middleware.js';
 import { updateDocumentStatusSchema } from '../validators/document.validator.js';
 import { ROLES } from '../constants/roles.js';
 
 const router = Router();
 
-// Passport-first OCR endpoint
-router.post('/passport-ocr', optionalAuthenticate, passportUploadMiddleware, processPassportOcr);
+// Temporary upload session initialization
+router.post('/session', uploadLimiter, optionalAuthenticate, requireHostedTestAccessIfEnabled, createUploadSession);
+
+// Passport-first OCR endpoint (Admission-gated BEFORE buffering)
+router.post('/passport-ocr', uploadLimiter, optionalAuthenticate, requireHostedTestAccessIfEnabled, ocrPreUploadAdmissionMiddleware, passportUploadMiddleware, processPassportOcr);
 
 // 1. Upload document (Attached to application or staged for pre-submission application flow)
-router.post('/', optionalAuthenticate, flexibleUploadMiddleware, uploadDocument);
-router.post('/upload', optionalAuthenticate, flexibleUploadMiddleware, uploadDocument);
+router.post('/', uploadLimiter, optionalAuthenticate, requireHostedTestAccessIfEnabled, flexibleUploadMiddleware, uploadDocument);
+router.post('/upload', uploadLimiter, optionalAuthenticate, requireHostedTestAccessIfEnabled, flexibleUploadMiddleware, uploadDocument);
 
 // 2. Get document metadata (Secured)
 router.get('/:id', authenticate, getDocumentById);

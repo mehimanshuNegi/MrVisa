@@ -65,4 +65,43 @@ export const paymentLimiter = rateLimit({
   }
 });
 
-export default { standardLimiter, authLimiter, refreshLimiter, claimLimiter, paymentLimiter };
+// Stricter limiter for OTP dispatch & verification
+export const otpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 mins
+  max: 20, // 20 OTP actions per 15 mins per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many OTP requests. Please wait before trying again.',
+    errors: []
+  }
+});
+
+// Dedicated limiter for document & passport OCR uploads to protect memory & R2
+export const uploadLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 mins
+  max: 45, // 45 uploads per 15 mins per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many document uploads from this IP. Please try again later.',
+    errors: []
+  }
+});
+
+// Dedicated limiter for private hosted testing unlock endpoint
+export const hostedTestUnlockLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 mins
+  max: 10, // 10 attempts per 15 mins per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many testing access attempts. Please wait 15 minutes before trying again.',
+    errors: []
+  }
+});
+
+export default { standardLimiter, authLimiter, refreshLimiter, claimLimiter, paymentLimiter, otpLimiter, uploadLimiter, hostedTestUnlockLimiter };

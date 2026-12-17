@@ -1,5 +1,11 @@
 import { applicationService } from '../services/application.service.js';
-import { documentService, getSensibleFilename } from '../services/document.service.js';
+import {
+  documentService,
+  getSensibleFilename,
+  resolveUploadSessionToken,
+  resolveCheckoutSessionId,
+  generateUploadSessionToken
+} from '../services/document.service.js';
 import { ApiResponse } from '../utils/apiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { ApiError } from '../utils/apiError.js';
@@ -7,8 +13,12 @@ import { ROLES } from '../constants/roles.js';
 import { sanitizeApplicationForCustomer } from '../utils/sanitize.js';
 
 export const createApplication = asyncHandler(async (req, res) => {
-  const application = await applicationService.createApplication(req.body, req.user || null, req);
-  const responseData = req.user?.role === ROLES.ADMIN ? application : sanitizeApplicationForCustomer(application);
+  if (!req.user) {
+    throw ApiError.unauthorized('Customer authentication is required to submit an application.');
+  }
+  const application = await applicationService.createApplication(req.body, req.user, req);
+  const isAdmin = req.user.role === ROLES.ADMIN || req.user.role === ROLES.SUPER_ADMIN;
+  const responseData = isAdmin ? application : sanitizeApplicationForCustomer(application);
   return ApiResponse.created(res, responseData, 'Application initialized successfully');
 });
 
@@ -17,20 +27,22 @@ export const getApplications = asyncHandler(async (req, res) => {
     throw ApiError.unauthorized('Authentication required to access applications');
   }
 
-  const { query, status, page, limit } = req.query;
+  const { query, status, queue, page, limit } = req.query;
 
-  // CUSTOMER can strictly only view their own applications
-  const customerId = req.user.role === ROLES.CUSTOMER ? req.user._id : (req.query.customerId || null);
+  // Strictly restrict listing arbitrary customers to ADMIN/SUPER_ADMIN; all others see only own applications
+  const isAdmin = req.user.role === ROLES.ADMIN || req.user.role === ROLES.SUPER_ADMIN;
+  const customerId = isAdmin ? (req.query.customerId || null) : req.user._id;
 
   const result = await applicationService.getApplications({
     customerId,
     query,
     status,
+    queue,
     page,
     limit
   });
 
-  const items = req.user.role === ROLES.ADMIN
+  const items = isAdmin
     ? result.items
     : result.items.map(sanitizeApplicationForCustomer);
 
@@ -41,11 +53,11 @@ export const getApplicationById = asyncHandler(async (req, res) => {
   if (!req.user) {
     throw ApiError.unauthorized('Authentication required to access application details');
   }
-
   const application = await applicationService.getApplicationById(req.params.idOrRef, req.user);
   if (!application) throw ApiError.notFound(`Application '${req.params.idOrRef}' not found`);
 
-  const responseData = req.user.role === ROLES.ADMIN ? application : sanitizeApplicationForCustomer(application);
+  const isAdmin = req.user.role === ROLES.ADMIN || req.user.role === ROLES.SUPER_ADMIN;
+  const responseData = isAdmin ? application : sanitizeApplicationForCustomer(application);
   return ApiResponse.success(res, responseData, 'Application details retrieved');
 });
 
@@ -55,7 +67,8 @@ export const updateApplication = asyncHandler(async (req, res) => {
   }
 
   const application = await applicationService.updateApplication(req.params.idOrRef || req.params.id, req.body, req);
-  const responseData = req.user.role === ROLES.ADMIN ? application : sanitizeApplicationForCustomer(application);
+  const isAdmin = req.user.role === ROLES.ADMIN || req.user.role === ROLES.SUPER_ADMIN;
+  const responseData = isAdmin ? application : sanitizeApplicationForCustomer(application);
   return ApiResponse.success(res, responseData, 'Application updated successfully');
 });
 
@@ -65,7 +78,8 @@ export const submitApplication = asyncHandler(async (req, res) => {
   }
 
   const application = await applicationService.submitApplication(req.params.idOrRef || req.params.id, req.user, req);
-  const responseData = req.user.role === ROLES.ADMIN ? application : sanitizeApplicationForCustomer(application);
+  const isAdmin = req.user.role === ROLES.ADMIN || req.user.role === ROLES.SUPER_ADMIN;
+  const responseData = isAdmin ? application : sanitizeApplicationForCustomer(application);
   return ApiResponse.success(res, responseData, 'Application submitted successfully for consulate review');
 });
 
@@ -73,7 +87,6 @@ export const getApplicationStatus = asyncHandler(async (req, res) => {
   if (!req.user) {
     throw ApiError.unauthorized('Authentication required to check application status');
   }
-
   const statusData = await applicationService.getApplicationStatus(req.params.idOrRef || req.params.id, req.user);
   return ApiResponse.success(res, statusData, 'Application status retrieved successfully');
 });
@@ -88,21 +101,42 @@ export const getApplicationDocuments = asyncHandler(async (req, res) => {
 });
 
 export const uploadDocumentForApplication = asyncHandler(async (req, res) => {
+  if (!req.user) {
+    throw ApiError.unauthorized('Authentication required to upload documents to an application');
+  }
   if (!req.file) {
     throw ApiError.badRequest('No document file was provided');
   }
 
   const applicationId = req.params.idOrRef || req.params.id;
-  const { travellerId, documentType } = req.body;
+  const {
+    travellerId,
+    documentType,
+    documentCategory,
+    requirementKey,
+    correctionRequestId,
+    previousStorageKey,
+    previousDocumentId,
+    supersedesDocumentId
+  } = req.body;
   const verificationKey = req.body.verificationKey || req.headers['x-verification-key'] || '';
+  const uploadSessionToken = resolveUploadSessionToken(req);
+  const checkoutSessionId = resolveCheckoutSessionId(req);
 
   const result = await documentService.uploadDocument({
     applicationId,
     travellerId,
     documentType,
+    documentCategory,
+    requirementKey,
+    correctionRequestId,
     file: req.file,
+    previousStorageKey,
+    previousDocumentId: previousDocumentId || supersedesDocumentId,
     verificationKey,
-    currentUser: req.user || null,
+    uploadSessionToken,
+    checkoutSessionId,
+    currentUser: req.user,
     req
   });
 
@@ -168,14 +202,63 @@ export const updateCustomerAction = asyncHandler(async (req, res) => {
     throw ApiError.unauthorized('Authentication required to perform actions on an application');
   }
 
-  const application = await applicationService.updateApplicationAction(req.params.idOrRef || req.params.id, req.body, req);
-  const responseData = req.user.role === ROLES.ADMIN ? application : sanitizeApplicationForCustomer(application);
+  const application = await applicationService.updateApplicationAction(req.params.idOrRef || req.params.id, req.body, req.user, req);
+  const isAdmin = req.user.role === ROLES.ADMIN || req.user.role === ROLES.SUPER_ADMIN;
+  const responseData = isAdmin ? application : sanitizeApplicationForCustomer(application);
   return ApiResponse.success(res, responseData, 'Action processed successfully');
+});
+
+export const requestApplicationCorrections = asyncHandler(async (req, res) => {
+  const application = await applicationService.requestCorrections(
+    req.params.idOrRef || req.params.id,
+    req.body,
+    req.user,
+    req
+  );
+  return ApiResponse.success(res, application, 'Correction requests created and customer notified');
+});
+
+export const uploadIssuedVisaPdf = asyncHandler(async (req, res) => {
+  if (!req.file) {
+    throw ApiError.badRequest('Issued visa PDF file is required.');
+  }
+  const applicationId = req.params.idOrRef || req.params.id;
+  let applicableTravellerIds = [];
+  if (req.body.applicableTravellerIds) {
+    try {
+      applicableTravellerIds = typeof req.body.applicableTravellerIds === 'string'
+        ? JSON.parse(req.body.applicableTravellerIds)
+        : req.body.applicableTravellerIds;
+    } catch {
+      applicableTravellerIds = String(req.body.applicableTravellerIds).split(',').map((s) => s.trim()).filter(Boolean);
+    }
+  }
+  const result = await documentService.uploadIssuedVisaPdf({
+    applicationId,
+    file: req.file,
+    travellerId: req.body.travellerId || '',
+    applicableTravellerIds,
+    documentName: req.body.documentName || '',
+    currentUser: req.user,
+    req
+  });
+  return ApiResponse.created(res, result, 'Issued visa PDF uploaded successfully');
+});
+
+export const confirmVisaIssuance = asyncHandler(async (req, res) => {
+  const application = await applicationService.confirmVisaIssuance(
+    req.params.idOrRef || req.params.id,
+    req.body,
+    req.user,
+    req
+  );
+  return ApiResponse.success(res, application, 'Visa issuance confirmed successfully');
 });
 
 export const claimGuestApplication = asyncHandler(async (req, res) => {
   const application = await applicationService.claimGuestApplication({
     referenceNumber: req.body.referenceNumber,
+    passportNumber: req.body.passportNumber,
     verificationKey: req.body.verificationKey,
     customerUser: req.user,
     req
@@ -188,29 +271,56 @@ export const claimGuestApplication = asyncHandler(async (req, res) => {
 });
 
 export const submitFeedback = asyncHandler(async (req, res) => {
+  if (!req.user) {
+    throw ApiError.unauthorized('Authentication required to submit feedback');
+  }
   const { rating, comment } = req.body;
   const feedback = await applicationService.submitFeedback(
     req.params.idOrRef || req.params.id,
     { rating, comment },
-    req.user || null
+    req.user
   );
   return ApiResponse.created(res, feedback, 'Thank you for your feedback!');
 });
 
 export const getApplicationFeedback = asyncHandler(async (req, res) => {
+  if (!req.user) {
+    throw ApiError.unauthorized('Authentication required to retrieve feedback');
+  }
   const feedback = await applicationService.getApplicationFeedback(
     req.params.idOrRef || req.params.id,
-    req.user || null
+    req.user
   );
   return ApiResponse.success(res, feedback, 'Application feedback retrieved');
 });
 
-import { passportOcrService } from '../services/passportOcr.service.js';
+import { passportOcrService, MAX_OCR_FILE_SIZE_BYTES } from '../services/passportOcr.service.js';
 import { photoValidationService } from '../services/photoValidation.service.js';
 import { faceConsistencyService } from '../services/faceConsistency.service.js';
 import { storageService } from '../services/storage.service.js';
 import { Visa } from '../models/Visa.js';
 import logger from '../utils/logger.js';
+
+export function ocrPreUploadAdmissionMiddleware(req, res, next) {
+  try {
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(contentLength) && contentLength > MAX_OCR_FILE_SIZE_BYTES + 512 * 1024) {
+      return res.status(400).json({
+        success: false,
+        message: 'Passport upload exceeds the 10 MB maximum limit for scanning.'
+      });
+    }
+    passportOcrService.checkAdmission({
+      fileSizeBytes: Number.isFinite(contentLength) ? Math.min(contentLength, MAX_OCR_FILE_SIZE_BYTES) : 0
+    });
+    return next();
+  } catch (err) {
+    if (err?.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(err.retryAfterSeconds));
+    }
+    return next(err);
+  }
+}
 
 export const processPassportOcr = asyncHandler(async (req, res) => {
   if (!req.file || !req.file.buffer) {
@@ -236,6 +346,18 @@ export const processPassportOcr = asyncHandler(async (req, res) => {
     }
   }
 
+  const uploadSessionToken = resolveUploadSessionToken(req);
+  const checkoutSessionId = resolveCheckoutSessionId(req);
+
+  const disconnectController = new AbortController();
+  const onClientAbort = () => {
+    if (!res.writableEnded) {
+      disconnectController.abort(new Error('Client disconnected during OCR processing'));
+    }
+  };
+  req.on('aborted', onClientAbort);
+  res.on('close', onClientAbort);
+
   try {
     const result = await passportOcrService.processPassport({
       buffer: req.file.buffer,
@@ -244,11 +366,17 @@ export const processPassportOcr = asyncHandler(async (req, res) => {
       userFullName: req.body?.fullName || req.body?.name || '',
       pageType: req.body?.pageType || 'front',
       frontExtractedData,
-      previousStorageKey: req.body?.previousStorageKey || null
+      previousStorageKey: req.body?.previousStorageKey || null,
+      uploadSessionToken,
+      checkoutSessionId,
+      currentUser: req.user || null,
+      signal: disconnectController.signal
     });
 
     return ApiResponse.success(res, result, result.message || 'Passport processing completed');
   } finally {
+    req.off('aborted', onClientAbort);
+    res.off('close', onClientAbort);
     if (req.file) {
       req.file.buffer = null;
     }
@@ -258,6 +386,28 @@ export const processPassportOcr = asyncHandler(async (req, res) => {
 export const processPassportPhoto = asyncHandler(async (req, res) => {
   if (!req.file || !req.file.buffer) {
     throw ApiError.badRequest('Please upload a passport-size photograph (JPG, PNG, or WEBP).');
+  }
+
+  const uploadSessionToken = resolveUploadSessionToken(req) || generateUploadSessionToken();
+  const checkoutSessionId = resolveCheckoutSessionId(req);
+
+  // Authorize replacement target BEFORE modifying or reading R2
+  const replacementTarget = req.body?.previousStorageKey
+    ? await documentService.authorizeReplacementTarget({
+        previousStorageKey: req.body.previousStorageKey,
+        currentUser: req.user || null,
+        uploadSessionToken,
+        checkoutSessionId
+      })
+    : null;
+
+  // Authorize frontStorageKey read BEFORE passing to face consistency service
+  if (req.body?.frontStorageKey) {
+    await documentService.assertCanAccessStorageKey(req.body.frontStorageKey, {
+      currentUser: req.user || null,
+      uploadSessionToken,
+      checkoutSessionId
+    });
   }
 
   // Fetch visa photo requirements if visaId is provided
@@ -273,67 +423,91 @@ export const processPassportPhoto = asyncHandler(async (req, res) => {
     }
   }
 
-  // Clean up previous photo file in R2 if re-uploading
-  if (req.body?.previousStorageKey) {
-    try {
-      await storageService.deleteFile(req.body.previousStorageKey);
-    } catch (err) {
-      logger.warn('Failed to delete previous photo file:', err?.message);
+  // 0. Magic-bytes & HTML/SVG XSS validation BEFORE passing buffer to Sharp image decoding
+  const { validateFilePayload } = await import('../utils/fileValidator.js');
+  try {
+    const payloadInfo = validateFilePayload(
+      req.file.buffer,
+      req.file.originalname || 'passport_photograph.jpg',
+      req.file.mimetype || 'image/jpeg'
+    );
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(payloadInfo.verifiedMime)) {
+      throw ApiError.badRequest('Unable to read this photograph. Please upload a valid image.');
     }
+  } catch (valErr) {
+    logger.warn('[PhotoUpload] Rejected invalid photograph payload', { reason: valErr?.message });
+    throw ApiError.badRequest('Unable to read this photograph. Please upload a valid image.');
   }
 
-  // 1. Run automatic quality and detectable condition validation
-  const validation = await photoValidationService.validatePhoto(req.file.buffer, {
-    photoRequirements
-  });
-
-  // 2. Stage photo safely in R2 private storage
+  let validation;
   let uploadedDocument = null;
+  let faceConsistency = null;
   try {
-    const uploadResult = await storageService.uploadFile({
-      buffer: req.file.buffer,
-      originalFilename: req.file.originalname || 'passport_photograph.jpg',
-      mimeType: req.file.mimetype || 'image/jpeg',
-      folder: 'documents'
+    // 1. Run automatic quality validation
+    validation = await photoValidationService.validatePhoto(req.file.buffer, {
+      photoRequirements
     });
 
-    uploadedDocument = {
-      documentId: `photo_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-      name: 'Passport Size Photograph',
-      documentType: 'PASSPORT_PHOTO',
-      originalFilename: uploadResult.originalFilename,
-      storageKey: uploadResult.storageKey,
-      fileSize: uploadResult.fileSize,
-      mimeType: uploadResult.mimeType
-    };
-  } catch (uploadErr) {
-    logger.warn('Passport photo storage staging notice:', uploadErr?.message);
-  }
+    // 2. Stage photo in private storage ONLY when it passes image-quality validation
+    if (validation.status !== 'INVALID' && validation.canContinue !== false) {
+      let stagedStorageKey = '';
+      try {
+        const uploadResult = await storageService.uploadFile({
+          buffer: req.file.buffer,
+          originalFilename: req.file.originalname || 'passport_photograph.jpg',
+          mimeType: req.file.mimetype || 'image/jpeg',
+          folder: 'documents'
+        });
+        stagedStorageKey = uploadResult.storageKey;
 
-  // 3. Privacy-conscious face consistency check against passport front image
-  let faceConsistency = null;
-  if (req.body?.frontStorageKey) {
-    try {
-      faceConsistency = await faceConsistencyService.comparePassportWithPhoto({
-        photoBuffer: req.file.buffer,
-        frontStorageKey: req.body.frontStorageKey
-      });
-    } catch (faceErr) {
-      logger.warn('Face consistency comparison notice:', faceErr?.message);
+        const staged = await documentService.createStagedDocumentRecord({
+          storageKey: uploadResult.storageKey,
+          originalFilename: uploadResult.originalFilename,
+          mimeType: uploadResult.mimeType,
+          fileSize: uploadResult.fileSize,
+          documentType: 'PASSPORT_PHOTO',
+          name: 'Passport Size Photograph',
+          uploadSessionToken,
+          checkoutSessionId,
+          currentUser: req.user || null
+        });
+
+        if (replacementTarget) {
+          await documentService.finalizeAuthorizedReplacement(replacementTarget);
+        }
+
+        uploadedDocument = {
+          documentId: staged.document._id.toString(),
+          name: 'Passport Size Photograph',
+          documentType: 'PASSPORT_PHOTO',
+          originalFilename: uploadResult.originalFilename,
+          storageKey: uploadResult.storageKey,
+          fileSize: uploadResult.fileSize,
+          mimeType: uploadResult.mimeType,
+          uploadSessionToken: staged.uploadSessionToken
+        };
+      } catch (uploadErr) {
+        if (stagedStorageKey) {
+          await storageService.deleteFile(stagedStorageKey).catch(() => {});
+        }
+        logger.warn('Passport photo storage staging notice:', uploadErr?.message);
+      }
+
+      // 3. Privacy-conscious internal face consistency metadata
+      if (req.body?.frontStorageKey) {
+        try {
+          faceConsistency = await faceConsistencyService.comparePassportWithPhoto({
+            photoBuffer: req.file.buffer,
+            frontStorageKey: req.body.frontStorageKey
+          });
+        } catch (faceErr) {
+          logger.warn('Face consistency comparison notice:', faceErr?.message);
+        }
+      }
     }
-  }
-
-  // Determine overall status, messages, and summary
-  let overallStatus = validation.status;
-  let overallCanContinue = validation.canContinue;
-  let overallMessages = [...validation.messages];
-
-  if (faceConsistency) {
-    if (faceConsistency.outcome === 'MISMATCH') {
-      overallStatus = 'REVIEW_NEEDED';
-      overallMessages.unshift(faceConsistency.message);
-    } else if (faceConsistency.message) {
-      overallMessages.push(faceConsistency.message);
+  } finally {
+    if (req.file) {
+      req.file.buffer = null;
     }
   }
 
@@ -341,14 +515,15 @@ export const processPassportPhoto = asyncHandler(async (req, res) => {
     res,
     {
       uploadedDocument,
+      uploadSessionToken: uploadedDocument?.uploadSessionToken || uploadSessionToken,
       validation,
       faceConsistency,
-      canContinue: overallCanContinue,
-      status: overallStatus,
-      summary: faceConsistency?.summary || validation.summary || 'Photograph processed',
-      messages: overallMessages
+      canContinue: validation.status !== 'INVALID' && validation.canContinue !== false && Boolean(uploadedDocument),
+      status: validation.status,
+      summary: validation.summary || 'Photograph processed',
+      messages: validation.errors?.length ? validation.errors : (validation.messages || [])
     },
-    validation.summary || 'Passport photograph processed'
+    validation.errors?.[0] || validation.summary || 'Passport photograph processed'
   );
 });
 

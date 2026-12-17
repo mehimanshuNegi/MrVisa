@@ -10,28 +10,49 @@ import { emailService } from './email.service.js';
 import { AUDIT_ACTIONS, AUDIT_ENTITIES } from '../constants/statuses.js';
 import { logger } from '../utils/logger.js';
 import { googleAuthService } from './googleAuth.service.js';
+import { validatePhone } from '../utils/phoneValidator.js';
+import { validateEmail } from '../utils/emailValidator.js';
+import { validateName } from '../utils/nameValidator.js';
+
+// Coalesces simultaneous legitimate refresh calls sharing the exact in-flight token digest
+// so concurrent browser tabs / simultaneous API failures share the single rotation without false replay revocations.
+const inFlightRefreshOperations = new Map();
+
+export function hashRefreshToken(rawToken) {
+  const clean = String(rawToken || '').trim();
+  if (!clean) return '';
+  return crypto.createHash('sha256').update(clean).digest('hex');
+}
 
 class AuthService {
+  _resolveSessionPurpose(user) {
+    return user?.role === ROLES.ADMIN || user?.role === ROLES.SUPER_ADMIN ? 'ADMIN' : 'CUSTOMER';
+  }
+
   /**
-   * Generates Access and Refresh Token pair with validated issuer, audience, and expiry
+   * Generates Access and Refresh Token pair with validated issuer, audience, purpose, and expiry
    */
-  _generateTokens(user) {
+  _generateTokens(user, { purpose = '' } = {}) {
+    const resolvedPurpose = purpose || this._resolveSessionPurpose(user);
     const payload = {
       id: user._id.toString(),
       email: user.email,
-      role: user.role
+      role: user.role,
+      purpose: resolvedPurpose,
+      issuedAtMs: Date.now()
     };
 
     const accessToken = jwt.sign(payload, env.JWT_ACCESS_SECRET, {
       expiresIn: env.JWT_ACCESS_EXPIRY,
       issuer: 'nimufly-api',
-      audience: 'nimufly-client'
+      audience: 'nimufly-client',
+      algorithm: 'HS256'
     });
 
     const refreshTokenValue = crypto.randomBytes(40).toString('hex');
     const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
-    return { accessToken, refreshTokenValue, refreshExpiresAt };
+    return { accessToken, refreshTokenValue, refreshExpiresAt, purpose: resolvedPurpose };
   }
 
   /**
@@ -54,14 +75,21 @@ class AuthService {
       .digest('hex');
     const emailVerificationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
 
+    let cleanPhone;
+    if (phone && String(phone).trim()) {
+      const pCheck = validatePhone(phone);
+      cleanPhone = pCheck.isValid && pCheck.normalized ? pCheck.normalized : String(phone).trim();
+    }
+
     const user = await User.create({
       name: name.trim(),
       email: cleanEmail,
-      phone: phone?.trim() || '',
+      ...(cleanPhone ? { phone: cleanPhone } : {}),
       passwordHash: password,
       role: ROLES.CUSTOMER,
       nationality: nationality || 'Indian',
       isEmailVerified: false,
+      isPhoneVerified: false,
       emailVerificationTokenHash,
       emailVerificationExpiresAt
     });
@@ -72,10 +100,11 @@ class AuthService {
       verificationToken
     });
 
-    const { accessToken, refreshTokenValue, refreshExpiresAt } = this._generateTokens(user);
+    const { accessToken, refreshTokenValue, refreshExpiresAt, purpose } = this._generateTokens(user, { purpose: 'CUSTOMER' });
 
     await RefreshToken.create({
-      token: refreshTokenValue,
+      tokenHash: hashRefreshToken(refreshTokenValue),
+      purpose,
       user: user._id,
       expiresAt: refreshExpiresAt,
       createdByIp: req?.ip || ''
@@ -105,7 +134,7 @@ class AuthService {
   /**
    * Authenticate user (Customer or Admin) with generic error response against enumeration
    */
-  async login({ email, password, req = null }) {
+  async login({ email, password, expectedPurpose = '', req = null }) {
     const cleanEmail = email.toLowerCase().trim();
     const user = await User.findOne({ email: cleanEmail }).select('+passwordHash');
     if (!user || !user.isActive) {
@@ -117,13 +146,19 @@ class AuthService {
       throw ApiError.unauthorized('Invalid email or password');
     }
 
+    const sessionPurpose = this._resolveSessionPurpose(user);
+    if (expectedPurpose === 'ADMIN' && sessionPurpose !== 'ADMIN') {
+      throw ApiError.forbidden('Access denied: This account does not possess administrator privileges.');
+    }
+
     user.lastLoginAt = new Date();
     await user.save();
 
-    const { accessToken, refreshTokenValue, refreshExpiresAt } = this._generateTokens(user);
+    const { accessToken, refreshTokenValue, refreshExpiresAt, purpose } = this._generateTokens(user, { purpose: sessionPurpose });
 
     await RefreshToken.create({
-      token: refreshTokenValue,
+      tokenHash: hashRefreshToken(refreshTokenValue),
+      purpose,
       user: user._id,
       expiresAt: refreshExpiresAt,
       createdByIp: req?.ip || ''
@@ -186,10 +221,11 @@ class AuthService {
       }
       await user.save();
 
-      const { accessToken, refreshTokenValue, refreshExpiresAt } = this._generateTokens(user);
+      const { accessToken, refreshTokenValue, refreshExpiresAt, purpose } = this._generateTokens(user, { purpose: 'CUSTOMER' });
 
       await RefreshToken.create({
-        token: refreshTokenValue,
+        tokenHash: hashRefreshToken(refreshTokenValue),
+        purpose,
         user: user._id,
         expiresAt: refreshExpiresAt,
         createdByIp: req?.ip || ''
@@ -217,7 +253,7 @@ class AuthService {
     }
 
     // 3. No account linked to this googleId yet. Check if an account already exists with this verified email
-    const existingByEmail = await User.findOne({ email: cleanEmail });
+    const existingByEmail = await User.findOne({ email: cleanEmail }).select('+passwordHash');
 
     if (existingByEmail) {
       // Prevent admin account access
@@ -230,13 +266,23 @@ class AuthService {
         throw ApiError.conflict('This email address is already linked to a different Google account.');
       }
 
+      // Passwordless phone-first account has no local password; never allow silent merge or instruct to enter non-existent password
+      if (existingByEmail.authProvider === 'phone' && !existingByEmail.passwordHash) {
+        const phoneLinkError = ApiError.conflict(
+          'An account associated with this email was created via mobile OTP. Please sign in with your verified mobile number first to manage or link Google sign-in.'
+        );
+        phoneLinkError.code = 'PHONE_ACCOUNT_LINK_REQUIRED';
+        phoneLinkError.data = { email: cleanEmail, requiresLinking: true, authMethod: 'phone_otp' };
+        throw phoneLinkError;
+      }
+
       // Email/password account exists without Google link:
       // SECURITY: Do NOT silently merge accounts. Require customer authentication to complete safe linking.
       const linkError = ApiError.conflict(
         'An account with this email address already exists. Please sign in with your email and password to link your Google account.'
       );
       linkError.code = 'ACCOUNT_EXISTS_LINK_REQUIRED';
-      linkError.data = { email: cleanEmail, requiresLinking: true };
+      linkError.data = { email: cleanEmail, requiresLinking: true, authMethod: 'password' };
       throw linkError;
     }
 
@@ -271,10 +317,11 @@ class AuthService {
       }
     }
 
-    const { accessToken, refreshTokenValue, refreshExpiresAt } = this._generateTokens(user);
+    const { accessToken, refreshTokenValue, refreshExpiresAt, purpose } = this._generateTokens(user, { purpose: 'CUSTOMER' });
 
     await RefreshToken.create({
-      token: refreshTokenValue,
+      tokenHash: hashRefreshToken(refreshTokenValue),
+      purpose,
       user: user._id,
       expiresAt: refreshExpiresAt,
       createdByIp: req?.ip || ''
@@ -302,6 +349,225 @@ class AuthService {
   }
 
   /**
+   * Generates customer session credentials + refresh token for an already verified User
+   */
+  async issueSessionForUser(user, { isNewUser = false, action = AUDIT_ACTIONS.LOGIN, req = null } = {}) {
+    if (!user || !user.isActive) {
+      throw ApiError.forbidden('Your account has been deactivated. Please contact customer support.');
+    }
+    if (user.role === ROLES.ADMIN || user.role === ROLES.SUPER_ADMIN) {
+      throw ApiError.forbidden('Administrative accounts cannot be authenticated through customer sessions.');
+    }
+
+    user.lastLoginAt = new Date();
+    await user.save();
+
+    const { accessToken, refreshTokenValue, refreshExpiresAt, purpose } = this._generateTokens(user, { purpose: 'CUSTOMER' });
+
+    await RefreshToken.create({
+      tokenHash: hashRefreshToken(refreshTokenValue),
+      purpose,
+      user: user._id,
+      expiresAt: refreshExpiresAt,
+      createdByIp: req?.ip || ''
+    });
+
+    await auditService.log({
+      actor: user._id,
+      actorEmail: user.email || user.phone || 'customer',
+      actorRole: user.role,
+      action,
+      entity: AUDIT_ENTITIES.USER,
+      entityId: user._id,
+      req
+    });
+
+    return {
+      user: user.toJSON(),
+      tokens: {
+        accessToken,
+        refreshToken: refreshTokenValue,
+        expiresIn: env.JWT_ACCESS_EXPIRY
+      },
+      isNewUser
+    };
+  }
+
+  /**
+   * Builds candidate normalized/legacy phone representations for matching verified accounts
+   */
+  _buildPhoneLookupCandidates(normalizedPhone) {
+    const clean = String(normalizedPhone || '').trim();
+    const candidates = new Set([clean]);
+    if (clean.startsWith('+91') && clean.length === 13) {
+      const ten = clean.slice(3);
+      candidates.add(ten);
+      candidates.add(`91${ten}`);
+    }
+    return Array.from(candidates).filter(Boolean);
+  }
+
+  /**
+   * Finds eligible verified-phone customer account or provisions a passwordless customer account on checkout OTP
+   */
+  async authenticateOrRegisterPhoneCustomer({
+    phone,
+    purpose = 'CHECKOUT_OTP',
+    applicantName = '',
+    contactName = '',
+    applicantEmail = '',
+    isThirdPartyBooking = false,
+    hostedTestSimulation = false,
+    req = null
+  }) {
+    const phoneCheck = validatePhone(phone);
+    if (!phoneCheck.isValid || !phoneCheck.normalized) {
+      throw ApiError.badRequest(phoneCheck.error || 'A valid mobile number is required.');
+    }
+
+    const normalizedPhone = phoneCheck.normalized;
+    const candidates = this._buildPhoneLookupCandidates(normalizedPhone);
+
+    // Restrict login solely to accounts with an explicitly verified canonical or legacy phone number
+    const verifiedMatches = await User.find({
+      $or: [
+        { canonicalPhone: normalizedPhone },
+        { phone: { $in: candidates } }
+      ],
+      isPhoneVerified: true
+    });
+
+    if (verifiedMatches.length > 1) {
+      throw ApiError.conflict(
+        'Multiple verified accounts matched this mobile number. Please contact support for account recovery.'
+      );
+    }
+
+    if (verifiedMatches.length === 1) {
+      const existingUser = verifiedMatches[0];
+      if (existingUser.role === ROLES.ADMIN || existingUser.role === ROLES.SUPER_ADMIN) {
+        throw ApiError.forbidden('Administrative accounts cannot be authenticated via customer mobile OTP.');
+      }
+      if (hostedTestSimulation && !existingUser.isHostedTestAccount) {
+        throw ApiError.forbidden('Hosted testing OTP simulation cannot authenticate existing non-test customer accounts.');
+      }
+      if (!existingUser.isActive) {
+        throw ApiError.forbidden('Your account has been deactivated. Please contact customer support.');
+      }
+      if (!existingUser.canonicalPhone) {
+        existingUser.canonicalPhone = normalizedPhone;
+      }
+      // Reuse existing immutable account without overwriting profile fields (name, email, avatar, passwordHash, googleId)
+      const session = await this.issueSessionForUser(existingUser, {
+        isNewUser: false,
+        action: AUDIT_ACTIONS.LOGIN,
+        req
+      });
+      return session;
+    }
+
+    // Fail closed if the phone belongs to an admin/super-admin record
+    const privilegedConflict = await User.findOne({
+      phone: { $in: candidates },
+      role: { $in: [ROLES.ADMIN, ROLES.SUPER_ADMIN] }
+    });
+    if (privilegedConflict) {
+      throw ApiError.forbidden('Administrative accounts cannot be authenticated via customer mobile OTP.');
+    }
+
+    if (purpose === 'LOGIN_OTP') {
+      throw ApiError.notFound(
+        'No NimuFly account with this verified mobile number was found. Please apply for a visa or register first.'
+      );
+    }
+
+    // Automatic registration for CHECKOUT_OTP
+    let resolvedName = '';
+    const candidateName = String(contactName || (!isThirdPartyBooking ? applicantName : '')).trim();
+    if (candidateName) {
+      const nameCheck = validateName(candidateName);
+      if (nameCheck.isValid && nameCheck.normalized) {
+        resolvedName = nameCheck.normalized;
+      }
+    }
+    const hasConfirmedName = Boolean(resolvedName);
+    if (!resolvedName) {
+      resolvedName = 'NimuFly Customer';
+    }
+
+    let resolvedEmail;
+    if (applicantEmail && String(applicantEmail).trim()) {
+      const emailCheck = validateEmail(applicantEmail);
+      if (emailCheck.isValid && emailCheck.normalized) {
+        const emailOwner = await User.findOne({ email: emailCheck.normalized });
+        // Only attach checkout email if unused; never merge or hijack another customer's email
+        if (!emailOwner) {
+          resolvedEmail = emailCheck.normalized;
+        }
+      }
+    }
+
+    const createPayload = {
+      name: resolvedName,
+      ...(resolvedEmail ? { email: resolvedEmail, isEmailVerified: false } : {}),
+      phone: normalizedPhone,
+      canonicalPhone: normalizedPhone,
+      role: ROLES.CUSTOMER,
+      authProvider: 'phone',
+      accountOrigin: 'CHECKOUT_OTP',
+      isHostedTestAccount: Boolean(hostedTestSimulation),
+      isPhoneVerified: true,
+      phoneVerifiedAt: new Date(),
+      isActive: true,
+      isProfileComplete: hasConfirmedName && Boolean(resolvedEmail),
+      lastLoginAt: new Date()
+    };
+
+    let createdUser = null;
+    let isNewUser = true;
+    try {
+      createdUser = await User.create(createPayload);
+    } catch (err) {
+      if (err?.code === 11000) {
+        // Recover cleanly from concurrent checkout OTP creation or email collision
+        const concurrentPhoneUser = await User.findOne({
+          $or: [
+            { canonicalPhone: normalizedPhone },
+            { phone: { $in: candidates } }
+          ],
+          isPhoneVerified: true
+        });
+        if (concurrentPhoneUser) {
+          if (concurrentPhoneUser.role === ROLES.ADMIN || concurrentPhoneUser.role === ROLES.SUPER_ADMIN) {
+            throw ApiError.forbidden('Administrative accounts cannot be authenticated via customer mobile OTP.');
+          }
+          if (!concurrentPhoneUser.isActive) {
+            throw ApiError.forbidden('Your account has been deactivated. Please contact customer support.');
+          }
+          createdUser = concurrentPhoneUser;
+          isNewUser = false;
+        } else if (err?.keyPattern?.email || String(err?.message || '').includes('email')) {
+          const fallbackPayload = { ...createPayload };
+          delete fallbackPayload.email;
+          delete fallbackPayload.isEmailVerified;
+          fallbackPayload.isProfileComplete = false;
+          createdUser = await User.create(fallbackPayload);
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    return this.issueSessionForUser(createdUser, {
+      isNewUser,
+      action: isNewUser ? AUDIT_ACTIONS.CREATE : AUDIT_ACTIONS.LOGIN,
+      req
+    });
+  }
+
+  /**
    * Explicitly link Google account to an authenticated customer account
    */
   async linkGoogleAccount({ userId, idToken, req = null }) {
@@ -316,18 +582,32 @@ class AuthService {
 
     const googleProfile = await googleAuthService.verifyIdToken(idToken);
     const { sub: googleId, email: googleEmail, picture } = googleProfile;
-
-    // Strict identity match: Google email must match the account's registered email
-    if (googleEmail.toLowerCase().trim() !== user.email.toLowerCase().trim()) {
-      throw ApiError.badRequest(
-        `Google email (${googleEmail}) does not match your account email (${user.email}). Linking rejected.`
-      );
+    const cleanGoogleEmail = String(googleEmail || '').toLowerCase().trim();
+    if (!cleanGoogleEmail) {
+      throw ApiError.badRequest('Google account did not return a verified email address.');
     }
 
     // Ensure this googleId is not already linked to another account
     const existingGoogleUser = await User.findOne({ googleId });
     if (existingGoogleUser && existingGoogleUser._id.toString() !== user._id.toString()) {
       throw ApiError.conflict('This Google account is already linked to another NimuFly account.');
+    }
+
+    // Ensure Google email is not claimed by another NimuFly account
+    const existingEmailOwner = await User.findOne({ email: cleanGoogleEmail });
+    if (existingEmailOwner && existingEmailOwner._id.toString() !== user._id.toString()) {
+      throw ApiError.conflict('This email address is already registered to another NimuFly account.');
+    }
+
+    // Enforce identity match when the account already carries an email; allow attaching verified Google email for phone-first accounts without email
+    if (user.email) {
+      if (cleanGoogleEmail !== user.email.toLowerCase().trim()) {
+        throw ApiError.badRequest(
+          `Google email (${cleanGoogleEmail}) does not match your account email (${user.email}). Linking rejected.`
+        );
+      }
+    } else {
+      user.email = cleanGoogleEmail;
     }
 
     user.googleId = googleId;
@@ -362,40 +642,79 @@ class AuthService {
    */
   async refreshToken(payload) {
     const tokenStr = typeof payload === 'string' ? payload : (payload?.refreshToken || payload?.token);
+    const expectedPurpose = typeof payload === 'object' ? String(payload?.expectedPurpose || '').toUpperCase() : '';
     const req = payload?.req || null;
     if (!tokenStr) {
       throw ApiError.unauthorized('Refresh token is required');
     }
 
-    // 1. Generate new replacement token pair in advance
-    const { accessToken, refreshTokenValue, refreshExpiresAt } = this._generateTokens({ _id: 'temp' });
+    const incomingHash = hashRefreshToken(tokenStr);
+    const coalesceKey = `${expectedPurpose || 'ANY'}:${incomingHash}`;
+    if (inFlightRefreshOperations.has(coalesceKey)) {
+      return inFlightRefreshOperations.get(coalesceKey);
+    }
 
-    // 2. Atomic rotation: only ONE concurrent request can successfully find and revoke this active token
+    const refreshPromise = this._executeRefreshTokenRotation({
+      incomingHash,
+      expectedPurpose,
+      req
+    }).finally(() => {
+      inFlightRefreshOperations.delete(coalesceKey);
+    });
+
+    inFlightRefreshOperations.set(coalesceKey, refreshPromise);
+    return refreshPromise;
+  }
+
+  async _executeRefreshTokenRotation({ incomingHash, expectedPurpose, req }) {
+    const replacementRefreshValue = crypto.randomBytes(40).toString('hex');
+    const replacementRefreshHash = hashRefreshToken(replacementRefreshValue);
+    const replacementExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const now = new Date();
+
+    const atomicFilter = {
+      tokenHash: incomingHash,
+      isRevoked: false,
+      expiresAt: { $gt: now }
+    };
+    if (expectedPurpose) {
+      atomicFilter.purpose = expectedPurpose;
+    }
+
+    // 1. Atomic single-use rotation keyed strictly by cryptographic tokenHash
     const tokenDoc = await RefreshToken.findOneAndUpdate(
-      {
-        token: tokenStr,
-        isRevoked: false,
-        expiresAt: { $gt: new Date() }
-      },
+      atomicFilter,
       {
         $set: {
           isRevoked: true,
-          replacedByToken: refreshTokenValue
+          replacedByTokenHash: replacementRefreshHash,
+          replacedAt: now
         }
       },
       { new: false }
     );
 
-    // 3. If atomic update failed, check if token was revoked (replay attack detection)
+    // 2. If atomic update failed, distinguish purpose mismatch vs replay attack vs invalid/expired token
     if (!tokenDoc) {
-      const revokedCheck = await RefreshToken.findOne({ token: tokenStr });
-      if (revokedCheck && revokedCheck.isRevoked) {
-        // Replay detected! Invalidate entire token family for this user to prevent session hijacking
-        await RefreshToken.updateMany({ user: revokedCheck.user }, { $set: { isRevoked: true } });
-        logger.warn(
-          `Security alert: Revoked refresh token reused for user ${revokedCheck.user}. All active sessions invalidated.`
-        );
-        throw ApiError.unauthorized('Security alert: Revoked refresh token reused. All sessions have been terminated.');
+      const existingCheck = await RefreshToken.findOne({ tokenHash: incomingHash });
+      if (existingCheck) {
+        if (expectedPurpose && existingCheck.purpose && existingCheck.purpose !== expectedPurpose) {
+          throw ApiError.forbidden('Refresh token belongs to a different authentication context.');
+        }
+        if (existingCheck.isRevoked) {
+          const targetPurpose = existingCheck.purpose || expectedPurpose || 'CUSTOMER';
+          await RefreshToken.updateMany(
+            { user: existingCheck.user, purpose: targetPurpose },
+            { $set: { isRevoked: true } }
+          );
+          await User.findByIdAndUpdate(existingCheck.user, {
+            $set: { tokensInvalidatedAt: new Date() }
+          });
+          logger.warn(
+            `Security alert: Revoked refresh token reused for user ${existingCheck.user} (${targetPurpose}). Active sessions invalidated.`
+          );
+          throw ApiError.unauthorized('Security alert: Revoked refresh token reused. All sessions have been terminated.');
+        }
       }
       throw ApiError.unauthorized('Invalid or expired refresh token. Please sign in again.');
     }
@@ -405,19 +724,21 @@ class AuthService {
       throw ApiError.unauthorized('User not found or deactivated');
     }
 
-    // Generate fresh tokens with the real user payload
-    const realTokens = this._generateTokens(user);
+    const effectivePurpose = tokenDoc.purpose || this._resolveSessionPurpose(user);
+    if (expectedPurpose === 'CUSTOMER' && [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(user.role)) {
+      throw ApiError.forbidden('Administrative sessions must refresh via admin authentication context.');
+    }
+    if (expectedPurpose === 'ADMIN' && ![ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(user.role)) {
+      throw ApiError.forbidden('Administrator privileges required for admin token refresh.');
+    }
 
-    // Update replacement token record
-    await RefreshToken.updateOne(
-      { token: tokenStr },
-      { $set: { replacedByToken: realTokens.refreshTokenValue } }
-    );
+    const realTokens = this._generateTokens(user, { purpose: effectivePurpose });
 
     await RefreshToken.create({
-      token: realTokens.refreshTokenValue,
+      tokenHash: replacementRefreshHash,
+      purpose: effectivePurpose,
       user: user._id,
-      expiresAt: realTokens.refreshExpiresAt,
+      expiresAt: replacementExpiresAt,
       createdByIp: req?.ip || ''
     });
 
@@ -425,21 +746,40 @@ class AuthService {
       user: user.toJSON(),
       tokens: {
         accessToken: realTokens.accessToken,
-        refreshToken: realTokens.refreshTokenValue,
+        refreshToken: replacementRefreshValue,
         expiresIn: env.JWT_ACCESS_EXPIRY
       }
     };
   }
 
   /**
-   * Revoke refresh token on logout
+   * Revoke refresh token on logout cleanly within the intended session purpose
    */
-  async logout({ refreshToken: tokenStr, userId = null }) {
-    if (tokenStr) {
-      await RefreshToken.updateOne({ token: tokenStr }, { $set: { isRevoked: true } });
+  async logout({ refreshToken: tokenStr, userId = null, purpose = '' }) {
+    const tokenHash = hashRefreshToken(tokenStr);
+    let resolvedUserId = userId;
+    let resolvedPurpose = purpose;
+
+    if (tokenHash) {
+      // Walk any in-flight replacement chain so a concurrent refresh response cannot leave an active child token after logout
+      let cursorHash = tokenHash;
+      const visited = new Set();
+      for (let hop = 0; hop < 10 && cursorHash && !visited.has(cursorHash); hop++) {
+        visited.add(cursorHash);
+        const filter = { tokenHash: cursorHash };
+        if (purpose) filter.purpose = purpose;
+        const matched = await RefreshToken.findOne(filter);
+        if (!matched) break;
+        if (!resolvedUserId && matched.user) resolvedUserId = matched.user;
+        if (!resolvedPurpose && matched.purpose) resolvedPurpose = matched.purpose;
+        await RefreshToken.updateOne({ _id: matched._id }, { $set: { isRevoked: true } });
+        cursorHash = matched.replacedByTokenHash || '';
+      }
     }
-    if (userId) {
-      await RefreshToken.updateMany({ user: userId }, { $set: { isRevoked: true } });
+    if (resolvedUserId) {
+      const userFilter = { user: resolvedUserId };
+      if (resolvedPurpose) userFilter.purpose = resolvedPurpose;
+      await RefreshToken.updateMany(userFilter, { $set: { isRevoked: true } });
     }
     return true;
   }
@@ -487,9 +827,11 @@ class AuthService {
    */
   async resendVerification({ email }) {
     const cleanEmail = email.toLowerCase().trim();
-    const user = await User.findOne({ email: cleanEmail });
+    const user = await User.findOne({ email: cleanEmail }).select('+passwordHash');
 
-    if (user && !user.isEmailVerified && user.isActive) {
+    // Only local password-registered accounts can use email verification link resend;
+    // unverified checkout emails on passwordless phone accounts must NOT trigger email takeover links
+    if (user && !user.isEmailVerified && user.isActive && user.passwordHash) {
       const verificationToken = crypto.randomBytes(32).toString('hex');
       const emailVerificationTokenHash = crypto
         .createHash('sha256')
@@ -515,9 +857,17 @@ class AuthService {
    */
   async forgotPassword({ email }) {
     const cleanEmail = email.toLowerCase().trim();
-    const user = await User.findOne({ email: cleanEmail });
+    const user = await User.findOne({ email: cleanEmail }).select('+passwordHash');
 
-    if (user && user.isActive) {
+    // Never allow an unverified checkout email on a passwordless phone account to open a password-reset hijack vector
+    const canResetPassword = Boolean(
+      user &&
+      user.isActive &&
+      user.email &&
+      (user.passwordHash || (user.isEmailVerified && user.authProvider !== 'phone'))
+    );
+
+    if (canResetPassword) {
       const resetToken = crypto.randomBytes(32).toString('hex');
       const passwordResetTokenHash = crypto
         .createHash('sha256')
@@ -561,6 +911,7 @@ class AuthService {
     user.passwordHash = newPassword; // Pre-save hook hashes with bcryptjs
     user.passwordResetTokenHash = undefined;
     user.passwordResetExpiresAt = undefined;
+    user.tokensInvalidatedAt = new Date();
     await user.save();
 
     // Revoke all existing sessions for this user to ensure compromised accounts are sealed
@@ -617,7 +968,60 @@ class AuthService {
     const previous = await User.findById(userId);
     if (!previous) throw ApiError.notFound('User not found');
 
-    const updated = await User.findByIdAndUpdate(userId, filtered, { new: true, runValidators: true });
+    // Reject attempts to overwrite a verified email directly through profile update without verification
+    if (updates.email !== undefined) {
+      const cleanEmailUpdate = String(updates.email || '').trim().toLowerCase();
+      if (cleanEmailUpdate && cleanEmailUpdate !== String(previous.email || '').toLowerCase()) {
+        if (previous.isEmailVerified || previous.googleId) {
+          throw ApiError.badRequest('Verified email addresses cannot be modified directly.');
+        }
+        const emailCheck = validateEmail(cleanEmailUpdate);
+        if (!emailCheck.isValid) {
+          throw ApiError.badRequest(emailCheck.error || 'Please provide a valid email address.');
+        }
+        const emailOwner = await User.findOne({ email: emailCheck.normalized });
+        if (emailOwner && emailOwner._id.toString() !== userId.toString()) {
+          throw ApiError.conflict('This email address is already registered to another account.');
+        }
+        filtered.email = emailCheck.normalized;
+        filtered.isEmailVerified = false;
+        filtered.emailVerifiedAt = null;
+      }
+    }
+
+    // Changing mobile number must invalidate prior phone verification proof and explicitly $unset canonical claim
+    const unsetFields = {};
+    if (filtered.phone !== undefined) {
+      const rawPhone = String(filtered.phone || '').trim();
+      const prevCanonical = previous.canonicalPhone || (previous.phone ? validatePhone(previous.phone).normalized : '');
+      if (!rawPhone) {
+        delete filtered.phone;
+        unsetFields.phone = 1;
+        if (previous.phone || previous.isPhoneVerified || previous.canonicalPhone) {
+          filtered.isPhoneVerified = false;
+          filtered.phoneVerifiedAt = null;
+          unsetFields.canonicalPhone = 1;
+        }
+      } else {
+        const phoneCheck = validatePhone(rawPhone);
+        if (!phoneCheck.isValid || !phoneCheck.normalized) {
+          throw ApiError.badRequest(phoneCheck.error || 'Please provide a valid mobile number.');
+        }
+        filtered.phone = phoneCheck.normalized;
+        if (phoneCheck.normalized !== prevCanonical) {
+          filtered.isPhoneVerified = false;
+          filtered.phoneVerifiedAt = null;
+          unsetFields.canonicalPhone = 1;
+        }
+      }
+    }
+
+    const updateDoc = { $set: filtered };
+    if (Object.keys(unsetFields).length > 0) {
+      updateDoc.$unset = unsetFields;
+    }
+
+    const updated = await User.findByIdAndUpdate(userId, updateDoc, { new: true, runValidators: true });
 
     await auditService.log({
       actor: userId,

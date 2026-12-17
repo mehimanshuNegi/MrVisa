@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import { ROLES } from '../constants/roles.js';
+import { canonicalizeVerifiedPhone } from '../utils/phoneValidator.js';
 
 const userSchema = new mongoose.Schema(
   {
@@ -20,17 +21,20 @@ const userSchema = new mongoose.Schema(
     },
     email: {
       type: String,
-      required: [true, 'Email is required'],
-      unique: true,
+      required: false,
       lowercase: true,
       trim: true,
-      index: true,
       match: [/^\S+@\S+\.\S+$/, 'Please provide a valid email address']
     },
     phone: {
       type: String,
       trim: true,
+      sparse: true,
       index: true
+    },
+    canonicalPhone: {
+      type: String,
+      trim: true
     },
     passwordHash: {
       type: String,
@@ -65,8 +69,21 @@ const userSchema = new mongoose.Schema(
     },
     authProvider: {
       type: String,
-      enum: ['local', 'google'],
+      enum: ['local', 'google', 'phone'],
       default: 'local'
+    },
+    accountOrigin: {
+      type: String,
+      enum: ['SELF_REGISTERED', 'GOOGLE_OAUTH', 'CHECKOUT_OTP', 'OTP_LOGIN'],
+      default: 'SELF_REGISTERED'
+    },
+    isHostedTestAccount: {
+      type: Boolean,
+      default: false
+    },
+    isProfileComplete: {
+      type: Boolean,
+      default: true
     },
     avatar: {
       type: String,
@@ -109,6 +126,10 @@ const userSchema = new mongoose.Schema(
       type: Date,
       select: false
     },
+    tokensInvalidatedAt: {
+      type: Date,
+      default: null
+    },
     lastLoginAt: {
       type: Date
     }
@@ -123,6 +144,8 @@ const userSchema = new mongoose.Schema(
         delete ret.emailVerificationExpiresAt;
         delete ret.passwordResetTokenHash;
         delete ret.passwordResetExpiresAt;
+        delete ret.tokensInvalidatedAt;
+        delete ret.canonicalPhone;
         delete ret.__v;
         ret.id = ret._id.toString();
         return ret;
@@ -131,14 +154,58 @@ const userSchema = new mongoose.Schema(
   }
 );
 
+// Omit empty email/phone strings before validation and compute canonical verified phone identity
+// using the exact shared validator (never silently converting invalid numbers).
+userSchema.pre('validate', function () {
+  if (typeof this.email === 'string' && !this.email.trim()) {
+    this.email = undefined;
+  }
+  if (typeof this.phone === 'string' && !this.phone.trim()) {
+    this.phone = undefined;
+  }
+  if (this.isPhoneVerified && this.phone) {
+    const canonical = canonicalizeVerifiedPhone(this.phone);
+    if (!canonical) {
+      this.canonicalPhone = undefined;
+      this.invalidate('phone', 'Verified account phone number failed strict canonical phone validation.');
+    } else {
+      this.canonicalPhone = canonical;
+    }
+  } else {
+    this.canonicalPhone = undefined;
+  }
+});
+
+// Matches live sparse unique index name `email_unique_sparse_v2` for passwordless compatibility
+userSchema.index(
+  { email: 1 },
+  {
+    name: 'email_unique_sparse_v2',
+    unique: true,
+    sparse: true
+  }
+);
+
+// Canonical partial unique index guarantees one customer account per verified phone identity
+// while tolerating legacy unverified duplicate phone values on existing records.
+userSchema.index(
+  { canonicalPhone: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      isPhoneVerified: true,
+      canonicalPhone: { $type: 'string', $gt: '' }
+    }
+  }
+);
+
 // Hash password before saving if modified
-userSchema.pre('save', async function (next) {
+userSchema.pre('save', async function () {
   if (!this.isModified('passwordHash') || !this.passwordHash) {
-    return next();
+    return;
   }
   const salt = await bcrypt.genSalt(12);
   this.passwordHash = await bcrypt.hash(this.passwordHash, salt);
-  next();
 });
 
 // Compare password method

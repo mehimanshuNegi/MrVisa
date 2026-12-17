@@ -35,6 +35,7 @@ export default function AdminCountriesPage() {
   const [visas, setVisas] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
+  const [actionFeedback, setActionFeedback] = useState(null);
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
@@ -73,7 +74,7 @@ export default function AdminCountriesPage() {
     setDeleteError(null);
     try {
       const cId = deleteTargetCountry._id || deleteTargetCountry.id;
-      await countryService.deleteCountry(cId);
+      await countryService.deleteCountry(cId, { authContext: 'admin' });
       setCountries((prev) => prev.filter((c) => (c._id || c.id) !== cId));
       if (selectedCountry && (selectedCountry._id || selectedCountry.id) === cId) {
         setSelectedCountry(null);
@@ -83,7 +84,7 @@ export default function AdminCountriesPage() {
       console.error('Failed to delete country:', err);
       const msg = err?.response?.data?.message || err?.message || 'Failed to delete country.';
       setDeleteError(msg);
-      alert(msg);
+      setActionFeedback({ type: 'error', message: msg });
     } finally {
       setIsDeletingCountry(false);
     }
@@ -109,8 +110,8 @@ export default function AdminCountriesPage() {
     setLoadError(null);
     try {
       const [loadedCountries, loadedVisas] = await Promise.all([
-        countryService.getAllCountries(),
-        visaService.getAllVisas()
+        countryService.getAllCountries({ authContext: 'admin' }),
+        visaService.getAllVisas({ authContext: 'admin' })
       ]);
       setCountries(Array.isArray(loadedCountries) ? loadedCountries : []);
       setVisas(Array.isArray(loadedVisas) ? loadedVisas : []);
@@ -147,9 +148,10 @@ export default function AdminCountriesPage() {
     if (!file) return;
     const allowed = ['image/jpeg', 'image/png', 'image/webp'];
     if (!allowed.includes(file.type)) {
-      alert('Please select a JPG, PNG, or WEBP image.');
+      setActionFeedback({ type: 'error', message: 'Please select a JPG, PNG, or WEBP image.' });
       return;
     }
+    setActionFeedback(null);
     if (isEdit) setIsUploadingEditImage(true);
     else setIsUploadingAddImage(true);
     try {
@@ -163,7 +165,10 @@ export default function AdminCountriesPage() {
       }
     } catch (err) {
       console.error('Failed to upload image:', err);
-      alert(err?.response?.data?.message || err?.message || 'Failed to upload image.');
+      setActionFeedback({
+        type: 'error',
+        message: err?.response?.data?.message || err?.message || 'Failed to upload image.'
+      });
     } finally {
       if (isEdit) setIsUploadingEditImage(false);
       else setIsUploadingAddImage(false);
@@ -276,7 +281,7 @@ export default function AdminCountriesPage() {
         description: addFormData.description.trim(),
         image: addFormData.image.trim(),
         status: addFormData.status
-      });
+      }, { authContext: 'admin' });
 
       setCountries((prev) => [created, ...prev]);
       setCreateSuccess(true);
@@ -286,7 +291,10 @@ export default function AdminCountriesPage() {
       }, 1200);
     } catch (err) {
       console.error('Failed to create country:', err);
-      alert('Failed to create country. Please check details and try again.');
+      setActionFeedback({
+        type: 'error',
+        message: err?.response?.data?.message || err?.message || 'Failed to create country. Please check details and try again.'
+      });
     } finally {
       setIsCreating(false);
     }
@@ -313,7 +321,7 @@ export default function AdminCountriesPage() {
       };
 
       const countryId = selectedCountry._id || selectedCountry.id;
-      const updated = await countryService.updateCountry(countryId, updates);
+      const updated = await countryService.updateCountry(countryId, updates, { authContext: 'admin' });
 
       setCountries((prev) =>
         prev.map((c) => ((c._id && c._id === updated._id) || c.id === updated.id ? updated : c))
@@ -334,7 +342,7 @@ export default function AdminCountriesPage() {
   const handleToggleStatus = async (country, e) => {
     e.stopPropagation();
     try {
-      const updated = await countryService.toggleCountryStatus(country.id);
+      const updated = await countryService.toggleCountryStatus(country.id, { authContext: 'admin' });
       setCountries((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       if (selectedCountry?.id === updated.id) {
         setSelectedCountry(updated);
@@ -460,6 +468,26 @@ export default function AdminCountriesPage() {
       </div>
 
       {/* 3. COUNTRIES TABLE */}
+      {actionFeedback && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle size={15} className="flex-shrink-0 text-rose-600" />
+            <span>{actionFeedback.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionFeedback(null)}
+            aria-label="Dismiss error message"
+            className="text-rose-500 hover:text-rose-800 cursor-pointer"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {isLoading ? (
         <div className="bg-white rounded-xl p-12 border border-slate-200/80 text-center space-y-2">
           <Loader2 size={24} className="animate-spin text-[#2563EB] mx-auto" />

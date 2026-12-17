@@ -48,10 +48,28 @@ const documentationRequestSchema = new mongoose.Schema(
       trim: true,
       index: true
     },
+    referenceNumber: {
+      type: String,
+      uppercase: true,
+      trim: true,
+      index: true
+    },
     user: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       default: null,
+      index: true
+    },
+    customer: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true
+    },
+    checkoutSessionId: {
+      type: String,
+      trim: true,
+      default: '',
       index: true
     },
     service: {
@@ -80,7 +98,7 @@ const documentationRequestSchema = new mongoose.Schema(
       },
       email: {
         type: String,
-        required: [true, 'Applicant email is required'],
+        default: '',
         trim: true,
         lowercase: true
       },
@@ -104,8 +122,33 @@ const documentationRequestSchema = new mongoose.Schema(
     },
     price: {
       type: Number,
-      default: 999,
+      default: 0,
       min: 0
+    },
+    governmentFee: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    serviceFee: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    totalAmount: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    pricingSnapshot: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+    paymentStatus: {
+      type: String,
+      enum: ['PENDING', 'SUCCESS', 'NO_PAYMENT_REQUIRED', 'FAILED', 'REFUNDED'],
+      default: 'PENDING',
+      index: true
     },
     currency: {
       type: String,
@@ -114,14 +157,55 @@ const documentationRequestSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['PENDING', 'IN_REVIEW', 'PROCESSING', 'COMPLETED', 'REJECTED'],
-      default: 'PENDING',
+      enum: [
+        'PENDING_PAYMENT',
+        'PENDING',
+        'IN_REVIEW',
+        'ACTION_REQUIRED',
+        'ADDITIONAL_INFORMATION_REQUIRED',
+        'PROCESSING',
+        'COMPLETED',
+        'REJECTED',
+        'CANCELLED'
+      ],
+      default: 'PENDING_PAYMENT',
       index: true
+    },
+    requiredAction: {
+      type: String,
+      default: 'NONE',
+      trim: true
+    },
+    adminMessage: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    correctionRequests: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
+    },
+    deliverables: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
+    },
+    paymentLocks: {
+      type: mongoose.Schema.Types.Mixed,
+      default: () => ({})
+    },
+    timeline: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
     },
     adminNotes: {
       type: String,
       default: '',
       trim: true
+    },
+    isDeleted: {
+      type: Boolean,
+      default: false,
+      index: true
     }
   },
   {
@@ -130,6 +214,9 @@ const documentationRequestSchema = new mongoose.Schema(
       virtuals: true,
       transform: (_, ret) => {
         ret.id = ret._id.toString();
+        ret.referenceNumber = ret.referenceNumber || ret.requestId;
+        delete ret.paymentLocks;
+        delete ret.__v;
         return ret;
       }
     }

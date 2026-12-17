@@ -117,23 +117,28 @@ export default function TravelDatePicker({
       ref={containerRef}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      onClick={() => setIsOpen((prev) => !prev)}
-      className="relative flex items-center justify-between cursor-pointer select-none"
+      className="relative flex items-center justify-between select-none"
     >
-      {/* Trigger display */}
-      <div className="flex items-center gap-2.5 sm:gap-3 flex-1 min-w-0 py-1">
+      {/* Accessible trigger button */}
+      <button
+        type="button"
+        onClick={() => setIsOpen((prev) => !prev)}
+        aria-expanded={isOpen}
+        aria-label="Select intended travel date"
+        className="flex items-center gap-2.5 sm:gap-3 flex-1 min-w-0 py-1 text-left cursor-pointer"
+      >
         <div className={`w-8 h-8 rounded-full ${iconBgClass} flex items-center justify-center flex-shrink-0`}>
           <Calendar size={15} strokeWidth={2.4} />
         </div>
         <div className="flex flex-col justify-center text-left min-w-0">
           <span className="text-[9.5px] sm:text-[10px] font-bold text-[#5D7190] tracking-wider leading-none">
-            Travel Dates:
+            Intended Travel Date:
           </span>
           <span className="text-xs sm:text-[13.5px] font-extrabold text-[#082B61] leading-tight truncate mt-0.5">
             {displayDateText}
           </span>
         </div>
-      </div>
+      </button>
 
       {/* Popover Calendar */}
       {isOpen && (
@@ -141,7 +146,7 @@ export default function TravelDatePicker({
           onMouseEnter={handleMouseEnter}
           onMouseLeave={handleMouseLeave}
           onClick={(e) => e.stopPropagation()}
-          className="absolute top-full left-0 mt-2 bg-white rounded-2xl shadow-[0_20px_50px_rgba(8,43,97,0.22)] border border-slate-200/90 p-3.5 z-50 w-72 animate-in fade-in slide-in-from-top-1 duration-150"
+          className="absolute top-full left-0 mt-2 bg-white rounded-2xl shadow-[0_20px_50px_rgba(8,43,97,0.22)] border border-slate-200/90 p-3.5 z-50 w-72 max-w-[calc(100vw-2rem)] animate-in fade-in slide-in-from-top-1 duration-150"
         >
           {/* Calendar Header */}
           <div className="flex items-center justify-between mb-3 px-1">

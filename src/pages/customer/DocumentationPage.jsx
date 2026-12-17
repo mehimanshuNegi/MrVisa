@@ -25,20 +25,35 @@ const SERVICE_STYLE_MAP = {
     icon: Calendar,
     fallbackDesc: 'Day-by-day itinerary with hotels, places and activities for your trip.'
   },
+  'itr': {
+    badgeBg: 'bg-purple-50 text-purple-600',
+    icon: FileText,
+    fallbackDesc: 'ITR filing with computation support for individuals and professionals.'
+  },
   'income-tax-return': {
     badgeBg: 'bg-purple-50 text-purple-600',
     icon: FileText,
     fallbackDesc: 'ITR filing with computation support for individuals and professionals.'
+  },
+  'import-export': {
+    badgeBg: 'bg-amber-50 text-amber-600',
+    icon: Globe,
+    fallbackDesc: 'Get your IEC for import export business with expert guidance.'
   },
   'import-export-code': {
     badgeBg: 'bg-amber-50 text-amber-600',
     icon: Globe,
     fallbackDesc: 'Get your IEC for import export business with expert guidance.'
   },
+  'msme': {
+    badgeBg: 'bg-emerald-50 text-emerald-600',
+    icon: Building2,
+    fallbackDesc: 'Official MSME registration assistance with lifetime valid Udyam certificate.'
+  },
   'udyam-registration': {
     badgeBg: 'bg-emerald-50 text-emerald-600',
     icon: Building2,
-    fallbackDesc: 'Official MSME registration with lifetime validity and complete support.'
+    fallbackDesc: 'Official MSME registration assistance with lifetime valid Udyam certificate.'
   }
 };
 
@@ -122,8 +137,11 @@ export default function DocumentationPage() {
             <div className="lg:col-span-5 hidden sm:flex justify-end">
               <div className="relative w-full max-w-[420px] h-[190px] rounded-2xl overflow-hidden shadow-md border border-slate-200/80">
                 <img
-                  src="/documentation-hero.jpg"
+                  src="/documentation-hero.webp"
                   alt="Consulate travel documentation"
+                  width={420}
+                  height={190}
+                  decoding="async"
                   className="w-full h-full object-cover"
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/20 via-transparent to-transparent pointer-events-none" />
@@ -233,11 +251,20 @@ export default function DocumentationPage() {
                     </p>
                   </div>
 
-                  {/* Card Footer: View Details & Circular Arrow Button */}
-                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
-                    <span className="text-xs font-bold text-[#2563EB] group-hover:text-[#082B61] transition-colors flex items-center gap-1">
-                      View Details <ArrowRight size={13} className="group-hover:translate-x-0.5 transition-transform" />
-                    </span>
+                    {/* Card Footer: Transparent Total Fee + View Details */}
+                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+                    <div>
+                      <span className="text-[11px] font-extrabold text-[#082B61] block">
+                        ₹{Number(
+                          service.totalFee !== undefined
+                            ? service.totalFee
+                            : Number(service.governmentFee || 0) + Number(service.serviceFee || 0) + Number(service.additionalCharges || 0)
+                        ).toLocaleString('en-IN')}
+                      </span>
+                      <span className="text-[10px] font-bold text-[#2563EB] group-hover:text-[#082B61] transition-colors flex items-center gap-1">
+                        View Details <ArrowRight size={11} className="group-hover:translate-x-0.5 transition-transform" />
+                      </span>
+                    </div>
 
                     <div className="w-7 h-7 rounded-full bg-blue-50 text-[#2563EB] flex items-center justify-center group-hover:bg-[#2563EB] group-hover:text-white transition-all shadow-2xs">
                       <ArrowRight size={13} strokeWidth={2.4} />

@@ -12,7 +12,7 @@ export default function FloatingBottomNav() {
   const isHomePage = location.pathname === '/';
   const isVisaActive = location.pathname === '/' || location.pathname.startsWith('/visa');
   const isDocActive = location.pathname.startsWith('/documentation');
-  const isTicketActive = location.pathname.startsWith('/dummy-tickets');
+  const isTicketActive = location.pathname.startsWith('/dummy-ticket');
 
   // Country detail page renders its own dynamic floating action bar with Start Application
   const isCountryDetailPage = location.pathname.startsWith('/visa/') && location.pathname !== '/visa';
@@ -36,8 +36,10 @@ export default function FloatingBottomNav() {
   const isVisible = isHomePage ? isFilterBarScrolled : isScrolledOnOtherPages;
 
   return (
-    <nav 
+    <nav
       aria-label="Floating Navigation"
+      aria-hidden={!isVisible}
+      inert={!isVisible}
       className={`fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 z-40 select-none transition-all duration-300 ease-out ${
         isVisible
           ? 'translate-y-0 opacity-100 pointer-events-auto'

@@ -377,6 +377,30 @@ async function runTests() {
       res312.status === 403 && acao312 === null && acac312 === null,
       `Status: ${res312.status}, ACAO: ${acao312}, ACAC: ${acac312}`
     );
+
+    // 3.13 Preflight OPTIONS requesting X-Hosted-Test-Token is explicitly allowed without wildcard ACAH/ACAO
+    const res313 = await fetch(`${baseUrl}/api/v1/applications/passport-ocr`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://nimufly.vercel.app',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'Content-Type, Authorization, X-Hosted-Test-Token, x-upload-session-token'
+      }
+    });
+    const acao313 = res313.headers.get('access-control-allow-origin');
+    const acah313 = String(res313.headers.get('access-control-allow-headers') || '');
+    const acah313Lower = acah313.toLowerCase();
+    record(
+      '3.13',
+      'Preflight OPTIONS from https://nimufly.vercel.app permits X-Hosted-Test-Token without wildcards',
+      res313.status === 204 &&
+        acao313 === 'https://nimufly.vercel.app' &&
+        acao313 !== '*' &&
+        !acah313.includes('*') &&
+        acah313Lower.includes('x-hosted-test-token') &&
+        acah313Lower.includes('x-upload-session-token'),
+      `Status: ${res313.status}, ACAO: ${acao313}, ACAH: ${acah313}`
+    );
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));

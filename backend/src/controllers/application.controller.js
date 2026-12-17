@@ -490,7 +490,11 @@ export const processPassportPhoto = asyncHandler(async (req, res) => {
         if (stagedStorageKey) {
           await storageService.deleteFile(stagedStorageKey).catch(() => {});
         }
-        logger.warn('Passport photo storage staging notice:', uploadErr?.message);
+        logger.error('Passport photo storage staging failed:', { error: uploadErr?.message });
+        if (uploadErr?.statusCode && uploadErr.statusCode < 500) {
+          throw uploadErr;
+        }
+        throw ApiError.serviceUnavailable('Unable to save your photograph securely right now. Please retry.');
       }
 
       // 3. Privacy-conscious internal face consistency metadata

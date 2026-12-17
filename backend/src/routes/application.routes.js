@@ -72,7 +72,7 @@ router.post('/', authenticate, requireHostedTestAccessIfEnabled, validate(create
 router.get('/', authenticate, validate(applicationQuerySchema, 'query'), getApplications);
 
 // 3. Customer claim/link unclaimed guest application (Secured & rate-limited)
-router.post('/claim', claimLimiter, requireHostedTestAccessIfEnabled, authenticate, validate(claimApplicationSchema), claimGuestApplication);
+router.post('/claim', claimLimiter, authenticate, requireHostedTestAccessIfEnabled, validate(claimApplicationSchema), claimGuestApplication);
 
 // 4. Single Application Details (Authenticated Owner or Admin only)
 router.get('/:idOrRef', authenticate, getApplicationById);
@@ -100,7 +100,7 @@ router.get('/:idOrRef/documents/:docId', authenticate, getApplicationDocumentSig
 router.post('/:idOrRef/documents', uploadLimiter, authenticate, requireHostedTestAccessIfEnabled, uploadMiddleware.single('file'), uploadDocumentForApplication);
 
 // 9. Customer action response & Admin structured correction requests
-router.post('/:idOrRef/actions', requireHostedTestAccessIfEnabled, authenticate, validate(updateActionSchema), updateCustomerAction);
+router.post('/:idOrRef/actions', authenticate, requireHostedTestAccessIfEnabled, validate(updateActionSchema), updateCustomerAction);
 router.post('/:idOrRef/correction-requests', authenticate, authorize(ROLES.ADMIN), validate(createCorrectionRequestsSchema), requestApplicationCorrections);
 
 // 9.1 Admin Issued Visa PDF Upload & Official Issuance Confirmation

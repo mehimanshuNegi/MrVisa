@@ -401,6 +401,53 @@ async function runTests() {
         acah313Lower.includes('x-upload-session-token'),
       `Status: ${res313.status}, ACAO: ${acao313}, ACAH: ${acah313}`
     );
+
+    // 3.14 Complete customer workflow custom-header preflight matrix (OCR, photo, supporting docs, draft, OTP, payment)
+    const workflowRoutes = [
+      ['/api/v1/applications/passport-ocr', 'POST'],
+      ['/api/v1/applications/passport-photo', 'POST'],
+      ['/api/v1/documents/upload', 'POST'],
+      ['/api/v1/applications/draft', 'PUT'],
+      ['/api/v1/auth/verification/send-otp', 'POST'],
+      ['/api/v1/payments/create-order', 'POST']
+    ];
+    const requestedCustomerHeaders = [
+      'content-type',
+      'accept',
+      'authorization',
+      'x-requested-with',
+      'x-csrf-token',
+      'x-verification-key',
+      'x-upload-session-token',
+      'x-checkout-session-id',
+      'x-hosted-test-token'
+    ];
+    let workflowPreflightAllOk = true;
+    const workflowFailures = [];
+    for (const [routePath, methodName] of workflowRoutes) {
+      const r = await fetch(`${baseUrl}${routePath}`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://nimufly.vercel.app',
+          'Access-Control-Request-Method': methodName,
+          'Access-Control-Request-Headers': requestedCustomerHeaders.join(', ')
+        }
+      });
+      const acao = r.headers.get('access-control-allow-origin');
+      const acah = String(r.headers.get('access-control-allow-headers') || '').toLowerCase();
+      const acac = r.headers.get('access-control-allow-credentials');
+      const missing = requestedCustomerHeaders.filter((h) => !acah.includes(h));
+      if (r.status !== 204 || acao !== 'https://nimufly.vercel.app' || acac !== 'true' || acah.includes('*') || missing.length > 0) {
+        workflowPreflightAllOk = false;
+        workflowFailures.push({ routePath, status: r.status, acao, acac, missing });
+      }
+    }
+    record(
+      '3.14',
+      'Complete customer application workflow preflights permit all required custom headers for https://nimufly.vercel.app',
+      workflowPreflightAllOk,
+      JSON.stringify(workflowFailures)
+    );
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));

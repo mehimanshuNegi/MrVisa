@@ -1310,7 +1310,11 @@ class PassportOcrService {
       if (stagedFrontKey) {
         await storageService.deleteFile(stagedFrontKey).catch(() => {});
       }
-      logger.warn(`[OCR FRONT Storage] Document staging notice: ${uploadErr?.message}`);
+      logger.error(`[OCR FRONT Storage] Document staging failed: ${uploadErr?.message}`);
+      if (uploadErr?.statusCode && uploadErr.statusCode < 500) {
+        throw uploadErr;
+      }
+      throw ApiError.serviceUnavailable('Unable to save your passport scan securely right now. Please retry.');
     }
 
     if (admission?.ocrDisabled) {
@@ -1757,7 +1761,11 @@ class PassportOcrService {
       if (stagedBackKey) {
         await storageService.deleteFile(stagedBackKey).catch(() => {});
       }
-      logger.warn(`[OCR BACK Storage] Document staging notice: ${uploadErr?.message}`);
+      logger.error(`[OCR BACK Storage] Document staging failed: ${uploadErr?.message}`);
+      if (uploadErr?.statusCode && uploadErr.statusCode < 500) {
+        throw uploadErr;
+      }
+      throw ApiError.serviceUnavailable('Unable to save your passport back scan securely right now. Please retry.');
     }
 
     if (admission?.ocrDisabled) {

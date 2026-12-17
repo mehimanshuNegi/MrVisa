@@ -43,13 +43,17 @@ export function errorHandler(err, req, res, next) {
     error = ApiError.badRequest(`File upload error: ${err.message}`);
   }
 
-  const isServerError = (error.statusCode || 500) >= 500;
+  const statusCode = error.statusCode || 500;
+  const isServerError = statusCode >= 500;
+  const isSafeOperationalGatewayOrUnavailable =
+    Boolean(error.isOperational) && (statusCode === 502 || statusCode === 503);
+  const maskProductionMessage = isProduction && isServerError && !isSafeOperationalGatewayOrUnavailable;
   const response = {
     success: false,
-    message: isProduction && isServerError ? 'Internal Server Error' : (error.message || 'Something went wrong'),
+    message: maskProductionMessage ? 'Internal Server Error' : (error.message || 'Something went wrong'),
     ...(error.code ? { code: error.code } : {}),
-    ...(error.data && !(isProduction && isServerError) ? { data: error.data } : {}),
-    errors: isProduction && isServerError ? [] : (error.errors || [])
+    ...(error.data && !maskProductionMessage ? { data: error.data } : {}),
+    errors: maskProductionMessage ? [] : (error.errors || [])
   };
 
   // Only include stack trace in development

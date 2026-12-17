@@ -48,7 +48,7 @@ router.get('/requests/my', authenticate, getMyDocumentationRequests);
 router.get('/requests', authenticate, authorize(ROLES.ADMIN), getAllDocumentationRequests);
 router.get('/requests/:id', authenticate, getDocumentationRequestById);
 router.get('/requests/:id/documents', authenticate, getDocumentationRequestDocuments);
-router.post('/requests/:id/corrections', requireHostedTestAccessIfEnabled, authenticate, validate(submitDocumentationCorrectionSchema), submitDocumentationCorrection);
+router.post('/requests/:id/corrections', authenticate, requireHostedTestAccessIfEnabled, validate(submitDocumentationCorrectionSchema), submitDocumentationCorrection);
 router.patch('/requests/:id/corrections', authenticate, authorize(ROLES.ADMIN), validate(documentationCorrectionRequestSchema), requestDocumentationCorrections);
 router.patch('/requests/:id/status', authenticate, authorize(ROLES.ADMIN), validate(updateDocumentationRequestStatusSchema), updateDocumentationRequestStatus);
 router.post('/requests/:id/deliverable', authenticate, authorize(ROLES.ADMIN), uploadLimiter, flexibleUploadMiddleware, uploadDocumentationDeliverable);

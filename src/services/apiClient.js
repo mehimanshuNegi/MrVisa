@@ -16,6 +16,11 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
     this.data = data;
+    this.code = data && typeof data === 'object' ? (data.code || null) : null;
+    this.retryAfterSeconds =
+      data && typeof data === 'object' && data.retryAfterSeconds !== undefined
+        ? Number(data.retryAfterSeconds) || null
+        : null;
   }
 }
 

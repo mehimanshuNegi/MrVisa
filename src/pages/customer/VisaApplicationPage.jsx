@@ -23,6 +23,7 @@ import { visaService, countryService, applicationService, documentService, authS
 import { clearUploadSessionToken } from '../../services/documentService';
 import { useAuth } from '../../context/AuthContext';
 import PassportPhotoUploadCard from '../../components/visa/PassportPhotoUploadCard';
+import { getSafePhotoUploadErrorMessage } from '../../utils/photoUploadError';
 import {
   validateName,
   validateFullName,
@@ -231,6 +232,8 @@ export default function VisaApplicationPage() {
   const passportBackInputRef = useRef(null);
   const ocrInFlightRef = useRef(false);
   const ocrRunIdRef = useRef(0);
+  const photoUploadInFlightRef = useRef({});
+  const photoUploadRunIdRef = useRef({});
   const ocrObjectUrlsRef = useRef({});
   const travellersRef = useRef([]);
   const activeOcrTargetRef = useRef('');
@@ -2134,10 +2137,11 @@ export default function VisaApplicationPage() {
     setCurrentStep(nextStepAfterReview);
   };
 
-  // Photograph Upload Handlers (Isolated to targetId)
+  // Photograph Upload Handlers (Isolated to targetId with duplicate-request prevention)
   const handlePassportPhotoUpload = async (file) => {
     const targetId = activeOcrTargetRef.current || effectiveOcrTargetId || travellersRef.current[0]?.id;
     if (!file || !targetId) return;
+    if (photoUploadInFlightRef.current[targetId]) return;
 
     const isPhotoAllowed =
       ['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
@@ -2163,18 +2167,26 @@ export default function VisaApplicationPage() {
       return;
     }
 
-    const urlBucket = ocrObjectUrlsRef.current[targetId] || {};
-    if (urlBucket.photo) {
-      try { URL.revokeObjectURL(urlBucket.photo); } catch { /* ignore */ }
-    }
-    const previewUrl = URL.createObjectURL(file);
-    ocrObjectUrlsRef.current[targetId] = { ...urlBucket, photo: previewUrl };
-
     const curSnapshot = travellerOcrMap[targetId] || createEmptyTravellerOcrState();
+    const urlBucket = ocrObjectUrlsRef.current[targetId] || {};
+    let previewUrl = curSnapshot.passportPhotoPreviewUrl;
+    if (!previewUrl || curSnapshot.passportPhotoFile !== file) {
+      if (urlBucket.photo) {
+        try { URL.revokeObjectURL(urlBucket.photo); } catch { /* ignore */ }
+      }
+      previewUrl = URL.createObjectURL(file);
+      ocrObjectUrlsRef.current[targetId] = { ...urlBucket, photo: previewUrl };
+    }
+
+    photoUploadInFlightRef.current[targetId] = true;
+    const runId = (photoUploadRunIdRef.current[targetId] || 0) + 1;
+    photoUploadRunIdRef.current[targetId] = runId;
+
     updateTravellerOcrState(targetId, {
       passportPhotoFile: file,
       passportPhotoError: null,
       passportPhotoValidation: null,
+      passportPhotoDoc: null,
       isUploadingPassportPhoto: true,
       passportPhotoPreviewUrl: previewUrl
     });
@@ -2186,6 +2198,10 @@ export default function VisaApplicationPage() {
         frontStorageKey: curSnapshot.ocrUploadedDoc?.storageKey || '',
         checkoutSessionId
       });
+
+      if (photoUploadRunIdRef.current[targetId] !== runId) {
+        return;
+      }
 
       const validationObj = result?.validation || result || null;
       const isRejected =
@@ -2255,22 +2271,33 @@ export default function VisaApplicationPage() {
         )
       );
     } catch (err) {
-      console.warn('Passport photo upload notice:', err);
-      const isAuth = err?.status === 401 || err?.message?.includes('session has expired');
-      const rawMsg = err?.response?.data?.message || err?.data?.message || err?.message || '';
-      const safeMessage = isAuth
-        ? 'Your session has expired. Please sign in again.'
-        : /blur/i.test(rawMsg)
-        ? 'Your photograph appears blurry. Please upload a clearer image.'
-        : /signature|invalid|read|format|corrupt/i.test(rawMsg)
-        ? 'Unable to read this photograph. Please upload a valid image.'
-        : 'Unable to upload photograph right now. Please try again.';
+      if (photoUploadRunIdRef.current[targetId] !== runId) {
+        return;
+      }
+      console.warn('Passport photo upload notice:', { status: err?.status, code: err?.code });
+      const safeMessage = getSafePhotoUploadErrorMessage(err, {
+        hostedTestingEnabled: hostedTestingStatus?.hostedTestingEnabled,
+        hostedTestingUnlocked: hostedTestingStatus?.unlocked
+      });
       updateTravellerOcrState(targetId, {
         passportPhotoDoc: null,
         passportPhotoValidation: null,
         passportPhotoError: safeMessage,
         isUploadingPassportPhoto: false
       });
+      setTravellers((prev) =>
+        prev.map((t) => {
+          if (t.id !== targetId || (!t.docs?.passport_photo && !t.docs?.photo)) return t;
+          const cleaned = { ...t.docs };
+          delete cleaned.passport_photo;
+          delete cleaned.photo;
+          return { ...t, docs: cleaned };
+        })
+      );
+    } finally {
+      if (photoUploadRunIdRef.current[targetId] === runId) {
+        photoUploadInFlightRef.current[targetId] = false;
+      }
     }
   };
 
@@ -4926,6 +4953,7 @@ export default function VisaApplicationPage() {
                 uploadedDoc={passportPhotoDoc}
                 error={passportPhotoError}
                 onUpload={handlePassportPhotoUpload}
+                onRetry={() => passportPhotoFile && handlePassportPhotoUpload(passportPhotoFile)}
                 onConfirm={handleConfirmPassportPhoto}
                 onBack={() => setCurrentStep('passport_review')}
               />

@@ -17,6 +17,7 @@ export default function PassportPhotoUploadCard({
   uploadedDoc,
   error,
   onUpload,
+  onRetry,
   onConfirm,
   onBack
 }) {
@@ -146,15 +147,28 @@ export default function PassportPhotoUploadCard({
                 )}
               </div>
 
-              <button
-                type="button"
-                disabled={isUploading}
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white border border-slate-200 hover:border-[#2563EB] text-xs font-bold text-[#082B61] hover:text-[#2563EB] transition-colors cursor-pointer shadow-2xs disabled:opacity-50"
-              >
-                <RefreshCw size={13} />
-                <span>Change photo</span>
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                {Boolean(error) && Boolean(photoFile) && !uploadedDoc && !isUploading && !isInvalid && typeof onRetry === 'function' && (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#2563EB] hover:bg-[#123B7A] text-xs font-bold text-white transition-colors cursor-pointer shadow-2xs"
+                  >
+                    <RefreshCw size={13} />
+                    <span>Retry upload</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isUploading}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white border border-slate-200 hover:border-[#2563EB] text-xs font-bold text-[#082B61] hover:text-[#2563EB] transition-colors cursor-pointer shadow-2xs disabled:opacity-50"
+                >
+                  <RefreshCw size={13} />
+                  <span>Change photo</span>
+                </button>
+              </div>
             </div>
           )}
 

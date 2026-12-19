@@ -7,7 +7,7 @@
 import { mockApplications } from '../data/mockApplications.js';
 import { APPLICATION_STATUS, REQUIRED_ACTION } from '../models/status.js';
 import { isMockMode } from './apiConfig.js';
-import { apiClient, AUTH_CONTEXTS } from './apiClient.js';
+import { apiClient, ApiError, AUTH_CONTEXTS } from './apiClient.js';
 
 const STORAGE_KEY = 'mrvisa_applications';
 
@@ -601,15 +601,34 @@ class ApplicationService {
       }
       return result;
     } catch (err) {
-      if (err?.status === 401) {
-        throw new Error('Your session has expired. Please sign in again.');
+      const status = typeof err?.status === 'number' ? err.status : 500;
+      const rawData = err?.response?.data || err?.data;
+      const safeData =
+        rawData && typeof rawData === 'object'
+          ? {
+              ...(rawData.code ? { code: rawData.code } : {}),
+              ...(rawData.message ? { message: rawData.message } : {}),
+              ...(Array.isArray(rawData.errors) ? { errors: rawData.errors } : {}),
+              ...(rawData.retryAfterSeconds !== undefined ? { retryAfterSeconds: rawData.retryAfterSeconds } : {})
+            }
+          : null;
+
+      if (status === 401) {
+        const authErr = new ApiError('Your session has expired. Please sign in again.', 401, safeData);
+        authErr.code = err?.code || safeData?.code || 'SESSION_EXPIRED';
+        throw authErr;
       }
-      const message =
-        err?.response?.data?.message ||
-        err?.data?.message ||
+
+      const safeMessage =
+        safeData?.message ||
         err?.message ||
         'Photograph upload failed. Please retry uploading a clear JPG, PNG, or WEBP photograph.';
-      throw new Error(message);
+      const preservedErr = new ApiError(safeMessage, status, safeData);
+      preservedErr.code = err?.code || safeData?.code || null;
+      if (err?.retryAfterSeconds !== undefined && preservedErr.retryAfterSeconds == null) {
+        preservedErr.retryAfterSeconds = err.retryAfterSeconds;
+      }
+      throw preservedErr;
     }
   }
 

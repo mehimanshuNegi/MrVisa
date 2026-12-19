@@ -17,5 +17,6 @@ export { supportService } from './supportService';
 export { documentService, detectDocumentFormat, getSensibleFilename } from './documentService';
 export { adminService } from './adminService';
 export { paymentService, loadRazorpayScript } from './paymentService';
+export { settingsService } from './settingsService';
 export { api } from './api';
 

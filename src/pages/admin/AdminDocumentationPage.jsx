@@ -87,8 +87,15 @@ export default function AdminDocumentationPage() {
     pricingUnit: 'PER_ORDER',
     displayOrder: 0,
     status: 'ACTIVE',
+    isComingSoon: false,
+    sections: [],
     requirements: [],
-    deliverablesHeader: 'What NimuFly will prepare for you',
+    faqs: [],
+    eligibilityNotes: [],
+    disclaimers: [],
+    sensitiveDataNotice: '',
+    changeSummary: '',
+    deliverablesHeader: 'What NimuFly prepares for you',
     deliverables: [],
     conditionPrompt: '',
     conditionOptions: []
@@ -113,8 +120,14 @@ export default function AdminDocumentationPage() {
     pricingUnit: 'PER_ORDER',
     displayOrder: 0,
     status: 'ACTIVE',
+    isComingSoon: false,
+    sections: [],
     requirements: [],
-    deliverablesHeader: 'What NimuFly will prepare for you',
+    faqs: [],
+    eligibilityNotes: [],
+    disclaimers: [],
+    sensitiveDataNotice: '',
+    deliverablesHeader: 'What NimuFly prepares for you',
     deliverables: [],
     conditionPrompt: '',
     conditionOptions: []
@@ -175,7 +188,11 @@ export default function AdminDocumentationPage() {
     setOrderActionErr('');
     setOrderDocs([]);
     try {
-      const docs = await documentationService.getRequestDocuments(order._id || order.id, { authContext: 'admin' });
+      const [fullOrder, docs] = await Promise.all([
+        documentationService.getRequestById(order._id || order.id, { authContext: 'admin' }).catch(() => order),
+        documentationService.getRequestDocuments(order._id || order.id, { authContext: 'admin' }).catch(() => [])
+      ]);
+      if (fullOrder) setSelectedOrder(fullOrder);
       setOrderDocs(Array.isArray(docs) ? docs : []);
     } catch {
       setOrderDocs([]);
@@ -286,8 +303,15 @@ export default function AdminDocumentationPage() {
       pricingUnit: service.pricingUnit || 'PER_ORDER',
       displayOrder: service.displayOrder || 0,
       status: service.isActive || service.status === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE',
+      isComingSoon: Boolean(service.isComingSoon),
+      sections: Array.isArray(service.sections) ? service.sections : [],
       requirements: Array.isArray(service.requirements) ? service.requirements : [],
-      deliverablesHeader: service.deliverablesHeader || 'What NimuFly will prepare for you',
+      faqs: Array.isArray(service.faqs) ? service.faqs : [],
+      eligibilityNotes: Array.isArray(service.eligibilityNotes) ? service.eligibilityNotes : [],
+      disclaimers: Array.isArray(service.disclaimers) ? service.disclaimers : [],
+      sensitiveDataNotice: service.sensitiveDataNotice || '',
+      changeSummary: '',
+      deliverablesHeader: service.deliverablesHeader || 'What NimuFly prepares for you',
       deliverables: Array.isArray(service.deliverables) ? service.deliverables : [],
       conditionPrompt: service.conditionPrompt || '',
       conditionOptions: Array.isArray(service.conditionOptions) ? service.conditionOptions : []
@@ -303,12 +327,16 @@ export default function AdminDocumentationPage() {
     setSaveError(null);
     try {
       const idToUpdate = editingService.id || editingService._id;
-      const updated = await documentationService.updateService(idToUpdate, editFormData, { authContext: 'admin' });
+      const updated = await documentationService.updateService(
+        idToUpdate,
+        { ...editFormData, publishConfig: true },
+        { authContext: 'admin' }
+      );
       setServices((prev) =>
         prev.map((s) => ((s.id || s._id) === idToUpdate ? { ...s, ...updated } : s))
       );
       setSaveSuccess(true);
-      setBannerMessage(`Service "${updated.title}" updated successfully!`);
+      setBannerMessage(`Service "${updated.title}" saved & published (v${updated.configVersion || 2}).`);
       setTimeout(() => {
         setEditingService(null);
         setSaveSuccess(false);
@@ -327,9 +355,12 @@ export default function AdminDocumentationPage() {
     setIsCreating(true);
     setCreateError(null);
     try {
-      const created = await documentationService.createService(addFormData, { authContext: 'admin' });
+      const created = await documentationService.createService(
+        { ...addFormData, publishConfig: true },
+        { authContext: 'admin' }
+      );
       setServices((prev) => [...prev, created]);
-      setBannerMessage(`New service "${created.title}" created successfully!`);
+      setBannerMessage(`New service "${created.title}" created & published!`);
       setIsAddModalOpen(false);
       setAddFormData({
         title: '',
@@ -341,10 +372,18 @@ export default function AdminDocumentationPage() {
         processingTime: '24–48 Hours',
         serviceFee: 0,
         governmentFee: 0,
+        additionalCharges: 0,
+        pricingUnit: 'PER_ORDER',
         displayOrder: 0,
         status: 'ACTIVE',
+        isComingSoon: false,
+        sections: [],
         requirements: [],
-        deliverablesHeader: 'What NimuFly will prepare for you',
+        faqs: [],
+        eligibilityNotes: [],
+        disclaimers: [],
+        sensitiveDataNotice: '',
+        deliverablesHeader: 'What NimuFly prepares for you',
         deliverables: [],
         conditionPrompt: '',
         conditionOptions: []
@@ -734,12 +773,17 @@ export default function AdminDocumentationPage() {
                           : '₹0'}
                       </td>
 
-                      {/* Requirements Badge */}
+                      {/* Requirements & Version Badge */}
                       <td className="py-3 px-3.5 whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 text-[#2563EB] text-[11px] font-bold border border-blue-100">
-                          <ListChecks size={12} />
-                          <span>{reqCount} {reqCount === 1 ? 'doc' : 'docs'}</span>
-                        </span>
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 text-[#2563EB] text-[11px] font-bold border border-blue-100">
+                            <ListChecks size={12} />
+                            <span>{reqCount} {reqCount === 1 ? 'field' : 'fields'}</span>
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono font-bold">
+                            v{service.configVersion || 1}
+                          </span>
+                        </div>
                       </td>
 
                       {/* Status */}
@@ -991,19 +1035,101 @@ export default function AdminDocumentationPage() {
                 </div>
               </div>
 
-              {/* SECTION 4: Required Documents & Formats */}
+              {/* SECTION 4: Dynamic Fields, Rules & Document Requirements */}
               <div className="space-y-3">
-                <div className="border-b border-slate-100 pb-1">
-                  <h4 className="text-xs font-bold text-[#082B61] uppercase tracking-wider">4. Required Documents & Formats</h4>
-                  <p className="text-[11px] text-slate-400">Configure applicant upload requirements, mandatory flags, and accepted file extensions.</p>
+                <div className="border-b border-slate-100 pb-1 flex items-center justify-between">
+                  <div>
+                    <h4 className="text-xs font-bold text-[#082B61] uppercase tracking-wider">4. Dynamic Fields & Document Builder</h4>
+                    <p className="text-[11px] text-slate-400">Configure input fields, conditional visibility/required rules, file limits, and live form preview.</p>
+                  </div>
+                  <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-slate-100 text-[#082B61]">
+                    Config v{editingService.configVersion || 1}
+                  </span>
                 </div>
 
                 <RequirementsBuilder
                   requirements={editFormData.requirements}
-                  onChange={(reqs) => setEditFormData({ ...editFormData, requirements: reqs })}
+                  sections={editFormData.sections}
+                  onSectionsChange={(secs) => setEditFormData((prev) => ({ ...prev, sections: secs }))}
+                  onChange={(reqs) => setEditFormData((prev) => ({ ...prev, requirements: reqs }))}
                   allowFieldTypes={true}
+                  enableDynamicBuilder={true}
+                  serviceTitle={editFormData.title}
                   previewSlug={editingService?.slug}
                 />
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#082B61] mb-1">
+                      Sensitive Data Notice
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={editFormData.sensitiveDataNotice}
+                      onChange={(e) => setEditFormData({ ...editFormData, sensitiveDataNotice: e.target.value })}
+                      placeholder="Privacy notice shown before collecting KYC/financial data..."
+                      className="w-full p-2 rounded-lg border border-slate-200 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#082B61] mb-1">
+                      Disclaimers (one per line)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={Array.isArray(editFormData.disclaimers) ? editFormData.disclaimers.join('\n') : ''}
+                      onChange={(e) =>
+                        setEditFormData({
+                          ...editFormData,
+                          disclaimers: e.target.value.split('\n').map((s) => s.trim()).filter(Boolean)
+                        })
+                      }
+                      placeholder="Service-specific limitations or notices..."
+                      className="w-full p-2 rounded-lg border border-slate-200 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-[#082B61] mb-1">
+                    FAQs (Format: Question | Answer, one per line)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={
+                      Array.isArray(editFormData.faqs)
+                        ? editFormData.faqs.map((f) => `${f.question || ''} | ${f.answer || ''}`).join('\n')
+                        : ''
+                    }
+                    onChange={(e) => {
+                      const parsed = e.target.value
+                        .split('\n')
+                        .map((line) => {
+                          const [q, ...rest] = line.split('|');
+                          const question = (q || '').trim();
+                          const answer = rest.join('|').trim();
+                          return question ? { question, answer: answer || question } : null;
+                        })
+                        .filter(Boolean);
+                      setEditFormData({ ...editFormData, faqs: parsed });
+                    }}
+                    placeholder="Can I edit details later? | Yes, before submitting payment."
+                    className="w-full p-2 rounded-lg border border-slate-200 text-xs mb-3"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-[#082B61] mb-1">
+                    Publish Change Note (optional, logged to version history)
+                  </label>
+                  <input
+                    type="text"
+                    value={editFormData.changeSummary}
+                    onChange={(e) => setEditFormData({ ...editFormData, changeSummary: e.target.value })}
+                    placeholder="e.g. Added Business Travel conditional fields"
+                    className="w-full h-8 px-3 rounded-lg border border-slate-200 text-xs"
+                  />
+                </div>
               </div>
 
               {/* SECTION 5: Service Image */}
@@ -1093,13 +1219,27 @@ export default function AdminDocumentationPage() {
                     </label>
                     <select
                       value={editFormData.status}
+                      disabled={editFormData.isComingSoon}
                       onChange={(e) => setEditFormData({ ...editFormData, status: e.target.value })}
-                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 text-xs font-bold text-[#082B61] focus:outline-none focus:border-[#2563EB] cursor-pointer"
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 text-xs font-bold text-[#082B61] focus:outline-none focus:border-[#2563EB] cursor-pointer disabled:opacity-50"
                     >
                       <option value="ACTIVE">ACTIVE (Published to Customer Portal)</option>
                       <option value="INACTIVE">INACTIVE (Hidden from Customers)</option>
                     </select>
-                    <span className="text-[10px] text-slate-400 mt-0.5 block">Inactive services will not be visible to clients</span>
+                    <label className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(editFormData.isComingSoon)}
+                        onChange={(e) =>
+                          setEditFormData({
+                            ...editFormData,
+                            isComingSoon: e.target.checked,
+                            status: e.target.checked ? 'INACTIVE' : editFormData.status
+                          })
+                        }
+                      />
+                      <span>Mark as Coming Soon (blocks ordering cleanly)</span>
+                    </label>
                   </div>
 
                   <div>
@@ -1325,17 +1465,21 @@ export default function AdminDocumentationPage() {
                 </div>
               </div>
 
-              {/* SECTION 4: Required Documents & Formats */}
+              {/* SECTION 4: Dynamic Fields & Document Builder */}
               <div className="space-y-3">
                 <div className="border-b border-slate-100 pb-1">
-                  <h4 className="text-xs font-bold text-[#082B61] uppercase tracking-wider">4. Required Documents & Formats</h4>
-                  <p className="text-[11px] text-slate-400">Configure applicant upload requirements, mandatory flags, and accepted file extensions.</p>
+                  <h4 className="text-xs font-bold text-[#082B61] uppercase tracking-wider">4. Dynamic Fields & Document Builder</h4>
+                  <p className="text-[11px] text-slate-400">Configure structured form inputs, conditional rules, and accepted file uploads.</p>
                 </div>
 
                 <RequirementsBuilder
                   requirements={addFormData.requirements}
+                  sections={addFormData.sections}
+                  onSectionsChange={(secs) => setAddFormData((prev) => ({ ...prev, sections: secs }))}
                   onChange={(reqs) => setAddFormData((prev) => ({ ...prev, requirements: reqs }))}
                   allowFieldTypes={true}
+                  enableDynamicBuilder={true}
+                  serviceTitle={addFormData.title || 'New Documentation Service'}
                 />
               </div>
 
@@ -1504,19 +1648,68 @@ export default function AdminDocumentationPage() {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
               <div><span className="text-[10px] text-slate-400 block">Applicant</span><strong>{selectedOrder.applicant?.name}</strong></div>
               <div><span className="text-[10px] text-slate-400 block">Phone / Email</span><strong>{selectedOrder.applicant?.phone} {selectedOrder.applicant?.email ? `• ${selectedOrder.applicant.email}` : ''}</strong></div>
-              <div><span className="text-[10px] text-slate-400 block">Payment Status</span><strong>{selectedOrder.paymentStatus || 'LEGACY'}</strong></div>
+              <div>
+                <span className="text-[10px] text-slate-400 block">Payment / Config Snapshot</span>
+                <strong>{selectedOrder.paymentStatus || 'LEGACY'} • v{selectedOrder.configVersionSnapshot || 1}</strong>
+              </div>
             </div>
 
-            {selectedOrder.details && Object.keys(selectedOrder.details).length > 0 && (
-              <div className="p-3 rounded-xl border border-slate-200 space-y-1.5">
-                <h4 className="font-bold text-[#082B61]">Questionnaire Responses</h4>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {Object.entries(selectedOrder.details).map(([k, v]) => (
-                    <div key={k} className="text-[11px]"><span className="text-slate-400">{k}:</span> <strong className="text-slate-700">{Array.isArray(v) ? v.join(', ') : String(v || '—')}</strong></div>
-                  ))}
-                </div>
+            {selectedOrder.legalConsent?.accepted && (
+              <div className="px-3 py-2 rounded-xl bg-emerald-50/70 border border-emerald-200 text-[11px] text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Legal Consent Recorded: Terms ({selectedOrder.legalConsent.termsVersion}), Privacy ({selectedOrder.legalConsent.privacyVersion}), Refund ({selectedOrder.legalConsent.refundVersion})
+                </span>
+                <span className="font-mono text-[10px]">
+                  {selectedOrder.legalConsent.acceptedAt ? new Date(selectedOrder.legalConsent.acceptedAt).toLocaleString() : ''}
+                </span>
               </div>
             )}
+
+            {(() => {
+              const staffDetails = selectedOrder.detailsForStaff || selectedOrder.details || {};
+              const snapshotMap = new Map(
+                (Array.isArray(selectedOrder.requirementsSnapshot) ? selectedOrder.requirementsSnapshot : []).map((s) => [
+                  s.fieldId || s._id || s.title,
+                  s.title || s.fieldId
+                ])
+              );
+              const entries = Object.entries(staffDetails);
+              if (entries.length === 0) return null;
+
+              const renderStaffValue = (val) => {
+                if (val === undefined || val === null || val === '') return '—';
+                if (Array.isArray(val)) return val.join(', ') || '—';
+                if (typeof val === 'object') {
+                  if (val.startDate || val.endDate) return `${val.startDate || '—'} to ${val.endDate || '—'}`;
+                  return Object.entries(val)
+                    .filter(([, subV]) => subV !== undefined && subV !== null && String(subV).trim() !== '')
+                    .map(([subK, subV]) => `${subK.replace(/_/g, ' ')}: ${subV}`)
+                    .join(' | ') || '—';
+                }
+                return String(val);
+              };
+
+              return (
+                <div className="p-3 rounded-xl border border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h4 className="font-bold text-[#082B61]">Submitted Details (Frozen Snapshot)</h4>
+                    {selectedOrder.detailsForStaff && (
+                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
+                        Decrypted for Staff Review
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {entries.map(([k, v]) => (
+                      <div key={k} className="text-[11px] bg-slate-50/70 p-2 rounded-lg border border-slate-100">
+                        <span className="text-slate-500 block font-semibold">{snapshotMap.get(k) || k.replace(/_/g, ' ')}</span>
+                        <strong className="text-[#082B61] break-words">{renderStaffValue(v)}</strong>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="p-3 rounded-xl border border-slate-200 space-y-2">
               <h4 className="font-bold text-[#082B61]">Documents & Deliverables ({orderDocs.length})</h4>

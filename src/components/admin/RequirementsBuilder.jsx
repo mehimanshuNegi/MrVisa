@@ -1,157 +1,167 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   FileText,
   Plus,
   Edit2,
   Trash2,
+  Copy,
   ChevronUp,
   ChevronDown,
-  Check,
   X,
-  FileCheck2,
-  Info,
-  Type,
-  AlignLeft,
-  Calendar,
-  Hash,
-  List,
-  CheckSquare,
-  Upload,
   Eye,
+  EyeOff,
   Sliders,
-  ExternalLink
+  ExternalLink,
+  AlertCircle,
+  Shield,
+  Layers
 } from 'lucide-react';
+import {
+  CONDITION_OPERATORS,
+  normalizeDocumentationField,
+  slugifyFieldId,
+  validateDocumentationConfig
+} from '../../utils/documentationEngine';
+import CustomerFormPreviewModal from './CustomerFormPreviewModal';
 
-const COMMON_FORMATS = ['PDF', 'JPG', 'JPEG', 'PNG', 'WEBP', 'DOC', 'DOCX'];
+const COMMON_FORMATS = ['PDF', 'JPG', 'JPEG', 'PNG', 'WEBP'];
 
 const FIELD_TYPES = [
-  { value: 'file', label: 'File Upload', icon: Upload, desc: 'Applicant uploads a file (PDF, image, document)' },
-  { value: 'text', label: 'Short Text', icon: Type, desc: 'Single-line input (names, numbers, short answers)' },
-  { value: 'textarea', label: 'Long Text', icon: AlignLeft, desc: 'Multi-line text area (descriptions, itineraries, details)' },
-  { value: 'date', label: 'Date', icon: Calendar, desc: 'Date picker input' },
-  { value: 'number', label: 'Number', icon: Hash, desc: 'Numeric quantity or count' },
-  { value: 'select', label: 'Dropdown Select', icon: List, desc: 'Single-choice dropdown menu' },
-  { value: 'multi-select', label: 'Multi-Select', icon: List, desc: 'Multiple selectable options' },
-  { value: 'checkbox', label: 'Checkbox', icon: CheckSquare, desc: 'Yes/No affirmation checkbox' }
+  { value: 'file', label: 'File Upload' },
+  { value: 'text', label: 'Short Text' },
+  { value: 'email', label: 'Email' },
+  { value: 'phone', label: 'Phone Number' },
+  { value: 'number', label: 'Number' },
+  { value: 'select', label: 'Dropdown Select' },
+  { value: 'searchable-select', label: 'Searchable Dropdown' },
+  { value: 'multi-select', label: 'Multi-Select' },
+  { value: 'date', label: 'Date Picker' },
+  { value: 'date-range', label: 'Date Range' },
+  { value: 'yes-no', label: 'Yes / No' },
+  { value: 'radio', label: 'Radio Buttons' },
+  { value: 'textarea', label: 'Textarea' },
+  { value: 'repeatable-text', label: 'Repeatable Text List' },
+  { value: 'group', label: 'Structured Field Group' },
+  { value: 'text-or-file', label: 'Text or File Upload' },
+  { value: 'checkbox', label: 'Checkbox' }
 ];
 
-/**
- * Normalizes any format/string or object into a standard requirement structure
- */
+const OPERATOR_LABELS = {
+  equals: 'Equals',
+  not_equals: 'Does Not Equal',
+  in: 'Matches Any (comma-separated)',
+  not_in: 'Excludes Any',
+  includes: 'Includes',
+  not_includes: 'Does Not Include',
+  is_true: 'Is Checked / Yes',
+  is_false: 'Is Unchecked / No',
+  not_empty: 'Is Filled',
+  is_empty: 'Is Empty'
+};
+
 export function normalizeRequirement(item) {
   if (!item) return null;
-  if (typeof item === 'string') {
-    const clean = item.trim();
-    if (!clean) return null;
-    return {
-      title: clean,
-      name: clean,
-      category: 'Basic Information',
-      required: true,
-      isRequired: true,
-      inputType: 'file',
-      placeholder: '',
-      options: [],
-      acceptedFormats: ['PDF', 'JPG', 'PNG'],
-      maxSizeMb: 25,
-      description: '',
-      condition: '',
-      conditionField: '',
-      conditionValue: '',
-      displayOrder: 0,
-      isActive: true
-    };
-  }
-
-  const title = (item.title || item.name || '').trim();
-  if (!title) return null;
-
-  const accepted = Array.isArray(item.acceptedFormats) && item.acceptedFormats.length > 0
-    ? item.acceptedFormats.map((f) => String(f).trim().toUpperCase()).filter(Boolean)
-    : ['PDF', 'JPG', 'PNG'];
-
-  const isReq = item.required !== false && item.isRequired !== false;
-  const inputType = item.inputType || 'file';
-
-  return {
-    _id: item._id || item.id,
-    title,
-    name: title,
-    category: item.category || 'Basic Information',
-    required: isReq,
-    isRequired: isReq,
-    inputType,
-    placeholder: item.placeholder || '',
-    options: Array.isArray(item.options) ? item.options : [],
-    acceptedFormats: accepted,
-    maxSizeMb: Number(item.maxSizeMb) || 25,
-    description: (item.description || item.subtitle || '').trim(),
-    condition: item.condition || '',
-    conditionField: item.conditionField || '',
-    conditionValue: item.conditionValue || '',
-    displayOrder: Number(item.displayOrder) || 0,
-    isActive: item.isActive !== false
-  };
+  if (typeof item === 'string' && !item.trim()) return null;
+  if (typeof item === 'object' && !(item.title || item.name || '').trim()) return null;
+  return normalizeDocumentationField(item);
 }
 
-/**
- * Interactive Admin Document & Field Requirements Builder
- * Supports adding, editing, deleting, reordering, toggling Required/Optional,
- * field types, dropdown options, conditional logic, and customer form preview.
- */
 export default function RequirementsBuilder({
   requirements = [],
+  sections = [],
+  onSectionsChange = null,
   onChange,
   allowFieldTypes = true,
+  enableDynamicBuilder = false,
+  serviceTitle = 'Documentation Service',
   previewSlug = '',
-  helperText = 'Configure the required fields and document uploads for this service.'
+  helperText = 'Configure fields, conditional rules, and document uploads for this service.'
 }) {
   const [modalOpen, setModalOpen] = useState(false);
-  const [editingIndex, setEditingIndex] = useState(null); // null means adding new
+  const [editingIndex, setEditingIndex] = useState(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [sectionInput, setSectionInput] = useState('');
 
-  // Form state for Modal
+  // Modal Form State
+  const [fieldId, setFieldId] = useState('');
+  const [fieldIdManual, setFieldIdManual] = useState(false);
   const [title, setTitle] = useState('');
-  const [category, setCategory] = useState('Basic Information');
+  const [section, setSection] = useState('Application Details');
   const [inputType, setInputType] = useState('file');
   const [placeholder, setPlaceholder] = useState('');
-  const [description, setDescription] = useState('');
+  const [helpText, setHelpText] = useState('');
   const [isRequired, setIsRequired] = useState(true);
+  const [isActive, setIsActive] = useState(true);
+  const [isSensitive, setIsSensitive] = useState(false);
+  const [optionsSource, setOptionsSource] = useState('');
   const [selectedFormats, setSelectedFormats] = useState(['PDF', 'JPG', 'PNG']);
   const [maxSizeMb, setMaxSizeMb] = useState(25);
   const [customFormatInput, setCustomFormatInput] = useState('');
+  const [minValue, setMinValue] = useState('');
+  const [maxValue, setMaxValue] = useState('');
 
-  // Dropdown options state
+  // Choice options
   const [optionsList, setOptionsList] = useState([]);
   const [newOptionInput, setNewOptionInput] = useState('');
 
-  // Conditional visibility state
-  const [hasCondition, setHasCondition] = useState(false);
-  const [conditionNote, setConditionNote] = useState('');
-  const [conditionField, setConditionField] = useState('');
-  const [conditionValue, setConditionValue] = useState('');
+  // Structured Group subFields
+  const [subFields, setSubFields] = useState([]);
 
-  // Safe normalized list
-  const items = Array.isArray(requirements)
-    ? requirements.map(normalizeRequirement).filter(Boolean)
-    : [];
+  // Declarative Rules
+  const [visibilityLogic, setVisibilityLogic] = useState('AND');
+  const [visibilityRules, setVisibilityRules] = useState([]);
+  const [requiredLogic, setRequiredLogic] = useState('AND');
+  const [requiredRules, setRequiredRules] = useState([]);
+  const [modalError, setModalError] = useState('');
+
+  const items = useMemo(
+    () => (Array.isArray(requirements) ? requirements.map((r, i) => normalizeDocumentationField(r, i)).filter(Boolean) : []),
+    [requirements]
+  );
+
+  const configValidation = useMemo(
+    () => (enableDynamicBuilder ? validateDocumentationConfig({ requirements: items, sections }) : { isValid: true, errors: [] }),
+    [enableDynamicBuilder, items, sections]
+  );
+
+  const availableSectionNames = useMemo(() => {
+    const names = new Set(['Application Details', 'Supporting Documents']);
+    for (const s of Array.isArray(sections) ? sections : []) {
+      if (s?.name) names.add(s.name);
+    }
+    for (const f of items) {
+      if (f.section) names.add(f.section);
+      else if (f.category) names.add(f.category);
+    }
+    return Array.from(names);
+  }, [sections, items]);
 
   const openAddModal = () => {
     setEditingIndex(null);
+    setFieldId('');
+    setFieldIdManual(false);
     setTitle('');
-    setCategory('Basic Information');
-    setInputType('file');
+    setSection(enableDynamicBuilder ? (availableSectionNames[0] || 'Application Details') : 'Basic Information');
+    setInputType(allowFieldTypes ? 'text' : 'file');
     setPlaceholder('');
-    setDescription('');
+    setHelpText('');
     setIsRequired(true);
+    setIsActive(true);
+    setIsSensitive(false);
+    setOptionsSource('');
     setSelectedFormats(['PDF', 'JPG', 'PNG']);
     setMaxSizeMb(25);
     setCustomFormatInput('');
+    setMinValue('');
+    setMaxValue('');
     setOptionsList([]);
     setNewOptionInput('');
-    setHasCondition(false);
-    setConditionNote('');
-    setConditionField('');
-    setConditionValue('');
+    setSubFields([]);
+    setVisibilityLogic('AND');
+    setVisibilityRules([]);
+    setRequiredLogic('AND');
+    setRequiredRules([]);
+    setModalError('');
     setModalOpen(true);
   };
 
@@ -159,327 +169,401 @@ export default function RequirementsBuilder({
     const item = items[index];
     if (!item) return;
     setEditingIndex(index);
+    setFieldId(item.fieldId || '');
+    setFieldIdManual(true);
     setTitle(item.title || '');
-    setCategory(item.category || 'Basic Information');
+    setSection(item.section || item.category || 'Application Details');
     setInputType(item.inputType || 'file');
     setPlaceholder(item.placeholder || '');
-    setDescription(item.description || '');
+    setHelpText(item.helpText || item.description || '');
     setIsRequired(item.required !== false && item.isRequired !== false);
+    setIsActive(item.isActive !== false);
+    setIsSensitive(Boolean(item.isSensitive));
+    setOptionsSource(item.optionsSource || '');
     setSelectedFormats(item.acceptedFormats?.length ? [...item.acceptedFormats] : ['PDF', 'JPG', 'PNG']);
     setMaxSizeMb(item.maxSizeMb || 25);
     setCustomFormatInput('');
+    setMinValue(item.minValue !== undefined ? String(item.minValue) : '');
+    setMaxValue(item.maxValue !== undefined ? String(item.maxValue) : '');
     setOptionsList(Array.isArray(item.options) ? [...item.options] : []);
     setNewOptionInput('');
-    const hasCond = Boolean(item.condition || item.conditionField || item.conditionValue);
-    setHasCondition(hasCond);
-    setConditionNote(item.condition || '');
-    setConditionField(item.conditionField || '');
-    setConditionValue(item.conditionValue || '');
+    setSubFields(Array.isArray(item.subFields) ? item.subFields.map((s) => ({ ...s })) : []);
+
+    const vis = item.visibilityRules?.rules?.length
+      ? item.visibilityRules
+      : item.conditionField && item.conditionValue
+        ? { logic: 'AND', rules: [{ fieldId: item.conditionField, operator: 'in', value: item.conditionValue }] }
+        : { logic: 'AND', rules: [] };
+    setVisibilityLogic(vis.logic || 'AND');
+    setVisibilityRules(vis.rules.map((r) => ({ ...r, value: Array.isArray(r.value) ? r.value.join(', ') : (r.value || '') })));
+
+    const reqR = item.requiredRules?.rules?.length ? item.requiredRules : { logic: 'AND', rules: [] };
+    setRequiredLogic(reqR.logic || 'AND');
+    setRequiredRules(reqR.rules.map((r) => ({ ...r, value: Array.isArray(r.value) ? r.value.join(', ') : (r.value || '') })));
+    setModalError('');
     setModalOpen(true);
   };
 
-  const closeModal = () => {
+  const handleDuplicate = (index) => {
+    const src = items[index];
+    if (!src) return;
+    const usedIds = new Set(items.map((x) => x.fieldId.toLowerCase()));
+    let copyId = `${src.fieldId}_copy`;
+    let n = 2;
+    while (usedIds.has(copyId.toLowerCase())) {
+      copyId = `${src.fieldId}_copy_${n++}`;
+    }
+    const duplicated = {
+      ...src,
+      _id: undefined,
+      id: undefined,
+      fieldId: copyId,
+      title: `${src.title} (Copy)`,
+      name: `${src.title} (Copy)`,
+      displayOrder: items.length + 1
+    };
+    const next = [...items];
+    next.splice(index + 1, 0, duplicated);
+    onChange(next.map((r, i) => ({ ...r, displayOrder: i + 1 })));
+  };
+
+  const handleToggleActive = (index) => {
+    const next = [...items];
+    const cur = next[index];
+    if (!cur) return;
+    next[index] = { ...cur, isActive: cur.isActive === false };
+    onChange(next);
+  };
+
+  const handleToggleRequired = (index) => {
+    const next = [...items];
+    const cur = next[index];
+    if (!cur) return;
+    const nextReq = !(cur.required !== false && cur.isRequired !== false);
+    next[index] = { ...cur, required: nextReq, isRequired: nextReq };
+    onChange(next);
+  };
+
+  const handleMove = (index, dir) => {
+    const target = index + dir;
+    if (target < 0 || target >= items.length) return;
+    const next = [...items];
+    [next[index], next[target]] = [next[target], next[index]];
+    onChange(next.map((r, i) => ({ ...r, displayOrder: i + 1 })));
+  };
+
+  const handleDelete = (index) => {
+    const next = items.filter((_, i) => i !== index).map((r, i) => ({ ...r, displayOrder: i + 1 }));
+    onChange(next);
+  };
+
+  const handleAddSection = () => {
+    const name = sectionInput.trim();
+    if (!name || !onSectionsChange) return;
+    if ((sections || []).some((s) => s.name?.toLowerCase() === name.toLowerCase())) {
+      setSectionInput('');
+      return;
+    }
+    onSectionsChange([
+      ...(sections || []),
+      { id: slugifyFieldId(name), name, description: '', order: (sections || []).length + 1 }
+    ]);
+    setSectionInput('');
+  };
+
+  const handleSaveFieldModal = (e) => {
+    e?.preventDefault();
+    setModalError('');
+    const cleanTitle = title.trim();
+    if (!cleanTitle) {
+      setModalError('Field label is required.');
+      return;
+    }
+    const cleanId = slugifyFieldId(fieldId || cleanTitle);
+    if (!cleanId) {
+      setModalError('Valid unique field identifier is required.');
+      return;
+    }
+
+    const effectiveType = allowFieldTypes ? inputType : 'file';
+    const nextObj = normalizeDocumentationField({
+      ...(editingIndex !== null && items[editingIndex]?._id ? { _id: items[editingIndex]._id } : {}),
+      fieldId: cleanId,
+      title: cleanTitle,
+      section: section.trim() || (effectiveType === 'file' ? 'Supporting Documents' : 'Application Details'),
+      category: section.trim() || (effectiveType === 'file' ? 'Supporting Documents' : 'Application Details'),
+      inputType: effectiveType,
+      placeholder: placeholder.trim(),
+      helpText: helpText.trim(),
+      description: helpText.trim(),
+      required: isRequired,
+      isRequired,
+      isActive,
+      isSensitive,
+      optionsSource: effectiveType === 'searchable-select' ? optionsSource : '',
+      options: ['select', 'searchable-select', 'multi-select', 'radio', 'text-or-file'].includes(effectiveType)
+        ? optionsList
+        : [],
+      acceptedFormats: ['file', 'text-or-file'].includes(effectiveType)
+        ? (selectedFormats.length > 0 ? selectedFormats : ['PDF', 'JPG', 'PNG'])
+        : [],
+      maxSizeMb: ['file', 'text-or-file'].includes(effectiveType) ? Number(maxSizeMb) || 25 : 25,
+      minValue: effectiveType === 'number' && minValue !== '' ? Number(minValue) : undefined,
+      maxValue: effectiveType === 'number' && maxValue !== '' ? Number(maxValue) : undefined,
+      subFields:
+        effectiveType === 'group'
+          ? subFields.filter((s) => s.title?.trim()).map((s) => ({
+              ...s,
+              fieldId: slugifyFieldId(s.fieldId || s.title)
+            }))
+          : [],
+      visibilityRules: {
+        logic: visibilityLogic,
+        rules: visibilityRules.filter((r) => r.fieldId).map((r) => ({ ...r }))
+      },
+      requiredRules: {
+        logic: requiredLogic,
+        rules: requiredRules.filter((r) => r.fieldId).map((r) => ({ ...r }))
+      },
+      displayOrder: editingIndex !== null ? editingIndex + 1 : items.length + 1
+    });
+
+    const candidateList = [...items];
+    if (editingIndex !== null) candidateList[editingIndex] = nextObj;
+    else candidateList.push(nextObj);
+
+    const check = validateDocumentationConfig({ requirements: candidateList, sections });
+    if (!check.isValid) {
+      setModalError(check.errors[0]);
+      return;
+    }
+
+    onChange(candidateList);
     setModalOpen(false);
     setEditingIndex(null);
   };
 
-  const toggleFormat = (format) => {
-    const upper = format.trim().toUpperCase();
-    if (selectedFormats.includes(upper)) {
-      if (selectedFormats.length === 1) return; // Keep at least one format
-      setSelectedFormats(selectedFormats.filter((f) => f !== upper));
-    } else {
-      setSelectedFormats([...selectedFormats, upper]);
-    }
-  };
-
-  const handleAddCustomFormat = (e) => {
-    e?.preventDefault();
-    const clean = customFormatInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (clean && !selectedFormats.includes(clean)) {
-      setSelectedFormats([...selectedFormats, clean]);
-      setCustomFormatInput('');
-    }
-  };
-
-  const handleAddOption = (e) => {
-    e?.preventDefault();
-    const clean = newOptionInput.trim();
-    if (clean && !optionsList.includes(clean)) {
-      setOptionsList([...optionsList, clean]);
-      setNewOptionInput('');
-    }
-  };
-
-  const handleRemoveOption = (idx) => {
-    setOptionsList(optionsList.filter((_, i) => i !== idx));
-  };
-
-  // Direct quick toggle for Required / Optional on list item
-  const handleToggleRequired = (index, e) => {
-    e?.stopPropagation();
-    const updated = [...items];
-    const target = updated[index];
-    if (target) {
-      const nextRequired = !(target.required !== false && target.isRequired !== false);
-      updated[index] = {
-        ...target,
-        required: nextRequired,
-        isRequired: nextRequired
-      };
-      onChange(updated);
-    }
-  };
-
-  const handleSaveModal = (e) => {
-    e?.preventDefault();
-    const cleanTitle = title.trim();
-    if (!cleanTitle) return;
-
-    const existingId = editingIndex !== null && items[editingIndex]?._id;
-
-    const newItem = {
-      ...(existingId ? { _id: existingId } : {}),
-      title: cleanTitle,
-      name: cleanTitle,
-      category: category.trim() || 'Basic Information',
-      inputType: allowFieldTypes ? inputType : 'file',
-      placeholder: placeholder.trim(),
-      description: description.trim(),
-      required: isRequired,
-      isRequired,
-      acceptedFormats: inputType === 'file' ? (selectedFormats.length > 0 ? selectedFormats : ['PDF', 'JPG', 'PNG']) : [],
-      maxSizeMb: inputType === 'file' ? Number(maxSizeMb) || 25 : 25,
-      options: ['select', 'multi-select'].includes(inputType) ? optionsList : [],
-      condition: hasCondition ? conditionNote.trim() : '',
-      conditionField: hasCondition ? conditionField.trim() : '',
-      conditionValue: hasCondition ? conditionValue.trim() : '',
-      displayOrder: editingIndex !== null ? items[editingIndex]?.displayOrder || (editingIndex + 1) : items.length + 1,
-      isActive: true
-    };
-
-    let updated;
-    if (editingIndex !== null && editingIndex >= 0 && editingIndex < items.length) {
-      updated = [...items];
-      updated[editingIndex] = newItem;
-    } else {
-      updated = [...items, newItem];
-    }
-
-    onChange(updated);
-    closeModal();
-  };
-
-  const handleRemove = (index) => {
-    const updated = items.filter((_, i) => i !== index);
-    onChange(updated);
-  };
-
-  const handleMoveUp = (index) => {
-    if (index <= 0) return;
-    const updated = [...items];
-    const [moved] = updated.splice(index, 1);
-    updated.splice(index - 1, 0, moved);
-    onChange(updated);
-  };
-
-  const handleMoveDown = (index) => {
-    if (index >= items.length - 1) return;
-    const updated = [...items];
-    const [moved] = updated.splice(index, 1);
-    updated.splice(index + 1, 0, moved);
-    onChange(updated);
-  };
-
-  const getTypeIcon = (type) => {
-    const found = FIELD_TYPES.find((f) => f.value === type);
-    const IconComp = found?.icon || FileText;
-    return <IconComp className="w-3.5 h-3.5" />;
-  };
-
-  const getTypeLabel = (type) => {
-    const found = FIELD_TYPES.find((f) => f.value === type);
-    return found?.label || 'File Upload';
-  };
+  const otherFields = items.filter((_, i) => i !== editingIndex);
 
   return (
     <div className="space-y-3">
-      {/* Top Header Row with Add & Preview */}
-      <div className="flex items-center justify-between gap-2 flex-wrap">
+      {/* Header Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl p-3">
         <div>
-          <label className="block text-xs font-bold text-[#082B61] dark:text-slate-200">
-            Service Requirements & Form Fields ({items.length})
-          </label>
-          {helperText && <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{helperText}</p>}
+          <p className="text-xs font-bold text-[#082B61]">
+            Configured Fields & Documents ({items.length})
+          </p>
+          <p className="text-[11px] text-slate-500">{helperText}</p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {enableDynamicBuilder && (
+            <button
+              type="button"
+              onClick={() => setPreviewOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-[#2563EB] text-[#082B61] text-xs font-bold cursor-pointer"
+            >
+              <Eye size={13} />
+              <span>Preview Form</span>
+            </button>
+          )}
           {previewSlug && (
             <a
               href={`/documentation/${previewSlug}/apply`}
               target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-[#2563EB] border border-blue-200 text-xs font-semibold transition"
-              title="Preview the live dynamic customer form in a new tab"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-600 hover:text-[#2563EB]"
             >
-              <Eye className="w-3.5 h-3.5" />
-              <span>Preview Customer Form</span>
-              <ExternalLink className="w-3 h-3 opacity-60" />
+              <ExternalLink size={12} />
+              <span>Live Page</span>
             </a>
           )}
-
           <button
             type="button"
             onClick={openAddModal}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold transition shadow-xs cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add Requirement</span>
+            <Plus size={13} />
+            <span>Add Field</span>
           </button>
         </div>
       </div>
 
-      {/* Requirements List */}
+      {/* Section Manager */}
+      {enableDynamicBuilder && onSectionsChange && (
+        <div className="p-3 rounded-xl border border-slate-200 bg-white space-y-2">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#082B61]">
+            <Layers size={13} className="text-[#2563EB]" />
+            <span>Sections / Groups ({(sections || []).length})</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(sections || []).map((s, idx) => (
+              <span
+                key={s.id || s.name || idx}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 text-[11px] font-semibold text-[#082B61]"
+              >
+                {s.name}
+                <button
+                  type="button"
+                  onClick={() => onSectionsChange(sections.filter((_, i) => i !== idx))}
+                  className="text-slate-400 hover:text-red-600 cursor-pointer"
+                  title="Remove section label"
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={sectionInput}
+                onChange={(e) => setSectionInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddSection();
+                  }
+                }}
+                placeholder="New section name..."
+                className="h-7 px-2.5 rounded-lg border border-slate-200 text-xs outline-none focus:border-[#2563EB]"
+              />
+              <button
+                type="button"
+                onClick={handleAddSection}
+                className="h-7 px-2.5 rounded-lg bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
+              >
+                Add Section
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Config Validation Warnings */}
+      {!configValidation.isValid && (
+        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 space-y-1">
+          <div className="flex items-center gap-1.5 font-bold">
+            <AlertCircle size={14} />
+            <span>Configuration Validation Error(s)</span>
+          </div>
+          {configValidation.errors.map((err, i) => (
+            <p key={i} className="pl-5">• {err}</p>
+          ))}
+        </div>
+      )}
+
+      {/* Fields List */}
       {items.length === 0 ? (
-        <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-slate-900/40 border border-dashed border-slate-200 dark:border-slate-800 text-slate-400 text-xs">
-          <FileText className="w-8 h-8 mx-auto mb-2 text-slate-400 opacity-60" />
-          <p className="font-semibold text-slate-600 dark:text-slate-300">No requirements or fields configured yet.</p>
-          <p className="text-[11px] text-slate-400 mt-0.5">Click the button below to add your first document or questionnaire field.</p>
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#2563EB] text-white hover:bg-blue-700 font-bold text-xs transition cursor-pointer"
-          >
-            <Plus className="w-3 h-3" />
-            <span>Add Requirement</span>
-          </button>
+        <div className="p-6 text-center rounded-xl border border-dashed border-slate-300 bg-white text-xs text-slate-500">
+          No fields or document uploads configured yet. Click <strong>Add Field</strong> to begin.
         </div>
       ) : (
-        <div className="space-y-2">
-          {items.map((req, idx) => {
-            const isReq = req.required !== false && req.isRequired !== false;
+        <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl bg-white overflow-hidden">
+          {items.map((item, idx) => {
+            const hasRule = Boolean(
+              item.visibilityRules?.rules?.length ||
+              item.requiredRules?.rules?.length ||
+              item.conditionField
+            );
+            const inactive = item.isActive === false;
             return (
               <div
-                key={req._id || idx}
-                className="flex items-center justify-between p-3.5 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200/90 dark:border-slate-800 hover:border-blue-300 dark:hover:border-slate-700 transition shadow-2xs group"
+                key={`${item.fieldId}-${idx}`}
+                className={`p-3 flex items-center justify-between gap-3 text-xs ${
+                  inactive ? 'bg-slate-50 opacity-65' : 'hover:bg-slate-50/70'
+                }`}
               >
-                {/* Left Details */}
-                <div className="flex items-center gap-3 min-w-0 pr-2">
-                  <div className="flex flex-col gap-0.5 shrink-0 text-slate-400">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-bold text-[#082B61] truncate">{item.title}</span>
+                    <code className="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded">
+                      {item.fieldId}
+                    </code>
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-50 text-[#2563EB]">
+                      {item.inputType}
+                    </span>
                     <button
                       type="button"
-                      onClick={() => handleMoveUp(idx)}
-                      disabled={idx === 0}
-                      className="p-0.5 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-20 transition cursor-pointer"
-                      title="Move up"
+                      onClick={() => handleToggleRequired(idx)}
+                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded cursor-pointer ${
+                        item.required ? 'bg-rose-50 text-rose-700' : 'bg-slate-100 text-slate-500'
+                      }`}
                     >
-                      <ChevronUp className="w-3.5 h-3.5" />
+                      {item.required ? 'Required' : 'Optional'}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleMoveDown(idx)}
-                      disabled={idx === items.length - 1}
-                      className="p-0.5 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-20 transition cursor-pointer"
-                      title="Move down"
-                    >
-                      <ChevronDown className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-xs font-bold text-[#082B61] dark:text-slate-100 truncate">
-                        {req.title}
+                    {hasRule && (
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 inline-flex items-center gap-0.5">
+                        <Sliders size={10} /> Conditional
                       </span>
-
-                      {/* Field Type Badge */}
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                        {getTypeIcon(req.inputType)}
-                        <span>{getTypeLabel(req.inputType)}</span>
+                    )}
+                    {item.isSensitive && (
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 inline-flex items-center gap-0.5">
+                        <Shield size={10} /> Sensitive
                       </span>
-
-                      {/* Clickable Quick Toggle Required / Optional Badge */}
-                      <button
-                        type="button"
-                        onClick={(e) => handleToggleRequired(idx, e)}
-                        className={`text-[10px] px-2 py-0.5 rounded-full font-bold transition cursor-pointer ${
-                          isReq
-                            ? 'bg-rose-50 text-rose-600 border border-rose-200 hover:bg-rose-100'
-                            : 'bg-slate-100 text-slate-500 border border-slate-200 hover:bg-slate-200'
-                        }`}
-                        title="Click to toggle Required / Optional"
-                      >
-                        {isReq ? 'Required *' : 'Optional'}
-                      </button>
-
-                      {/* Category Badge */}
-                      {req.category && req.category !== 'Basic Information' && (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-blue-50 text-blue-600 border border-blue-100">
-                          {req.category}
-                        </span>
-                      )}
-
-                      {/* Conditional Badge */}
-                      {(req.condition || req.conditionField) && (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-amber-50 text-amber-700 border border-amber-200/60 flex items-center gap-1">
-                          <Sliders className="w-2.5 h-2.5" />
-                          <span>Conditional</span>
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500 flex-wrap">
-                      {req.inputType === 'file' ? (
-                        <>
-                          <span className="text-slate-400">Formats:</span>
-                          <span className="font-mono text-[10px] text-slate-600 dark:text-slate-400">
-                            {req.acceptedFormats?.join(', ') || 'PDF, JPG, PNG'} (Max {req.maxSizeMb || 25}MB)
-                          </span>
-                        </>
-                      ) : ['select', 'multi-select'].includes(req.inputType) ? (
-                        <>
-                          <span className="text-slate-400">Choices:</span>
-                          <span className="text-[11px] text-slate-600 dark:text-slate-400 truncate max-w-[280px]">
-                            {req.options?.join(', ') || 'None defined'}
-                          </span>
-                        </>
-                      ) : req.placeholder ? (
-                        <>
-                          <span className="text-slate-400">Placeholder:</span>
-                          <span className="italic text-slate-500 truncate max-w-[240px]">
-                            "{req.placeholder}"
-                          </span>
-                        </>
-                      ) : null}
-
-                      {req.description && (
-                        <span className="text-slate-400 truncate max-w-[240px]">
-                          • {req.description}
-                        </span>
-                      )}
-                    </div>
+                    )}
+                    {inactive && (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 text-slate-700">
+                        Inactive
+                      </span>
+                    )}
                   </div>
+                  <p className="text-[11px] text-slate-400 truncate">
+                    Section: {item.section || item.category}
+                  </p>
                 </div>
 
-                {/* Right Actions */}
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
-                    onClick={() => openEditModal(idx)}
-                    className="p-1.5 rounded-lg text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-slate-800 transition text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    title="Edit requirement"
+                    disabled={idx === 0}
+                    onClick={() => handleMove(idx, -1)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-[#082B61] disabled:opacity-30 cursor-pointer"
+                    title="Move Up"
                   >
-                    <Edit2 className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Edit</span>
+                    <ChevronUp size={14} />
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleRemove(idx)}
-                    className="p-1.5 rounded-lg text-rose-500 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    title="Remove requirement"
+                    disabled={idx === items.length - 1}
+                    onClick={() => handleMove(idx, 1)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-[#082B61] disabled:opacity-30 cursor-pointer"
+                    title="Move Down"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Remove</span>
+                    <ChevronDown size={14} />
+                  </button>
+                  {enableDynamicBuilder && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleActive(idx)}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-[#082B61] cursor-pointer"
+                      title={inactive ? 'Activate field' : 'Deactivate field (preserves history)'}
+                    >
+                      {inactive ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleDuplicate(idx)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-[#2563EB] cursor-pointer"
+                    title="Duplicate Field"
+                  >
+                    <Copy size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openEditModal(idx)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-[#2563EB] cursor-pointer"
+                    title="Edit Field"
+                  >
+                    <Edit2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDelete(idx)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 cursor-pointer"
+                    title="Remove Field"
+                  >
+                    <Trash2 size={13} />
                   </button>
                 </div>
               </div>
@@ -488,348 +572,515 @@ export default function RequirementsBuilder({
         </div>
       )}
 
-      {/* Add / Edit Requirement Modal */}
+      {/* Field Add/Edit Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto flex flex-col text-slate-800 dark:text-slate-100">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 sticky top-0 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm z-10">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-900/40 flex items-center justify-center text-[#2563EB]">
-                  <FileCheck2 className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-sm text-[#082B61] dark:text-slate-100">
-                    {editingIndex !== null ? 'Edit Requirement & Field' : 'Add Requirement / Field'}
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Configure customer input, file uploads, mandatory status, and visibility rules.
-                  </p>
-                </div>
+        <div className="fixed inset-0 z-[60] bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <FileText size={16} className="text-[#2563EB]" />
+                <h4 className="text-sm font-black text-[#082B61]">
+                  {editingIndex !== null ? 'Edit Dynamic Field' : 'Add Dynamic Field'}
+                </h4>
               </div>
-              <button
-                type="button"
-                onClick={closeModal}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
+              <button type="button" onClick={() => setModalOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X size={16} />
               </button>
             </div>
 
-            {/* Modal Body */}
-            <form onSubmit={handleSaveModal} className="p-4 sm:p-5 space-y-4 text-xs">
-              {/* Title / Label */}
-              <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Field Label / Document Title <span className="text-rose-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="e.g. Passport copy, Purpose of travel, Entity Type, Bank account details"
-                  className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB] text-xs font-semibold"
-                />
+            {modalError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700">
+                {modalError}
               </div>
+            )}
 
-              {/* Requirement Setting (Required vs Optional) */}
-              <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                  Requirement Setting <span className="text-rose-500">*</span>
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setIsRequired(true)}
-                    className={`py-2 px-3 rounded-xl border text-center font-bold text-xs transition cursor-pointer ${
-                      isRequired
-                        ? 'bg-rose-50 border-rose-300 text-rose-700 dark:bg-rose-950/40 dark:border-rose-900/50 dark:text-rose-300 shadow-2xs'
-                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500 hover:bg-slate-100'
-                    }`}
-                  >
-                    Required * (Mandatory)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsRequired(false)}
-                    className={`py-2 px-3 rounded-xl border text-center font-bold text-xs transition cursor-pointer ${
-                      !isRequired
-                        ? 'bg-blue-50 border-blue-300 text-[#2563EB] dark:bg-blue-950/40 dark:border-blue-900/50 dark:text-blue-300 shadow-2xs'
-                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500 hover:bg-slate-100'
-                    }`}
-                  >
-                    Optional (If Available)
-                  </button>
+            <div className="space-y-4 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-[#082B61] mb-1">Field Label *</label>
+                  <input
+                    type="text"
+                    value={title}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTitle(val);
+                      if (!fieldIdManual) setFieldId(slugifyFieldId(val));
+                    }}
+                    placeholder="e.g. Purpose of travel"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-[#082B61] mb-1">Stable Field Identifier (fieldId) *</label>
+                  <input
+                    type="text"
+                    value={fieldId}
+                    onChange={(e) => {
+                      setFieldIdManual(true);
+                      setFieldId(slugifyFieldId(e.target.value));
+                    }}
+                    placeholder="e.g. purpose_of_travel"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-200 font-mono"
+                  />
                 </div>
               </div>
 
-              {/* Field Type Selector */}
-              {allowFieldTypes && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                    Field Type
-                  </label>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    {FIELD_TYPES.map((ft) => {
-                      const active = inputType === ft.value;
-                      const IconComp = ft.icon;
-                      return (
-                        <button
-                          key={ft.value}
-                          type="button"
-                          onClick={() => setInputType(ft.value)}
-                          className={`flex flex-col items-center justify-center p-2.5 rounded-xl border text-center transition cursor-pointer ${
-                            active
-                              ? 'bg-blue-50/80 border-[#2563EB] text-[#2563EB] font-bold shadow-2xs'
-                              : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-100'
-                          }`}
-                        >
-                          <IconComp className="w-4 h-4 mb-1" />
-                          <span className="text-[11px] leading-tight">{ft.label}</span>
-                        </button>
-                      );
-                    })}
+                  <label className="block font-bold text-[#082B61] mb-1">Input Type</label>
+                  <select
+                    disabled={!allowFieldTypes}
+                    value={inputType}
+                    onChange={(e) => setInputType(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded-lg border border-slate-200 font-semibold"
+                  >
+                    {FIELD_TYPES.map((t) => (
+                      <option key={t.value} value={t.value}>{t.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-bold text-[#082B61] mb-1">Section / Group</label>
+                  <select
+                    value={section}
+                    onChange={(e) => setSection(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded-lg border border-slate-200"
+                  >
+                    {availableSectionNames.map((name) => (
+                      <option key={name} value={name}>{name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-[#082B61] mb-1">Placeholder</label>
+                  <input
+                    type="text"
+                    value={placeholder}
+                    onChange={(e) => setPlaceholder(e.target.value)}
+                    placeholder="Optional input placeholder"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-[#082B61] mb-1">Help Text</label>
+                  <input
+                    type="text"
+                    value={helpText}
+                    onChange={(e) => setHelpText(e.target.value)}
+                    placeholder="Short customer guidance"
+                    className="w-full h-9 px-3 rounded-lg border border-slate-200"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-5 pt-1">
+                <label className="inline-flex items-center gap-2 font-bold text-[#082B61] cursor-pointer">
+                  <input type="checkbox" checked={isRequired} onChange={(e) => setIsRequired(e.target.checked)} />
+                  <span>Always Required</span>
+                </label>
+                <label className="inline-flex items-center gap-2 font-bold text-[#082B61] cursor-pointer">
+                  <input type="checkbox" checked={isActive} onChange={(e) => setIsActive(e.target.checked)} />
+                  <span>Active (Visible to customers)</span>
+                </label>
+                <label className="inline-flex items-center gap-2 font-bold text-emerald-800 cursor-pointer">
+                  <input type="checkbox" checked={isSensitive} onChange={(e) => setIsSensitive(e.target.checked)} />
+                  <span>Sensitive (Encrypt & mask in summary)</span>
+                </label>
+              </div>
+
+              {/* Number bounds */}
+              {inputType === 'number' && (
+                <div className="grid grid-cols-2 gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div>
+                    <label className="block font-bold text-[#082B61] mb-1">Minimum Value</label>
+                    <input type="number" value={minValue} onChange={(e) => setMinValue(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-slate-200 bg-white" />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-[#082B61] mb-1">Maximum Value</label>
+                    <input type="number" value={maxValue} onChange={(e) => setMaxValue(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-slate-200 bg-white" />
                   </div>
                 </div>
               )}
 
-              {/* Category & Placeholder */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                    Section Category
-                  </label>
-                  <input
-                    type="text"
-                    value={category}
-                    onChange={(e) => setCategory(e.target.value)}
-                    placeholder="e.g. Basic Information, Business Details"
-                    className="w-full px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB] text-xs"
-                  />
-                </div>
-
-                {inputType !== 'file' && (
-                  <div>
-                    <label className="block font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                      Placeholder Text
-                    </label>
+              {/* Choice Options */}
+              {['select', 'searchable-select', 'multi-select', 'radio', 'text-or-file'].includes(inputType) && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#082B61]">Options Configuration</span>
+                    {inputType === 'searchable-select' && (
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold">
+                        <input
+                          type="checkbox"
+                          checked={optionsSource === 'countries'}
+                          onChange={(e) => setOptionsSource(e.target.checked ? 'countries' : '')}
+                        />
+                        <span>Use Destination Countries Catalogue</span>
+                      </label>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {optionsList.map((opt, idx) => (
+                      <span key={idx} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 font-semibold">
+                        {opt}
+                        <button type="button" onClick={() => setOptionsList(optionsList.filter((_, i) => i !== idx))} className="text-slate-400 hover:text-red-600 cursor-pointer">
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex gap-2">
                     <input
                       type="text"
-                      value={placeholder}
-                      onChange={(e) => setPlaceholder(e.target.value)}
-                      placeholder="e.g. Enter details..."
-                      className="w-full px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB] text-xs"
+                      value={newOptionInput}
+                      onChange={(e) => setNewOptionInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const clean = newOptionInput.trim();
+                          if (clean && !optionsList.includes(clean)) {
+                            setOptionsList([...optionsList, clean]);
+                            setNewOptionInput('');
+                          }
+                        }
+                      }}
+                      placeholder="Add option choice..."
+                      className="flex-1 h-8 px-2.5 rounded-lg border border-slate-200 bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = newOptionInput.trim();
+                        if (clean && !optionsList.includes(clean)) {
+                          setOptionsList([...optionsList, clean]);
+                          setNewOptionInput('');
+                        }
+                      }}
+                      className="px-3 h-8 rounded-lg bg-[#082B61] text-white font-bold cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* File Constraints */}
+              {['file', 'text-or-file'].includes(inputType) && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <span className="font-bold text-[#082B61] block">File Upload Limits</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {COMMON_FORMATS.map((fmt) => {
+                      const active = selectedFormats.includes(fmt);
+                      return (
+                        <button
+                          key={fmt}
+                          type="button"
+                          onClick={() => {
+                            if (active && selectedFormats.length > 1) {
+                              setSelectedFormats(selectedFormats.filter((x) => x !== fmt));
+                            } else if (!active) {
+                              setSelectedFormats([...selectedFormats, fmt]);
+                            }
+                          }}
+                          className={`px-2.5 py-1 rounded-lg border font-bold cursor-pointer ${
+                            active ? 'bg-[#082B61] text-white border-[#082B61]' : 'bg-white text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {fmt}
+                        </button>
+                      );
+                    })}
+                    <input
+                      type="text"
+                      value={customFormatInput}
+                      onChange={(e) => setCustomFormatInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const clean = customFormatInput.trim().toUpperCase();
+                          if (clean && !selectedFormats.includes(clean)) {
+                            setSelectedFormats([...selectedFormats, clean]);
+                            setCustomFormatInput('');
+                          }
+                        }
+                      }}
+                      placeholder="+ Ext"
+                      className="w-16 h-7 px-2 rounded-lg border border-slate-200 bg-white text-[11px]"
                     />
                   </div>
-                )}
-              </div>
-
-              {/* File Upload Configuration */}
-              {inputType === 'file' && (
-                <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3">
-                  <div>
-                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                      Accepted File Formats
-                    </label>
-                    <div className="flex flex-wrap gap-1.5 mb-2">
-                      {COMMON_FORMATS.map((fmt) => {
-                        const active = selectedFormats.includes(fmt);
-                        return (
-                          <button
-                            key={fmt}
-                            type="button"
-                            onClick={() => toggleFormat(fmt)}
-                            className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition border cursor-pointer ${
-                              active
-                                ? 'bg-[#2563EB] text-white border-[#2563EB] shadow-2xs'
-                                : 'bg-white dark:bg-slate-900 text-slate-500 border-slate-200 dark:border-slate-700 hover:border-slate-300'
-                            }`}
-                          >
-                            {fmt}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="flex gap-2 items-center">
-                      <input
-                        type="text"
-                        value={customFormatInput}
-                        onChange={(e) => setCustomFormatInput(e.target.value)}
-                        placeholder="Custom format (e.g. TIFF)"
-                        className="flex-1 px-3 py-1.5 text-xs rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB]"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleAddCustomFormat}
-                        className="px-3 py-1.5 text-xs rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold transition cursor-pointer"
-                      >
-                        + Add Format
-                      </button>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                      Maximum File Size Limit (MB)
-                    </label>
+                  <div className="flex items-center gap-2">
+                    <label className="font-semibold">Max File Size (MB):</label>
                     <input
                       type="number"
                       min="1"
                       max="50"
                       value={maxSizeMb}
                       onChange={(e) => setMaxSizeMb(Number(e.target.value))}
-                      className="w-28 px-3 py-1.5 text-xs rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 font-bold"
+                      className="w-20 h-8 px-2 rounded-lg border border-slate-200 bg-white"
                     />
-                    <span className="text-[11px] text-slate-400 ml-2">Default: 25 MB</span>
                   </div>
                 </div>
               )}
 
-              {/* Dropdown Options Builder */}
-              {['select', 'multi-select'].includes(inputType) && (
-                <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2.5">
-                  <label className="block font-bold text-slate-700 dark:text-slate-300">
-                    Dropdown Options List ({optionsList.length})
-                  </label>
-
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={newOptionInput}
-                      onChange={(e) => setNewOptionInput(e.target.value)}
-                      placeholder="Type option title (e.g. Proprietorship, Salaried)..."
-                      className="flex-1 px-3 py-1.5 text-xs rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB]"
-                    />
+              {/* Sub-fields Editor for Structured Group */}
+              {inputType === 'group' && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#082B61]">Group Sub-Fields ({subFields.length})</span>
                     <button
                       type="button"
-                      onClick={handleAddOption}
-                      className="px-3 py-1.5 text-xs rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white font-bold transition cursor-pointer"
+                      onClick={() =>
+                        setSubFields([
+                          ...subFields,
+                          { fieldId: '', title: '', inputType: 'text', placeholder: '', required: true }
+                        ])
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[#2563EB] text-white font-bold text-[11px] cursor-pointer"
                     >
-                      + Add Option
+                      + Sub-Field
                     </button>
                   </div>
+                  {subFields.map((sub, idx) => (
+                    <div key={idx} className="grid grid-cols-12 gap-2 items-center bg-white p-2 rounded-lg border border-slate-200">
+                      <input
+                        type="text"
+                        placeholder="Sub-field label *"
+                        value={sub.title || ''}
+                        onChange={(e) => {
+                          const next = [...subFields];
+                          next[idx] = { ...sub, title: e.target.value, fieldId: slugifyFieldId(e.target.value) };
+                          setSubFields(next);
+                        }}
+                        className="col-span-5 h-7 px-2 rounded border border-slate-200"
+                      />
+                      <select
+                        value={sub.inputType || 'text'}
+                        onChange={(e) => {
+                          const next = [...subFields];
+                          next[idx] = { ...sub, inputType: e.target.value };
+                          setSubFields(next);
+                        }}
+                        className="col-span-3 h-7 px-1.5 rounded border border-slate-200"
+                      >
+                        <option value="text">Text</option>
+                        <option value="number">Number</option>
+                        <option value="email">Email</option>
+                        <option value="phone">Phone</option>
+                      </select>
+                      <label className="col-span-3 inline-flex items-center gap-1 text-[11px] font-semibold">
+                        <input
+                          type="checkbox"
+                          checked={sub.required !== false}
+                          onChange={(e) => {
+                            const next = [...subFields];
+                            next[idx] = { ...sub, required: e.target.checked };
+                            setSubFields(next);
+                          }}
+                        />
+                        Req
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setSubFields(subFields.filter((_, i) => i !== idx))}
+                        className="col-span-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
-                  {optionsList.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {optionsList.map((opt, i) => (
-                        <span
-                          key={i}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold"
-                        >
-                          <span>{opt}</span>
+              {/* Declarative Conditional Rules */}
+              {otherFields.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50/50 border border-amber-200/80 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-amber-950">Declarative Visibility Rules (Show field when...)</span>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={visibilityLogic}
+                        onChange={(e) => setVisibilityLogic(e.target.value)}
+                        className="h-7 px-2 rounded border border-amber-200 bg-white text-[11px] font-bold"
+                      >
+                        <option value="AND">Match ALL (AND)</option>
+                        <option value="OR">Match ANY (OR)</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setVisibilityRules([
+                            ...visibilityRules,
+                            { fieldId: otherFields[0]?.fieldId || '', operator: 'equals', value: '' }
+                          ])
+                        }
+                        className="px-2.5 py-1 rounded bg-amber-700 text-white font-bold text-[11px] cursor-pointer"
+                      >
+                        + Rule
+                      </button>
+                    </div>
+                  </div>
+                  {visibilityRules.map((rule, rIdx) => (
+                    <div key={rIdx} className="grid grid-cols-12 gap-2 items-center">
+                      <select
+                        value={rule.fieldId}
+                        onChange={(e) => {
+                          const next = [...visibilityRules];
+                          next[rIdx] = { ...rule, fieldId: e.target.value };
+                          setVisibilityRules(next);
+                        }}
+                        className="col-span-4 h-8 px-2 rounded border border-amber-200 bg-white"
+                      >
+                        {otherFields.map((of) => (
+                          <option key={of.fieldId} value={of.fieldId}>{of.title}</option>
+                        ))}
+                      </select>
+                      <select
+                        value={rule.operator}
+                        onChange={(e) => {
+                          const next = [...visibilityRules];
+                          next[rIdx] = { ...rule, operator: e.target.value };
+                          setVisibilityRules(next);
+                        }}
+                        className="col-span-4 h-8 px-2 rounded border border-amber-200 bg-white"
+                      >
+                        {CONDITION_OPERATORS.map((op) => (
+                          <option key={op} value={op}>{OPERATOR_LABELS[op] || op}</option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        disabled={['is_true', 'is_false', 'is_empty', 'not_empty'].includes(rule.operator)}
+                        value={rule.value}
+                        onChange={(e) => {
+                          const next = [...visibilityRules];
+                          next[rIdx] = { ...rule, value: e.target.value };
+                          setVisibilityRules(next);
+                        }}
+                        placeholder="Target value..."
+                        className="col-span-3 h-8 px-2 rounded border border-amber-200 bg-white disabled:opacity-40"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setVisibilityRules(visibilityRules.filter((_, i) => i !== rIdx))}
+                        className="col-span-1 text-amber-700 hover:text-red-600 cursor-pointer"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  ))}
+
+                  {enableDynamicBuilder && (
+                    <div className="pt-2 border-t border-amber-200/70 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-amber-950">Conditional Required Rules (Make required when...)</span>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={requiredLogic}
+                            onChange={(e) => setRequiredLogic(e.target.value)}
+                            className="h-7 px-2 rounded border border-amber-200 bg-white text-[11px] font-bold"
+                          >
+                            <option value="AND">Match ALL</option>
+                            <option value="OR">Match ANY</option>
+                          </select>
                           <button
                             type="button"
-                            onClick={() => handleRemoveOption(i)}
-                            className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                            onClick={() =>
+                              setRequiredRules([
+                                ...requiredRules,
+                                { fieldId: otherFields[0]?.fieldId || '', operator: 'equals', value: '' }
+                              ])
+                            }
+                            className="px-2.5 py-1 rounded bg-white border border-amber-300 text-amber-900 font-bold text-[11px] cursor-pointer"
                           >
-                            <X className="w-3 h-3" />
+                            + Required Rule
                           </button>
-                        </span>
+                        </div>
+                      </div>
+                      {requiredRules.map((rule, rIdx) => (
+                        <div key={rIdx} className="grid grid-cols-12 gap-2 items-center">
+                          <select
+                            value={rule.fieldId}
+                            onChange={(e) => {
+                              const next = [...requiredRules];
+                              next[rIdx] = { ...rule, fieldId: e.target.value };
+                              setRequiredRules(next);
+                            }}
+                            className="col-span-4 h-8 px-2 rounded border border-amber-200 bg-white"
+                          >
+                            {otherFields.map((of) => (
+                              <option key={of.fieldId} value={of.fieldId}>{of.title}</option>
+                            ))}
+                          </select>
+                          <select
+                            value={rule.operator}
+                            onChange={(e) => {
+                              const next = [...requiredRules];
+                              next[rIdx] = { ...rule, operator: e.target.value };
+                              setRequiredRules(next);
+                            }}
+                            className="col-span-4 h-8 px-2 rounded border border-amber-200 bg-white"
+                          >
+                            {CONDITION_OPERATORS.map((op) => (
+                              <option key={op} value={op}>{OPERATOR_LABELS[op] || op}</option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            disabled={['is_true', 'is_false', 'is_empty', 'not_empty'].includes(rule.operator)}
+                            value={rule.value}
+                            onChange={(e) => {
+                              const next = [...requiredRules];
+                              next[rIdx] = { ...rule, value: e.target.value };
+                              setRequiredRules(next);
+                            }}
+                            placeholder="Target value..."
+                            className="col-span-3 h-8 px-2 rounded border border-amber-200 bg-white disabled:opacity-40"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setRequiredRules(requiredRules.filter((_, i) => i !== rIdx))}
+                            className="col-span-1 text-amber-700 hover:text-red-600 cursor-pointer"
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
                       ))}
                     </div>
                   )}
                 </div>
               )}
+            </div>
 
-              {/* Conditional Visibility Rules */}
-              <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                    <Sliders className="w-3.5 h-3.5 text-[#2563EB]" />
-                    <span>Conditional Display Rules</span>
-                  </label>
-                  <label className="relative inline-flex items-center cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={hasCondition}
-                      onChange={(e) => setHasCondition(e.target.checked)}
-                      className="sr-only peer"
-                    />
-                    <div className="w-8 h-4 bg-slate-300 dark:bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-[#2563EB]"></div>
-                  </label>
-                </div>
-
-                {hasCondition && (
-                  <div className="space-y-2 pt-1 border-t border-slate-200 dark:border-slate-800">
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-500 mb-0.5">
-                        Condition Note / Badge (displayed to customer)
-                      </label>
-                      <input
-                        type="text"
-                        value={conditionNote}
-                        onChange={(e) => setConditionNote(e.target.value)}
-                        placeholder="e.g. for business travellers, if applicable, where available"
-                        className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-[11px] font-semibold text-slate-500 mb-0.5">
-                          When Field Key Equals
-                        </label>
-                        <input
-                          type="text"
-                          value={conditionField}
-                          onChange={(e) => setConditionField(e.target.value)}
-                          placeholder="e.g. purpose, entityType, incomeType"
-                          className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] font-semibold text-slate-500 mb-0.5">
-                          Target Value(s)
-                        </label>
-                        <input
-                          type="text"
-                          value={conditionValue}
-                          onChange={(e) => setConditionValue(e.target.value)}
-                          placeholder="e.g. Business Travel, Company,LLP"
-                          className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-mono"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Guidance / Description */}
-              <div>
-                <label className="block font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  Customer Guidance / Description (Optional)
-                </label>
-                <textarea
-                  rows={2}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  placeholder="e.g. Upload clear copy with all 4 corners visible; min 6 months validity."
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB] resize-none text-xs"
-                />
-              </div>
-
-              {/* Modal Actions */}
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={closeModal}
-                  className="px-4 py-2 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 font-bold transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={!title.trim()}
-                  className="px-5 py-2 rounded-xl font-bold bg-[#2563EB] hover:bg-blue-700 text-white transition shadow-xs disabled:opacity-50 cursor-pointer"
-                >
-                  {editingIndex !== null ? 'Save Changes' : 'Add Requirement'}
-                </button>
-              </div>
-            </form>
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveFieldModal}
+                className="px-5 py-2 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+              >
+                {editingIndex !== null ? 'Update Field' : 'Add Field'}
+              </button>
+            </div>
           </div>
         </div>
+      )}
+
+      {enableDynamicBuilder && (
+        <CustomerFormPreviewModal
+          isOpen={previewOpen}
+          onClose={() => setPreviewOpen(false)}
+          serviceTitle={serviceTitle}
+          requirements={items}
+          sections={sections}
+        />
       )}
     </div>
   );

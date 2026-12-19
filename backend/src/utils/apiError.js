@@ -48,8 +48,8 @@ export class ApiError extends Error {
     return new ApiError(502, msg);
   }
 
-  static serviceUnavailable(msg = 'Service Temporarily Unavailable') {
-    return new ApiError(503, msg);
+  static serviceUnavailable(msg = 'Service Temporarily Unavailable', errors = []) {
+    return new ApiError(503, msg, errors);
   }
 }
 

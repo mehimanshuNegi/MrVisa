@@ -38,7 +38,23 @@ const SENSITIVE_KEYS = new Set([
   'email',
   'phone',
   'passportnumber',
-  'signedurl'
+  'signedurl',
+  'field_encryption_key',
+  'field_encryption_key_previous',
+  'sensitivedetailsencrypted',
+  'detailsforstaff',
+  'account_number',
+  'accountnumber',
+  'ifsc',
+  'ifsc_code',
+  'pan',
+  'pannumber',
+  'pan_card',
+  'aadhaar',
+  'aadhar',
+  'aadhaarnumber',
+  'aadhaar_number',
+  'bank_account_details'
 ]);
 
 function sanitize(data) {

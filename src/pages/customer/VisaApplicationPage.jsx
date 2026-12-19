@@ -17,9 +17,10 @@ import {
   Edit3,
   Loader2,
   Star,
-  Smartphone
+  Smartphone,
+  Shield
 } from 'lucide-react';
-import { visaService, countryService, applicationService, documentService, authService, paymentService } from '../../services';
+import { visaService, countryService, applicationService, documentService, authService, paymentService, settingsService } from '../../services';
 import { clearUploadSessionToken } from '../../services/documentService';
 import { useAuth } from '../../context/AuthContext';
 import PassportPhotoUploadCard from '../../components/visa/PassportPhotoUploadCard';
@@ -245,6 +246,9 @@ export default function VisaApplicationPage() {
   const createdAppRefStore = useRef('');
   const [paymentStatus, setPaymentStatus] = useState('idle'); // 'idle' | 'order_creating' | 'awaiting_payment' | 'verifying' | 'failed' | 'cancelled' | 'success'
   const [showReviewModal, setShowReviewModal] = useState(false);
+  const [visaConsentAccepted, setVisaConsentAccepted] = useState(false);
+  const [visaConsentError, setVisaConsentError] = useState('');
+  const [publicPolicyMeta, setPublicPolicyMeta] = useState(null);
 
   // Flag set to true when user presses Continue and there are errors
   const [submittedAttempted, setSubmittedAttempted] = useState(false);
@@ -2917,6 +2921,13 @@ export default function VisaApplicationPage() {
 
   // Stage C: Initiate Mobile OTP verification only on explicit "Continue to Payment" action after review
   const handleContinueToPaymentFromReview = async () => {
+    const isResumedApp = Boolean(createdAppRefStore.current || createdApplicationRef);
+    if (!isResumedApp && !visaConsentAccepted) {
+      setVisaConsentError('Please accept NimuFly’s Terms & Conditions, Privacy Policy, and Refund Policy before proceeding.');
+      return;
+    }
+    setVisaConsentError('');
+
     const primaryTraveller = travellers[0] || {};
     const primaryPhone = (primaryTraveller.phone || '').trim();
     const primaryEmail = (primaryTraveller.email || '').trim();
@@ -3248,7 +3259,21 @@ export default function VisaApplicationPage() {
           previousVisaRefusalReason: previousVisaRefusal ? previousVisaRefusalReason.trim() : '',
           verificationToken: effectiveToken,
           checkoutSessionId,
-          paymentMethod: 'UPI'
+          paymentMethod: 'UPI',
+          ...(visaConsentAccepted
+            ? {
+                legalConsent: {
+                  accepted: true,
+                  termsAccepted: true,
+                  privacyAccepted: true,
+                  refundAccepted: true,
+                  dataProcessingAccepted: true,
+                  termsVersion: publicPolicyMeta?.termsAndConditions?.version || '1.0-draft',
+                  privacyVersion: publicPolicyMeta?.privacyPolicy?.version || '1.0-draft',
+                  refundVersion: publicPolicyMeta?.refundPolicy?.version || '1.0-draft'
+                }
+              }
+            : {})
         };
 
         const result = await applicationService.createApplication(newApp);
@@ -4198,6 +4223,14 @@ export default function VisaApplicationPage() {
                       </div>
                     </div>
                   )}
+
+                  {/* Sensitive Document Collection Privacy Notice */}
+                  <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200/80 text-left text-xs text-[#082B61] flex items-start gap-2 max-w-md mx-auto">
+                    <Shield size={15} className="text-[#2563EB] shrink-0 mt-0.5" />
+                    <span>
+                      Your passport and photograph are uploaded via encrypted transport to private cloud storage strictly for visa application processing.
+                    </span>
+                  </div>
 
                   {/* Upload Dropzone */}
                   <div
@@ -6290,6 +6323,48 @@ export default function VisaApplicationPage() {
                         </div>
                       </div>
                     </div>
+
+                    {/* Legal & Data Processing Consent (Un-preselected before OTP/payment) */}
+                    {!(createdAppRefStore.current || createdApplicationRef) && (
+                      <div className="bg-slate-50/80 rounded-2xl p-5 border border-slate-200 space-y-2.5">
+                        <label
+                          onMouseEnter={() => {
+                            if (!publicPolicyMeta) {
+                              settingsService.getPublicSettings().then((s) => s?.legalPolicies && setPublicPolicyMeta(s.legalPolicies)).catch(() => {});
+                            }
+                          }}
+                          className="flex items-start gap-2.5 cursor-pointer text-xs text-slate-700 leading-relaxed"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={visaConsentAccepted}
+                            onChange={(e) => {
+                              setVisaConsentAccepted(e.target.checked);
+                              if (e.target.checked) setVisaConsentError('');
+                            }}
+                            className="mt-0.5 w-4 h-4 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB]"
+                          />
+                          <span>
+                            I confirm all traveller details are accurate, acknowledge that visa issuance is solely decided by the relevant embassy/government, and accept NimuFly’s{' '}
+                            <Link to="/terms-and-conditions" target="_blank" rel="noopener noreferrer" className="text-[#2563EB] font-bold hover:underline">
+                              Terms &amp; Conditions
+                            </Link>,{' '}
+                            <Link to="/privacy-policy" target="_blank" rel="noopener noreferrer" className="text-[#2563EB] font-bold hover:underline">
+                              Privacy Policy
+                            </Link>,{' '}
+                            <Link to="/refund-policy" target="_blank" rel="noopener noreferrer" className="text-[#2563EB] font-bold hover:underline">
+                              Refund &amp; Cancellation Policy
+                            </Link>, and{' '}
+                            <Link to="/disclaimer" target="_blank" rel="noopener noreferrer" className="text-[#2563EB] font-bold hover:underline">
+                              Disclaimer
+                            </Link>. <span className="text-red-500 font-bold">*</span>
+                          </span>
+                        </label>
+                        {visaConsentError && (
+                          <p className="text-xs font-semibold text-red-600 pl-6">{visaConsentError}</p>
+                        )}
+                      </div>
+                    )}
 
                     {/* In-page Bottom Navigation for Review step */}
                     <div className="flex items-center justify-between pt-6 border-t border-slate-200/80">

@@ -4,11 +4,12 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 import { ApiError } from '../utils/apiError.js';
 
 export const getAllDocumentationServices = asyncHandler(async (req, res) => {
-  const { query, category, status, page, limit } = req.query;
+  const { query, category, status, includeComingSoon, page, limit } = req.query;
   const result = await documentationService.getAllServices({
     query,
     category,
     status,
+    includeComingSoon: includeComingSoon === true || includeComingSoon === 'true',
     page,
     limit
   });
@@ -16,7 +17,7 @@ export const getAllDocumentationServices = asyncHandler(async (req, res) => {
 });
 
 export const getDocumentationServiceById = asyncHandler(async (req, res) => {
-  const service = await documentationService.getServiceById(req.params.idOrSlug);
+  const service = await documentationService.getHydratedServiceById(req.params.idOrSlug);
   if (!service) throw ApiError.notFound(`Documentation service '${req.params.idOrSlug}' not found`);
   return ApiResponse.success(res, service, 'Documentation service details retrieved');
 });

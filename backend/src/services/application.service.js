@@ -8,6 +8,7 @@ import { Payment } from '../models/Payment.js';
 import { Feedback } from '../models/Feedback.js';
 import { User } from '../models/User.js';
 import { ApiError } from '../utils/apiError.js';
+import { siteSettingsService } from './siteSettings.service.js';
 import {
   APPLICATION_STATUS,
   REQUIRED_ACTION,
@@ -861,10 +862,32 @@ class ApplicationService {
         if (checkoutSessionId) application.checkoutSessionId = checkoutSessionId;
         if (data.passportOcr) application.passportOcr = data.passportOcr;
         if (data.passportPhoto) application.passportPhoto = data.passportPhoto;
+        if (data.legalConsent && data.legalConsent.accepted) {
+          application.legalConsent = {
+            accepted: true,
+            termsAccepted: Boolean(data.legalConsent.termsAccepted ?? true),
+            privacyAccepted: Boolean(data.legalConsent.privacyAccepted ?? true),
+            refundAccepted: Boolean(data.legalConsent.refundAccepted ?? true),
+            dataProcessingAccepted: Boolean(data.legalConsent.dataProcessingAccepted ?? true),
+            termsVersion: String(data.legalConsent.termsVersion || '1.0-draft'),
+            privacyVersion: String(data.legalConsent.privacyVersion || '1.0-draft'),
+            refundVersion: String(data.legalConsent.refundVersion || '1.0-draft'),
+            acceptedAt: new Date(),
+            acceptedIp: req?.ip || ''
+          };
+        }
         await application.save();
       } else {
         if (!(await verificationService.verifyLockOwnership(otpLockRecord))) {
           throw ApiError.conflict('Your checkout verification lock expired due to a delay. Please retry submitting.');
+        }
+
+        // Legal readiness gate applies to NEW unrestricted commercial submissions without invalidating existing applications or Stage 2 fees
+        const legalPolicyState = await siteSettingsService.assertCommercialLegalReadiness();
+        if (legalPolicyState.isUnrestrictedProduction && !data.legalConsent?.accepted) {
+          throw ApiError.badRequest(
+            'Explicit acceptance of published Terms & Conditions, Privacy Policy, and Refund Policy is required.'
+          );
         }
 
         // Never adopt unverified client reference strings; always generate cryptographically random MV-XXXXXX server-side
@@ -899,7 +922,26 @@ class ApplicationService {
               { stage: 'Visa Issued', completed: false, current: false, timestamp: '' }
             ],
             passportOcr: data.passportOcr || {},
-            passportPhoto: data.passportPhoto || {}
+            passportPhoto: data.passportPhoto || {},
+            legalConsent:
+              data.legalConsent && data.legalConsent.accepted
+                ? {
+                    accepted: true,
+                    termsAccepted: Boolean(data.legalConsent.termsAccepted ?? true),
+                    privacyAccepted: Boolean(data.legalConsent.privacyAccepted ?? true),
+                    refundAccepted: Boolean(data.legalConsent.refundAccepted ?? true),
+                    dataProcessingAccepted: Boolean(data.legalConsent.dataProcessingAccepted ?? true),
+                    termsVersion: legalPolicyState.termsVersion,
+                    termsStatus: legalPolicyState.termsStatus,
+                    privacyVersion: legalPolicyState.privacyVersion,
+                    privacyStatus: legalPolicyState.privacyStatus,
+                    refundVersion: legalPolicyState.refundVersion,
+                    refundStatus: legalPolicyState.refundStatus,
+                    disclaimerVersion: legalPolicyState.disclaimerVersion,
+                    acceptedAt: new Date(),
+                    acceptedIp: req?.ip || ''
+                  }
+                : null
           });
           persistedNewApplication = true;
         } catch (createErr) {

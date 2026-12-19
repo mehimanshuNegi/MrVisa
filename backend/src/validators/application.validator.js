@@ -109,7 +109,17 @@ export const createApplicationSchema = Joi.object({
   otp: Joi.string().allow('').optional(),
   verificationToken: Joi.string().allow('').optional(),
   checkoutSessionId: Joi.string().trim().max(128).allow('').optional(),
-  uploadSessionToken: Joi.string().trim().max(128).allow('').optional()
+  uploadSessionToken: Joi.string().trim().max(128).allow('').optional(),
+  legalConsent: Joi.object({
+    accepted: Joi.boolean().required(),
+    termsAccepted: Joi.boolean().optional(),
+    privacyAccepted: Joi.boolean().optional(),
+    refundAccepted: Joi.boolean().optional(),
+    dataProcessingAccepted: Joi.boolean().optional(),
+    termsVersion: Joi.string().trim().allow('').optional(),
+    privacyVersion: Joi.string().trim().allow('').optional(),
+    refundVersion: Joi.string().trim().allow('').optional()
+  }).optional()
 }).options({ stripUnknown: true });
 
 export const updateApplicationSchema = Joi.object({

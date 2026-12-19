@@ -12,6 +12,7 @@ import { auditService } from './audit.service.js';
 import { pricingService } from './pricing.service.js';
 import { verificationService } from './verification.service.js';
 import { documentService, resolveUploadSessionToken } from './document.service.js';
+import { siteSettingsService } from './siteSettings.service.js';
 import {
   AUDIT_ACTIONS,
   AUDIT_ENTITIES,
@@ -262,6 +263,8 @@ class DummyTicketRequestService {
       expectedTotalAmount: data.expectedTotalAmount,
       expectedPricingUpdatedAt: data.expectedPricingUpdatedAt
     });
+
+    await siteSettingsService.assertCommercialLegalReadiness();
 
     // Verify & lock CHECKOUT_OTP scoped to DUMMY_TICKET service & checkoutSessionId
     let verificationToken = String(data.verificationToken || '').trim();

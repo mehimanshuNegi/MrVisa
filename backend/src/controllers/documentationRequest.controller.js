@@ -29,17 +29,21 @@ export const getAllDocumentationRequests = asyncHandler(async (req, res) => {
     page: Number(page) || 1,
     limit: Number(limit) || 50
   });
-  return ApiResponse.paginated(res, result.items, result.pagination, 'Documentation requests retrieved');
+  const items = (result.items || []).map((doc) =>
+    typeof doc?.toJSON === 'function' ? doc.toJSON({ isAdmin: true }) : doc
+  );
+  return ApiResponse.paginated(res, items, result.pagination, 'Documentation requests retrieved');
 });
 
 export const getDocumentationRequestById = asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const request = await documentationRequestService.getRequestById(id);
+  const isAdmin = req.user && (req.user.role === ROLES.ADMIN || req.user.role === ROLES.SUPER_ADMIN);
+  const request = await documentationRequestService.getRequestById(id, { includeSensitiveForAdmin: isAdmin });
   if (!request) {
     throw ApiError.notFound(`Documentation request '${id}' not found`);
   }
 
-  if (req.user && req.user.role !== ROLES.ADMIN && req.user.role !== ROLES.SUPER_ADMIN) {
+  if (req.user && !isAdmin) {
     const ownerRef = request.customer || request.user;
     const ownerId = ownerRef?._id ? ownerRef._id.toString() : ownerRef?.toString();
     if (!ownerId || ownerId !== req.user._id.toString()) {

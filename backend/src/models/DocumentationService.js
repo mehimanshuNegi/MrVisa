@@ -2,6 +2,11 @@ import mongoose from 'mongoose';
 
 const requirementItemSchema = new mongoose.Schema(
   {
+    fieldId: {
+      type: String,
+      default: '',
+      trim: true
+    },
     title: {
       type: String,
       required: [true, 'Requirement title is required'],
@@ -12,9 +17,19 @@ const requirementItemSchema = new mongoose.Schema(
       default: '',
       trim: true
     },
+    helpText: {
+      type: String,
+      default: '',
+      trim: true
+    },
     category: {
       type: String,
       default: 'Basic Information',
+      trim: true
+    },
+    section: {
+      type: String,
+      default: '',
       trim: true
     },
     required: {
@@ -23,16 +38,21 @@ const requirementItemSchema = new mongoose.Schema(
     },
     inputType: {
       type: String,
-      default: 'file', // file, text, date, number, select
+      default: 'file',
       trim: true
     },
     options: {
       type: [String],
       default: []
     },
+    optionsSource: {
+      type: String,
+      default: '',
+      trim: true
+    },
     condition: {
       type: String,
-      default: '', // condition or applicable note, e.g. "for business travellers", "where applicable", "as applicable", or income-type label
+      default: '',
       trim: true
     },
     acceptedFormats: {
@@ -48,6 +68,31 @@ const requirementItemSchema = new mongoose.Schema(
       default: '',
       trim: true
     },
+    minValue: {
+      type: Number,
+      default: undefined
+    },
+    maxValue: {
+      type: Number,
+      default: undefined
+    },
+    minLength: {
+      type: Number,
+      default: undefined
+    },
+    maxLength: {
+      type: Number,
+      default: undefined
+    },
+    minDate: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    defaultValue: {
+      type: mongoose.Schema.Types.Mixed,
+      default: undefined
+    },
     conditionField: {
       type: String,
       default: '',
@@ -57,6 +102,30 @@ const requirementItemSchema = new mongoose.Schema(
       type: String,
       default: '',
       trim: true
+    },
+    visibilityRules: {
+      type: mongoose.Schema.Types.Mixed,
+      default: () => ({ logic: 'AND', rules: [] })
+    },
+    requiredRules: {
+      type: mongoose.Schema.Types.Mixed,
+      default: () => ({ logic: 'AND', rules: [] })
+    },
+    subFields: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
+    },
+    repeatableConfig: {
+      type: mongoose.Schema.Types.Mixed,
+      default: () => ({ itemLabel: 'Entry', minItems: 1, maxItems: 15, addButtonLabel: 'Add entry' })
+    },
+    isSensitive: {
+      type: Boolean,
+      default: false
+    },
+    allowMultipleFiles: {
+      type: Boolean,
+      default: false
     },
     displayOrder: {
       type: Number,
@@ -149,6 +218,49 @@ const documentationServiceSchema = new mongoose.Schema(
       type: String,
       default: '24–48 Hours',
       trim: true
+    },
+    sections: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
+    },
+    faqs: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
+    },
+    eligibilityNotes: {
+      type: [String],
+      default: []
+    },
+    disclaimers: {
+      type: [String],
+      default: []
+    },
+    sensitiveDataNotice: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    isComingSoon: {
+      type: Boolean,
+      default: false
+    },
+    configVersion: {
+      type: Number,
+      default: 1,
+      min: 1
+    },
+    configPublishedAt: {
+      type: Date,
+      default: null
+    },
+    lastEditedBy: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    configHistory: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
     },
     governmentFee: {
       type: Number,

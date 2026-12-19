@@ -9,8 +9,10 @@ export default function Footer() {
     { name: 'Dummy Tickets', path: '/dummy-tickets' },
     { name: 'About Us', path: '/about' },
     { name: 'Contact', path: '/contact' },
-    { name: 'Privacy Policy', path: '/privacy' },
-    { name: 'Terms', path: '/terms' }
+    { name: 'Privacy Policy', path: '/privacy-policy' },
+    { name: 'Terms & Conditions', path: '/terms-and-conditions' },
+    { name: 'Refund Policy', path: '/refund-policy' },
+    { name: 'Disclaimer', path: '/disclaimer' }
   ];
 
   return (
@@ -57,9 +59,9 @@ export default function Footer() {
 
         {/* Copyright */}
         <div className="pt-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs font-medium text-[#5D7190]">
-          <p>© {new Date().getFullYear()} NimuFly. All rights reserved.</p>
-          <p className="text-slate-600">
-            Online Visa &amp; Travel Documentation Facilitation
+          <p>© {new Date().getFullYear()} NimuFly Enterprises. All rights reserved.</p>
+          <p className="text-slate-600 text-center sm:text-right">
+            Independent Visa &amp; Travel Documentation Facilitation • Not a Government Authority
           </p>
         </div>
       </div>

@@ -15,8 +15,9 @@ import {
   Plane,
   X
 } from 'lucide-react';
-import { countryService, supportService } from '../../services';
+import { countryService, supportService, settingsService } from '../../services';
 import { SUPPORT_CONFIG } from '../../constants/contactConfig';
+import { DEFAULT_BUSINESS_INFO } from '../../constants/legalDefaults';
 
 export default function ContactPage() {
   const [searchParams] = useSearchParams();
@@ -29,6 +30,8 @@ export default function ContactPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
 
+  const [businessInfo, setBusinessInfo] = useState(DEFAULT_BUSINESS_INFO);
+
   useEffect(() => {
     let isMounted = true;
     countryService.getAllCountries().then((cList) => {
@@ -40,6 +43,11 @@ export default function ContactPage() {
         if (activeNames.length > 0) {
           setSearchCountries(Array.from(new Set(activeNames)));
         }
+      }
+    }).catch(() => {});
+    settingsService.getPublicSettings().then((res) => {
+      if (isMounted && res?.businessInfo) {
+        setBusinessInfo(res.businessInfo);
       }
     }).catch(() => {});
     return () => { isMounted = false; };
@@ -178,124 +186,145 @@ export default function ContactPage() {
             </div>
 
             <div className="space-y-3.5">
-              {/* Phone Row */}
-              {SUPPORT_CONFIG.phone ? (
-                <a
-                  href={`tel:${SUPPORT_CONFIG.phone.replace(/[^+\d]/g, '')}`}
-                  className="flex items-center justify-between p-4.5 rounded-2xl bg-white border border-slate-200/90 hover:border-[#1479F5]/40 hover:shadow-sm transition-all duration-200 group cursor-pointer"
-                  aria-label={`Call NimuFly support at ${SUPPORT_CONFIG.displayPhone}`}
-                >
-                  <div className="flex items-center gap-4">
-                    <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#1479F5] flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform shadow-2xs">
-                      <Phone size={20} strokeWidth={2.2} />
-                    </div>
-                    <div>
-                      <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                        PHONE SUPPORT
-                      </span>
-                      <span className="block text-base font-extrabold text-[#0B2A63] group-hover:text-[#1479F5] transition-colors">
-                        {SUPPORT_CONFIG.displayPhone}
-                      </span>
-                      <span className="block text-xs text-slate-500 font-medium">
-                        {SUPPORT_CONFIG.workingHours}
-                      </span>
-                    </div>
-                  </div>
-                  <ChevronRight size={18} className="text-[#1479F5] group-hover:translate-x-0.5 transition-transform flex-shrink-0 ml-2" />
-                </a>
-              ) : (
-                <div className="flex items-center justify-between p-4.5 rounded-2xl bg-slate-50/70 border border-slate-200/80">
-                  <div className="flex items-center gap-4">
-                    <div className="w-11 h-11 rounded-xl bg-slate-100 text-slate-400 flex items-center justify-center flex-shrink-0">
-                      <Phone size={20} strokeWidth={2.2} />
-                    </div>
-                    <div>
-                      <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                        PHONE SUPPORT
-                      </span>
-                      <span className="block text-sm font-bold text-slate-600">
-                        Available via Email Support
-                      </span>
-                      <span className="block text-xs text-slate-400 font-medium">
-                        Direct telephone line is currently pending carrier allocation.
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
+              {/* Effective Contact Channels (Public Settings + Env Fallback, zero invented values) */}
+              {(() => {
+                const effPhone = businessInfo.phone || SUPPORT_CONFIG.phone;
+                const effEmail = businessInfo.email || SUPPORT_CONFIG.email;
+                const effHours = businessInfo.supportHours || SUPPORT_CONFIG.workingHours;
+                const effAddress = businessInfo.address || SUPPORT_CONFIG.officeAddress;
+                const effWhatsApp = businessInfo.whatsapp || '';
+                const grievanceEmail = businessInfo.grievanceEmail || effEmail;
 
-              {/* Email Row (Confirmed Business Channel) */}
-              <a
-                href={`mailto:${SUPPORT_CONFIG.email}`}
-                className="flex items-center justify-between p-4.5 rounded-2xl bg-white border border-slate-200/90 hover:border-[#1479F5]/40 hover:shadow-sm transition-all duration-200 group cursor-pointer"
-                aria-label={`Email NimuFly support at ${SUPPORT_CONFIG.email}`}
-              >
-                <div className="flex items-center gap-4">
-                  <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#1479F5] flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform shadow-2xs">
-                    <Mail size={20} strokeWidth={2.2} />
-                  </div>
-                  <div>
-                    <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                      EMAIL INQUIRIES
-                    </span>
-                    <span className="block text-base font-extrabold text-[#0B2A63] group-hover:text-[#1479F5] transition-colors">
-                      {SUPPORT_CONFIG.email}
-                    </span>
-                    <span className="block text-xs text-slate-500 font-medium">
-                      {SUPPORT_CONFIG.workingHours} • Monitored daily
-                    </span>
-                  </div>
-                </div>
-                <ChevronRight size={18} className="text-[#1479F5] group-hover:translate-x-0.5 transition-transform flex-shrink-0 ml-2" />
-              </a>
+                return (
+                  <>
+                    {/* Business Identity Summary */}
+                    <div className="p-4.5 rounded-2xl bg-white border border-slate-200/90 space-y-1.5">
+                      <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                        BUSINESS &amp; GRIEVANCE CONTACT
+                      </span>
+                      <p className="text-base font-extrabold text-[#0B2A63]">
+                        {businessInfo.legalName || 'NimuFly Enterprises'}
+                      </p>
+                      {businessInfo.proprietorName && (
+                        <p className="text-xs text-slate-600">Proprietor / Authorized Contact: {businessInfo.proprietorName}</p>
+                      )}
+                      <p className="text-xs text-slate-600">Support Hours: {effHours}</p>
+                      <p className="text-xs text-slate-600">
+                        Privacy &amp; Grievance Desk:{' '}
+                        {businessInfo.grievanceContactName ? `${businessInfo.grievanceContactName} • ` : ''}
+                        <a href={`mailto:${grievanceEmail}`} className="text-[#1479F5] font-semibold hover:underline">
+                          {grievanceEmail}
+                        </a>
+                      </p>
+                      {effWhatsApp && (
+                        <p className="text-xs text-slate-600">WhatsApp Support: {effWhatsApp}</p>
+                      )}
+                    </div>
 
-              {/* Office Row */}
-              {SUPPORT_CONFIG.mapsUrl && SUPPORT_CONFIG.officeAddress ? (
-                <a
-                  href={SUPPORT_CONFIG.mapsUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center justify-between p-4.5 rounded-2xl bg-white border border-slate-200/90 hover:border-[#1479F5]/40 hover:shadow-sm transition-all duration-200 group cursor-pointer"
-                  aria-label={`Open ${SUPPORT_CONFIG.officeName} in Google Maps`}
-                >
-                  <div className="flex items-center gap-4">
-                    <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#1479F5] flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform shadow-2xs">
-                      <MapPin size={20} strokeWidth={2.2} />
-                    </div>
-                    <div>
-                      <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                        OFFICE LOCATION
-                      </span>
-                      <span className="block text-base font-extrabold text-[#0B2A63] group-hover:text-[#1479F5] transition-colors">
-                        {SUPPORT_CONFIG.officeName}
-                      </span>
-                      <span className="block text-xs text-slate-500 font-medium">
-                        {SUPPORT_CONFIG.officeAddress} (Open in Maps)
-                      </span>
-                    </div>
-                  </div>
-                  <ChevronRight size={18} className="text-[#1479F5] group-hover:translate-x-0.5 transition-transform flex-shrink-0 ml-2" />
-                </a>
-              ) : (
-                <div className="flex items-center justify-between p-4.5 rounded-2xl bg-white border border-slate-200/90">
-                  <div className="flex items-center gap-4">
-                    <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#1479F5] flex items-center justify-center flex-shrink-0 shadow-2xs">
-                      <MapPin size={20} strokeWidth={2.2} />
-                    </div>
-                    <div>
-                      <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                        GLOBAL ASSISTANCE
-                      </span>
-                      <span className="block text-base font-extrabold text-[#0B2A63]">
-                        Online Visa Facilitation
-                      </span>
-                      <span className="block text-xs text-slate-500 font-medium">
-                        In-person office visits by prior scheduling via email.
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
+                    {/* Phone Row */}
+                    {effPhone ? (
+                      <a
+                        href={`tel:${String(effPhone).replace(/[^+\d]/g, '')}`}
+                        className="flex items-center justify-between p-4.5 rounded-2xl bg-white border border-slate-200/90 hover:border-[#1479F5]/40 hover:shadow-sm transition-all duration-200 group cursor-pointer"
+                        aria-label={`Call NimuFly support at ${effPhone}`}
+                      >
+                        <div className="flex items-center gap-4">
+                          <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#1479F5] flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform shadow-2xs">
+                            <Phone size={20} strokeWidth={2.2} />
+                          </div>
+                          <div>
+                            <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                              PHONE SUPPORT
+                            </span>
+                            <span className="block text-base font-extrabold text-[#0B2A63] group-hover:text-[#1479F5] transition-colors">
+                              {effPhone}
+                            </span>
+                            <span className="block text-xs text-slate-500 font-medium">{effHours}</span>
+                          </div>
+                        </div>
+                        <ChevronRight size={18} className="text-[#1479F5] group-hover:translate-x-0.5 transition-transform flex-shrink-0 ml-2" />
+                      </a>
+                    ) : (
+                      <div className="flex items-center justify-between p-4.5 rounded-2xl bg-slate-50/70 border border-slate-200/80">
+                        <div className="flex items-center gap-4">
+                          <div className="w-11 h-11 rounded-xl bg-slate-100 text-slate-400 flex items-center justify-center flex-shrink-0">
+                            <Phone size={20} strokeWidth={2.2} />
+                          </div>
+                          <div>
+                            <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                              PHONE SUPPORT
+                            </span>
+                            <span className="block text-sm font-bold text-slate-600">Available via Email &amp; Ticket Support</span>
+                            <span className="block text-xs text-slate-400 font-medium">
+                              Direct support telephone line is pending business profile update.
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Email Row */}
+                    <a
+                      href={`mailto:${effEmail}`}
+                      className="flex items-center justify-between p-4.5 rounded-2xl bg-white border border-slate-200/90 hover:border-[#1479F5]/40 hover:shadow-sm transition-all duration-200 group cursor-pointer"
+                      aria-label={`Email NimuFly support at ${effEmail}`}
+                    >
+                      <div className="flex items-center gap-4">
+                        <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#1479F5] flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform shadow-2xs">
+                          <Mail size={20} strokeWidth={2.2} />
+                        </div>
+                        <div>
+                          <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                            EMAIL INQUIRIES
+                          </span>
+                          <span className="block text-base font-extrabold text-[#0B2A63] group-hover:text-[#1479F5] transition-colors">
+                            {effEmail}
+                          </span>
+                          <span className="block text-xs text-slate-500 font-medium">{effHours}</span>
+                        </div>
+                      </div>
+                      <ChevronRight size={18} className="text-[#1479F5] group-hover:translate-x-0.5 transition-transform flex-shrink-0 ml-2" />
+                    </a>
+
+                    {/* Office Row */}
+                    {effAddress ? (
+                      <div className="flex items-center justify-between p-4.5 rounded-2xl bg-white border border-slate-200/90">
+                        <div className="flex items-center gap-4">
+                          <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#1479F5] flex items-center justify-center flex-shrink-0 shadow-2xs">
+                            <MapPin size={20} strokeWidth={2.2} />
+                          </div>
+                          <div>
+                            <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                              BUSINESS ADDRESS
+                            </span>
+                            <span className="block text-base font-extrabold text-[#0B2A63]">
+                              {businessInfo.legalName || 'NimuFly Enterprises'}
+                            </span>
+                            <span className="block text-xs text-slate-500 font-medium">{effAddress}</span>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between p-4.5 rounded-2xl bg-white border border-slate-200/90">
+                        <div className="flex items-center gap-4">
+                          <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#1479F5] flex items-center justify-center flex-shrink-0 shadow-2xs">
+                            <MapPin size={20} strokeWidth={2.2} />
+                          </div>
+                          <div>
+                            <span className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                              BUSINESS ADDRESS
+                            </span>
+                            <span className="block text-sm font-bold text-slate-600">Online Visa &amp; Documentation Desk</span>
+                            <span className="block text-xs text-slate-400 font-medium">
+                              Registered street address pending business profile update.
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           </div>
 

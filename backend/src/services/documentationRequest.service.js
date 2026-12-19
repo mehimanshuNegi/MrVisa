@@ -12,6 +12,7 @@ import { auditService } from './audit.service.js';
 import { pricingService } from './pricing.service.js';
 import { verificationService } from './verification.service.js';
 import { documentService, resolveUploadSessionToken } from './document.service.js';
+import { siteSettingsService } from './siteSettings.service.js';
 import {
   AUDIT_ACTIONS,
   AUDIT_ENTITIES,
@@ -25,6 +26,16 @@ import {
 import { assertPaymentSatisfiedWithRecord } from '../constants/paymentPolicy.js';
 import { ROLES } from '../constants/roles.js';
 import { escapeRegex } from '../utils/sanitize.js';
+import {
+  normalizeDocumentationField,
+  stripHiddenConditionalDetails,
+  validateDynamicDetailsAndDocs
+} from '../utils/documentationEngine.js';
+import { hydrateServiceWithPhase7Template } from '../constants/documentationTemplates.js';
+import {
+  protectSensitiveDocumentationDetails,
+  decryptSensitivePayload
+} from '../utils/fieldEncryption.js';
 
 class DocumentationRequestService {
   async _resolveActiveService(serviceIdentifier) {
@@ -40,7 +51,7 @@ class DocumentationRequestService {
     if (!service || service.isDeleted) {
       throw ApiError.notFound('Documentation service not found.');
     }
-    if (!service.isActive) {
+    if (!service.isActive || service.isComingSoon || String(service.slug || '').toLowerCase() === 'gst') {
       throw ApiError.badRequest(`'${service.title}' is currently unavailable for ordering.`);
     }
     return service;
@@ -48,6 +59,7 @@ class DocumentationRequestService {
 
   async quoteRequest({ serviceId, serviceSlug, slug, quantity = 1 }) {
     const service = await this._resolveActiveService(serviceId || serviceSlug || slug);
+    const hydrated = hydrateServiceWithPhase7Template(service);
     const quote = pricingService.calculateServiceQuote({
       serviceType: 'DOCUMENTATION_SERVICE',
       serviceRecord: service,
@@ -58,6 +70,7 @@ class DocumentationRequestService {
       serviceSlug: service.slug,
       serviceTitle: service.title,
       processingTime: service.processingTime,
+      configVersion: Number(hydrated.configVersion || service.configVersion || 1),
       quote
     };
   }
@@ -72,74 +85,46 @@ class DocumentationRequestService {
   }
 
   _evaluateRequirementsAndDocs({ service, details = {}, documents = [] }) {
-    const missingFields = [];
-    const missingDocs = [];
-    const activeRequirements = Array.isArray(service?.requirements) && service.requirements.length > 0
-      ? service.requirements.filter((r) => r && r.isActive !== false)
-      : [];
+    const rawActive =
+      Array.isArray(service?.requirements) && service.requirements.length > 0
+        ? service.requirements.filter((r) => r && r.isActive !== false)
+        : [];
+    const activeRequirements = rawActive.map((r, i) => normalizeDocumentationField(r, i));
 
-    for (const reqItem of activeRequirements) {
-      if (reqItem.conditionField && reqItem.conditionValue) {
-        const cfKey = String(reqItem.conditionField);
-        const cfLower = cfKey.toLowerCase();
-        const rawFieldVal = Object.prototype.hasOwnProperty.call(details, cfKey)
-          ? details[cfKey]
-          : (Object.prototype.hasOwnProperty.call(details, cfLower) ? details[cfLower] : '');
-        const fieldVal = this._normalizeDetailValue(rawFieldVal).toLowerCase();
-        const targets = String(reqItem.conditionValue)
-          .split(',')
-          .map((v) => v.trim().toLowerCase())
-          .filter(Boolean);
-        const matchesCondition = fieldVal && targets.some((target) => fieldVal === target || fieldVal.includes(target));
-        if (!matchesCondition) {
-          continue;
-        }
-      }
+    const stripped = stripHiddenConditionalDetails(activeRequirements, details, documents);
+    const validation = validateDynamicDetailsAndDocs({
+      fields: activeRequirements,
+      details: stripped.details,
+      documents: stripped.documents,
+      validateEmailFn: validateEmail,
+      validatePhoneFn: validatePhone
+    });
 
-      const isRequired = reqItem.required !== false && reqItem.isRequired !== false;
-      if (!isRequired) continue;
-
-      const inputType = String(reqItem.inputType || 'file').trim().toLowerCase();
-      if (inputType === 'file') {
-        const reqTitleLower = String(reqItem.title || '').toLowerCase().trim();
-        const reqIdStr = reqItem._id ? reqItem._id.toString() : String(reqItem.id || '').trim();
-        const hasUploaded = documents.some((doc) => {
-          if (!doc || (!doc.storageKey && !doc.documentId)) return false;
-          if (reqIdStr && doc.requirementKey && String(doc.requirementKey) === reqIdStr) return true;
-          const docTypeLower = String(doc.documentType || doc.title || doc.name || '').toLowerCase().trim();
-          return Boolean(
-            docTypeLower &&
-            reqTitleLower &&
-            (docTypeLower === reqTitleLower || docTypeLower.includes(reqTitleLower) || reqTitleLower.includes(docTypeLower))
-          );
-        });
-        if (!hasUploaded) {
-          missingDocs.push(reqItem.title);
-        }
-      } else {
-        const idKey = reqItem._id ? reqItem._id.toString() : (reqItem.id || reqItem.title);
-        const titleKey = reqItem.title;
-        const slugKey = String(reqItem.title || '').toLowerCase().replace(/[^a-z0-9]/g, '_');
-        const val = Object.prototype.hasOwnProperty.call(details, idKey)
-          ? details[idKey]
-          : (Object.prototype.hasOwnProperty.call(details, titleKey)
-              ? details[titleKey]
-              : (Object.prototype.hasOwnProperty.call(details, slugKey) ? details[slugKey] : undefined));
-        const valStr = this._normalizeDetailValue(val);
-        if (!valStr) {
-          missingFields.push(reqItem.title);
-        }
-      }
-    }
-
-    if (missingFields.length > 0 || missingDocs.length > 0) {
+    if (!validation.isValid) {
       const errorParts = [];
-      if (missingFields.length > 0) errorParts.push(`Required fields missing: ${missingFields.join(', ')}`);
-      if (missingDocs.length > 0) errorParts.push(`Required documents missing: ${missingDocs.join(', ')}`);
-      throw ApiError.badRequest(`Cannot submit documentation order: ${errorParts.join('; ')}`);
+      if (validation.missingFields.length > 0) {
+        errorParts.push(`Required fields missing: ${validation.missingFields.join(', ')}`);
+      }
+      if (validation.missingDocs.length > 0) {
+        errorParts.push(`Required documents missing: ${validation.missingDocs.join(', ')}`);
+      }
+      const otherErrors = Object.entries(validation.fieldErrors)
+        .filter(([, msg]) => !/is required|Please upload/i.test(msg))
+        .map(([, msg]) => msg);
+      if (otherErrors.length > 0) {
+        errorParts.push(...otherErrors);
+      }
+      throw ApiError.badRequest(
+        `Cannot submit documentation order: ${errorParts.join('; ')}`,
+        Object.entries(validation.fieldErrors).map(([field, message]) => ({ field, message }))
+      );
     }
 
-    return activeRequirements;
+    return {
+      activeRequirements,
+      cleanedDetails: stripped.details,
+      cleanedDocuments: stripped.documents
+    };
   }
 
   /**
@@ -193,6 +178,8 @@ class DocumentationRequestService {
 
     // 3. Resolve active documentation service and calculate authoritative quote
     const service = await this._resolveActiveService(data.serviceId || data.serviceSlug || data.slug);
+    const hydratedService = hydrateServiceWithPhase7Template(service);
+    const currentConfigVersion = Number(hydratedService.configVersion || service.configVersion || 1);
     const quote = pricingService.calculateServiceQuote({
       serviceType: 'DOCUMENTATION_SERVICE',
       serviceRecord: service,
@@ -205,8 +192,39 @@ class DocumentationRequestService {
       expectedPricingUpdatedAt: data.expectedPricingUpdatedAt
     });
 
-    // 4. Evaluate dynamic fields & required documents
-    const details = data.details || {};
+    if (
+      data.expectedConfigVersion !== undefined &&
+      data.expectedConfigVersion !== null &&
+      Number(data.expectedConfigVersion) !== currentConfigVersion
+    ) {
+      throw ApiError.conflict(
+        'This documentation service configuration was updated while you were completing the form. Please review the updated fields before checkout.',
+        [
+          {
+            code: 'CONFIG_CHANGED',
+            latestConfigVersion: currentConfigVersion,
+            latestService: hydratedService,
+            latestQuote: quote
+          }
+        ]
+      );
+    }
+
+    if (data.legalConsent && data.legalConsent.accepted === false) {
+      throw ApiError.badRequest('Explicit acceptance of Terms & Conditions, Privacy Policy, and Refund Policy is required.');
+    }
+
+    // Legal publication readiness gate: blocks unrestricted commercial production when mandatory policies are drafts,
+    // while keeping restricted owner testing (HOSTED_TEST_MODE=true) and development functional.
+    const legalPolicyState = await siteSettingsService.assertCommercialLegalReadiness();
+    if (legalPolicyState.isUnrestrictedProduction && !data.legalConsent?.accepted) {
+      throw ApiError.badRequest(
+        'Explicit acceptance of published Terms & Conditions, Privacy Policy, and Refund Policy is required.'
+      );
+    }
+
+    // 4. Evaluate dynamic fields & required documents (stripping hidden/inactive conditional items)
+    const rawDetails = data.details || {};
     const incomingDocuments = Array.isArray(data.documents)
       ? data.documents.map((d) => ({
           documentId: d.documentId || d._id || d.id || '',
@@ -221,10 +239,20 @@ class DocumentationRequestService {
         }))
       : [];
 
-    const activeRequirements = this._evaluateRequirementsAndDocs({
-      service,
-      details,
+    const { activeRequirements, cleanedDetails, cleanedDocuments } = this._evaluateRequirementsAndDocs({
+      service: hydratedService,
+      details: rawDetails,
       documents: incomingDocuments
+    });
+
+    const {
+      sanitizedDetails,
+      detailsMasked,
+      sensitiveDetailsEncrypted
+    } = protectSensitiveDocumentationDetails({
+      fields: activeRequirements,
+      details: cleanedDetails,
+      aadContext: `documentation:${checkoutSessionId}`
     });
 
     // 5. Verify & lock CHECKOUT_OTP bound to DOCUMENTATION service & checkoutSessionId
@@ -281,6 +309,26 @@ class DocumentationRequestService {
       const requirementsSnapshot = activeRequirements.map((r) =>
         typeof r.toObject === 'function' ? r.toObject() : { ...r }
       );
+      const sectionsSnapshot = Array.isArray(hydratedService.sections) ? hydratedService.sections : [];
+      // Record authoritative server-side policy versions & statuses rather than client-spoofed strings
+      const legalConsentSnapshot = data.legalConsent
+        ? {
+            accepted: Boolean(data.legalConsent.accepted),
+            termsAccepted: Boolean(data.legalConsent.termsAccepted ?? data.legalConsent.accepted),
+            privacyAccepted: Boolean(data.legalConsent.privacyAccepted ?? data.legalConsent.accepted),
+            refundAccepted: Boolean(data.legalConsent.refundAccepted ?? data.legalConsent.accepted),
+            dataProcessingAccepted: Boolean(data.legalConsent.dataProcessingAccepted ?? data.legalConsent.accepted),
+            termsVersion: legalPolicyState.termsVersion,
+            termsStatus: legalPolicyState.termsStatus,
+            privacyVersion: legalPolicyState.privacyVersion,
+            privacyStatus: legalPolicyState.privacyStatus,
+            refundVersion: legalPolicyState.refundVersion,
+            refundStatus: legalPolicyState.refundStatus,
+            disclaimerVersion: legalPolicyState.disclaimerVersion,
+            acceptedAt: new Date(),
+            acceptedIp: req?.ip || ''
+          }
+        : null;
 
       createdRequest = await DocumentationRequest.create({
         requestId,
@@ -296,9 +344,14 @@ class DocumentationRequestService {
           email: normalizedEmail,
           phone: canonicalPhone
         },
-        details,
-        documents: incomingDocuments,
+        details: sanitizedDetails,
+        detailsMasked,
+        sensitiveDetailsEncrypted,
+        documents: cleanedDocuments,
         requirementsSnapshot,
+        configVersionSnapshot: currentConfigVersion,
+        sectionsSnapshot,
+        legalConsent: legalConsentSnapshot,
         governmentFee: quote.governmentFee,
         serviceFee: quote.serviceFee,
         totalAmount: quote.totalAmount,
@@ -320,7 +373,7 @@ class DocumentationRequestService {
         ]
       });
 
-      if (incomingDocuments.length > 0) {
+      if (cleanedDocuments.length > 0) {
         await verificationService.assertLockOwnership(otpLockRecord);
         const claimedDocs = await documentService.claimStagedDocumentsForResource({
           resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
@@ -328,10 +381,9 @@ class DocumentationRequestService {
           customerUser: user,
           uploadSessionToken,
           checkoutSessionId,
-          items: incomingDocuments
+          items: cleanedDocuments
         });
 
-        // Strip raw storageKey before mirroring summary inside order document array if needed; retain documentId
         createdRequest.documents = claimedDocs.map((doc) => ({
           documentId: doc._id,
           documentType: doc.documentType,
@@ -382,8 +434,9 @@ class DocumentationRequestService {
         newValues: {
           requestId: createdRequest.requestId,
           serviceSlug: service.slug,
+          configVersionSnapshot: currentConfigVersion,
           totalAmount: quote.totalAmount,
-          docCount: incomingDocuments.length
+          docCount: cleanedDocuments.length
         },
         req
       });
@@ -432,19 +485,37 @@ class DocumentationRequestService {
   /**
    * Fetch single request by ID, requestId, or referenceNumber
    */
-  async getRequestById(idOrRef) {
+  async getRequestById(idOrRef, { includeSensitiveForAdmin = false } = {}) {
     if (!idOrRef) return null;
     let request = null;
+    const selectClause = includeSensitiveForAdmin ? '+sensitiveDetailsEncrypted' : '';
     if (mongoose.Types.ObjectId.isValid(idOrRef)) {
-      request = await DocumentationRequest.findOne({ _id: idOrRef, isDeleted: false }).populate('service');
+      const q = DocumentationRequest.findOne({ _id: idOrRef, isDeleted: false }).populate('service');
+      request = selectClause && typeof q.select === 'function' ? await q.select(selectClause) : await q;
     }
     if (!request) {
       const refUpper = String(idOrRef).trim().toUpperCase();
-      request = await DocumentationRequest.findOne({
+      const q = DocumentationRequest.findOne({
         $or: [{ requestId: refUpper }, { referenceNumber: refUpper }],
         isDeleted: false
       }).populate('service');
+      request = selectClause && typeof q.select === 'function' ? await q.select(selectClause) : await q;
     }
+
+    if (request && includeSensitiveForAdmin) {
+      const plain = typeof request.toJSON === 'function' ? request.toJSON({ isAdmin: true }) : { ...request };
+      if (request.sensitiveDetailsEncrypted) {
+        const decrypted = decryptSensitivePayload(
+          request.sensitiveDetailsEncrypted,
+          `documentation:${request.checkoutSessionId || ''}`
+        );
+        if (decrypted) {
+          plain.detailsForStaff = { ...(plain.details || {}), ...decrypted };
+        }
+      }
+      return plain;
+    }
+
     return request;
   }
 

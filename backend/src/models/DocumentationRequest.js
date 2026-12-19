@@ -112,6 +112,15 @@ const documentationRequestSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.Mixed,
       default: {}
     },
+    detailsMasked: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {}
+    },
+    sensitiveDetailsEncrypted: {
+      type: String,
+      default: '',
+      select: false
+    },
     documents: {
       type: [requestedDocumentSchema],
       default: []
@@ -119,6 +128,18 @@ const documentationRequestSchema = new mongoose.Schema(
     requirementsSnapshot: {
       type: [mongoose.Schema.Types.Mixed],
       default: []
+    },
+    configVersionSnapshot: {
+      type: Number,
+      default: 1
+    },
+    sectionsSnapshot: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
+    },
+    legalConsent: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
     },
     price: {
       type: Number,
@@ -212,11 +233,29 @@ const documentationRequestSchema = new mongoose.Schema(
     timestamps: true,
     toJSON: {
       virtuals: true,
-      transform: (_, ret) => {
+      transform: (_, ret, options = {}) => {
+        const isAdmin = options?.isAdmin === true || options?.role === 'ADMIN' || options?.role === 'SUPER_ADMIN';
         ret.id = ret._id.toString();
         ret.referenceNumber = ret.referenceNumber || ret.requestId;
         delete ret.paymentLocks;
+        delete ret.sensitiveDetailsEncrypted;
         delete ret.__v;
+        if (!isAdmin) {
+          delete ret.adminNotes;
+          delete ret.checkoutSessionId;
+          delete ret.detailsForStaff;
+          if (ret.detailsMasked && typeof ret.detailsMasked === 'object' && Object.keys(ret.detailsMasked).length > 0) {
+            ret.details = ret.detailsMasked;
+          }
+          if (Array.isArray(ret.documents)) {
+            ret.documents = ret.documents.map((d) => {
+              if (!d || typeof d !== 'object') return d;
+              const copy = { ...d };
+              delete copy.storageKey;
+              return copy;
+            });
+          }
+        }
         return ret;
       }
     }

@@ -447,6 +447,10 @@ const applicationSchema = new mongoose.Schema(
         type: Date
       }
     },
+    legalConsent: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
     isDeleted: {
       type: Boolean,
       default: false,

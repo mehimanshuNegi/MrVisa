@@ -5,6 +5,7 @@
 
 import { apiClient, AUTH_CONTEXTS } from './apiClient.js';
 import { getUploadSessionToken } from './documentService.js';
+import { hydrateServiceWithPhase7Template } from '../constants/documentationTemplates.js';
 
 class DocumentationServiceApiClient {
   constructor() {
@@ -36,7 +37,7 @@ class DocumentationServiceApiClient {
     const promise = (async () => {
       try {
         const raw = await apiClient('/documentation-services', { params, authContext: AUTH_CONTEXTS.CUSTOMER });
-        const list = Array.isArray(raw) ? raw : raw?.data || [];
+        const list = (Array.isArray(raw) ? raw : raw?.data || []).map(hydrateServiceWithPhase7Template);
         this._publicCache.set(cacheKey, { data: list, at: Date.now() });
         return list;
       } finally {
@@ -53,7 +54,8 @@ class DocumentationServiceApiClient {
     const clean = String(slugOrId).trim().toLowerCase();
     try {
       const raw = await apiClient(`/documentation-services/${encodeURIComponent(clean)}`);
-      return raw?.data || raw;
+      const item = raw?.data || raw;
+      return item ? hydrateServiceWithPhase7Template(item) : null;
     } catch (err) {
       if (err?.status === 404) return null;
       throw err;

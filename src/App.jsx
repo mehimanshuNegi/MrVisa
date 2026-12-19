@@ -58,6 +58,8 @@ const AboutPage = lazyWithRetry(() => import('./pages/customer/AboutPage'));
 const ContactPage = lazyWithRetry(() => import('./pages/customer/ContactPage'));
 const PrivacyPolicyPage = lazyWithRetry(() => import('./pages/customer/PrivacyPolicyPage'));
 const TermsPage = lazyWithRetry(() => import('./pages/customer/TermsPage'));
+const RefundPolicyPage = lazyWithRetry(() => import('./pages/customer/RefundPolicyPage'));
+const DisclaimerPage = lazyWithRetry(() => import('./pages/customer/DisclaimerPage'));
 const AccountPage = lazyWithRetry(() => import('./pages/customer/AccountPage'));
 const DocumentationPage = lazyWithRetry(() => import('./pages/customer/DocumentationPage'));
 const DocumentationDetailPage = lazyWithRetry(() => import('./pages/customer/DocumentationDetailPage'));
@@ -79,6 +81,7 @@ const AdminDocumentationPage = lazyWithRetry(() => import('./pages/admin/AdminDo
 const AdminDummyTicketsPage = lazyWithRetry(() => import('./pages/admin/AdminDummyTicketsPage'));
 const AdminHotelPage = lazyWithRetry(() => import('./pages/admin/AdminHotelPage'));
 const AdminSupportPage = lazyWithRetry(() => import('./pages/admin/AdminSupportPage'));
+const AdminSettingsPage = lazyWithRetry(() => import('./pages/admin/AdminSettingsPage'));
 
 function RoutePageFallback() {
   return (
@@ -143,7 +146,11 @@ function AppContent() {
               <Route path="/privacy" element={<PrivacyPolicyPage />} />
               <Route path="/privacy-policy" element={<PrivacyPolicyPage />} />
               <Route path="/terms" element={<TermsPage />} />
+              <Route path="/terms-and-conditions" element={<TermsPage />} />
               <Route path="/terms-of-service" element={<TermsPage />} />
+              <Route path="/refund-policy" element={<RefundPolicyPage />} />
+              <Route path="/cancellation-policy" element={<RefundPolicyPage />} />
+              <Route path="/disclaimer" element={<DisclaimerPage />} />
 
               {/* Documentation Routes */}
               <Route path="/documentation" element={<DocumentationPage />} />
@@ -168,6 +175,7 @@ function AppContent() {
                 <Route path="dummy-tickets" element={<AdminDummyTicketsPage />} />
                 <Route path="hotel" element={<AdminHotelPage />} />
                 <Route path="support" element={<AdminSupportPage />} />
+                <Route path="settings" element={<AdminSettingsPage />} />
               </Route>
 
               {/* Fallback to Home */}

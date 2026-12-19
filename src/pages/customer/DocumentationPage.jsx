@@ -70,12 +70,10 @@ export default function DocumentationPage() {
       setIsLoading(true);
       setError(null);
       try {
-        const data = await documentationService.getAllServices({ status: 'ACTIVE' });
+        const data = await documentationService.getAllServices({ status: 'ACTIVE', includeComingSoon: true });
         if (isMounted) {
-          const nonGstServices = (Array.isArray(data) ? data : []).filter(
-            (s) => s.slug !== 'gst' && s.id !== 'gst' && !s.title?.toLowerCase().includes('gst')
-          );
-          setServices(nonGstServices);
+          const list = Array.isArray(data) ? data : [];
+          setServices(list);
         }
       } catch (err) {
         console.error('Failed to load documentation services:', err);
@@ -218,11 +216,12 @@ export default function DocumentationPage() {
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-3 xl:grid-cols-6 gap-4">
             {filteredServices.map((service) => {
               const slugKey = service.slug || '';
+              const isComingSoon = Boolean(service.isComingSoon || slugKey === 'gst' || service.isActive === false);
               const style = SERVICE_STYLE_MAP[slugKey] || {
-                badgeBg: 'bg-blue-50 text-[#2563EB]',
+                badgeBg: isComingSoon ? 'bg-amber-50 text-amber-600' : 'bg-blue-50 text-[#2563EB]',
                 icon: FileText,
                 fallbackDesc: service.shortDescription || service.description
               };
@@ -232,37 +231,46 @@ export default function DocumentationPage() {
                 <div
                   key={service.slug || service.id}
                   onClick={() => navigate(`/documentation/${service.slug}`)}
-                  className="bg-white rounded-2xl p-5 border border-slate-200/90 hover:border-[#2563EB]/40 shadow-xs hover:shadow-md transition-all duration-200 flex flex-col justify-between group cursor-pointer"
+                  className={`bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs flex flex-col justify-between group cursor-pointer transition-all duration-200 ${
+                    isComingSoon
+                      ? 'opacity-85 hover:border-amber-300'
+                      : 'hover:border-[#2563EB]/40 hover:shadow-md'
+                  }`}
                 >
                   <div>
-                    {/* Top Icon Badge */}
-                    <div className={`w-10 h-10 rounded-2xl ${style.badgeBg} flex items-center justify-center mb-4 group-hover:scale-105 transition-transform flex-shrink-0 shadow-2xs`}>
-                      <IconComp size={20} strokeWidth={2.2} />
+                    <div className="flex items-start justify-between gap-2 mb-4">
+                      <div className={`w-10 h-10 rounded-2xl ${style.badgeBg} flex items-center justify-center flex-shrink-0 shadow-2xs`}>
+                        <IconComp size={20} strokeWidth={2.2} />
+                      </div>
+                      {isComingSoon && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
+                          Coming Soon
+                        </span>
+                      )}
                     </div>
 
-                    {/* Title */}
                     <h3 className="text-sm sm:text-base font-extrabold text-[#082B61] leading-snug group-hover:text-[#2563EB] transition-colors mb-2 min-h-[40px]">
                       {service.title}
                     </h3>
 
-                    {/* Description */}
                     <p className="text-xs text-slate-500 line-clamp-3 leading-relaxed mb-4">
                       {service.shortDescription || service.description || style.fallbackDesc}
                     </p>
                   </div>
 
-                    {/* Card Footer: Transparent Total Fee + View Details */}
                   <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
                     <div>
                       <span className="text-[11px] font-extrabold text-[#082B61] block">
-                        ₹{Number(
-                          service.totalFee !== undefined
-                            ? service.totalFee
-                            : Number(service.governmentFee || 0) + Number(service.serviceFee || 0) + Number(service.additionalCharges || 0)
-                        ).toLocaleString('en-IN')}
+                        {isComingSoon
+                          ? 'Pricing Pending'
+                          : `₹${Number(
+                              service.totalFee !== undefined
+                                ? service.totalFee
+                                : Number(service.governmentFee || 0) + Number(service.serviceFee || 0) + Number(service.additionalCharges || 0)
+                            ).toLocaleString('en-IN')}`}
                       </span>
                       <span className="text-[10px] font-bold text-[#2563EB] group-hover:text-[#082B61] transition-colors flex items-center gap-1">
-                        View Details <ArrowRight size={11} className="group-hover:translate-x-0.5 transition-transform" />
+                        {isComingSoon ? 'Status & Info' : 'View Details'} <ArrowRight size={11} />
                       </span>
                     </div>
 

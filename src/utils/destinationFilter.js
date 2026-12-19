@@ -250,7 +250,7 @@ export function searchCountryDestinations({
         flagUrl: country.flagUrl || associatedVisa?.flagUrl || '',
         visaType: associatedVisa?.visaType || 'Visa Available',
         price: associatedVisa?.price || '',
-        processingTime: associatedVisa?.processingTime || 'Fast Processing',
+        processingTime: associatedVisa?.processingTime || '',
         stayPeriod: associatedVisa?.stayPeriod || '',
         image: country.image || associatedVisa?.image || ''
       });

@@ -21,6 +21,11 @@ import {
   FileCheck2
 } from 'lucide-react';
 import { visaService, countryService } from '../../services';
+import {
+  DEFAULT_VISA_PROCESSING_FALLBACK,
+  VISA_PROCESSING_DISCLAIMER,
+  formatVisaProcessingTime
+} from '../../utils/visaTimeline';
 
 export default function CountryDetailPage() {
   const { country: countryParam, visaId: visaParam } = useParams();
@@ -253,21 +258,23 @@ export default function CountryDetailPage() {
     validity = '90 Days',
     stayPeriod = '60 Days',
     entryType = 'Single Entry',
-    processingTime = '3–5 Days',
-    guaranteedDate = '',
+    processingTime = '',
     shortDescription,
     documentsRequired = [],
     faqs = []
   } = destination;
 
-  const estimatedTimelineText = guaranteedDate || `Approx. ${processingTime} (subject to authority review)`;
+  const processingTimeDisplay = formatVisaProcessingTime(processingTime);
+  const hasSpecificProcessingTime = processingTimeDisplay !== DEFAULT_VISA_PROCESSING_FALLBACK;
 
   // Combined FAQs
   const allFaqs = [
     ...faqs,
     {
-      q: `What is the estimated processing timeline for ${displayName}?`,
-      a: `Estimated processing window is ${estimatedTimelineText}. Final approval timelines and decisions remain solely with the respective embassy, consulate, or immigration authority.`
+      q: `What is the estimated processing time for ${displayName}?`,
+      a: hasSpecificProcessingTime
+        ? `Estimated processing time is ${processingTimeDisplay}. ${VISA_PROCESSING_DISCLAIMER}`
+        : `${DEFAULT_VISA_PROCESSING_FALLBACK}. ${VISA_PROCESSING_DISCLAIMER}`
     },
     {
       q: 'Do I need to visit any embassy or physical visa center?',
@@ -711,7 +718,7 @@ export default function CountryDetailPage() {
                       </p>
                     </div>
                     <div className="mt-4 pt-3 border-t border-slate-100 text-[11px] font-bold text-[#2563EB]">
-                      {processingTime}
+                      {processingTimeDisplay}
                     </div>
                   </div>
 
@@ -736,7 +743,7 @@ export default function CountryDetailPage() {
                 </div>
               </div>
 
-              {/* 6. GUARANTEE / DELIVERY SECTION */}
+              {/* 6. ESTIMATED PROCESSING & FEE COLLECTION SECTION */}
               <div className="mt-10 rounded-3xl bg-gradient-to-br from-[#082B61] to-[#123B7A] text-white p-7 sm:p-9 shadow-xl relative overflow-hidden">
                 <div className="absolute right-0 top-0 translate-x-10 -translate-y-10 w-72 h-72 bg-[#2563EB]/30 rounded-full blur-3xl pointer-events-none" />
                 
@@ -747,10 +754,20 @@ export default function CountryDetailPage() {
                   </div>
 
                   <h3 className="text-2xl sm:text-3xl font-black tracking-tight leading-tight text-white">
-                    Estimated timeline: <span className="text-[#60A5FA]">{estimatedTimelineText}</span>
+                    {hasSpecificProcessingTime ? (
+                      <>
+                        Estimated processing time: <span className="text-[#60A5FA]">{processingTimeDisplay}</span>
+                      </>
+                    ) : (
+                      <span className="text-[#60A5FA]">{DEFAULT_VISA_PROCESSING_FALLBACK}</span>
+                    )}
                   </h3>
 
-                  <p className="text-sm text-slate-200 mt-2 font-medium leading-relaxed">
+                  <p className="text-sm font-semibold text-blue-100 mt-1.5">
+                    {VISA_PROCESSING_DISCLAIMER}
+                  </p>
+
+                  <p className="text-sm text-slate-200 mt-3 font-medium leading-relaxed">
                     Government/embassy fees are collected upfront for filing, while NimuFly service fees become payable only after your visa is issued. All visa decisions rest with the issuing government authority.
                   </p>
 
@@ -890,15 +907,18 @@ export default function CountryDetailPage() {
             
             <div className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/90 shadow-[0_8px_30px_rgba(8,43,97,0.06)]">
               
-              {/* Delivery Schedule Pill */}
+              {/* Estimated Processing Time Pill */}
               <div className="p-3.5 rounded-2xl bg-[#F5F9FF] border border-[#2563EB]/25 mb-6 flex items-start gap-3">
                 <Clock size={18} className="text-[#2563EB] flex-shrink-0 mt-0.5" />
                 <div>
                   <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
-                    Estimated Processing
+                    Estimated Processing Time
                   </div>
                   <div className="text-sm font-black text-[#082B61]">
-                    {estimatedTimelineText}
+                    {processingTimeDisplay}
+                  </div>
+                  <div className="text-[11px] font-medium text-slate-500 mt-0.5">
+                    {VISA_PROCESSING_DISCLAIMER}
                   </div>
                 </div>
               </div>

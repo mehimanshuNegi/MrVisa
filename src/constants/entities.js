@@ -21,7 +21,7 @@ export function createVisa({
   validity = '30 Days',
   stayPeriod = '30 Days',
   entryType = 'Single Entry',
-  processingTime = '24–48 Hours',
+  processingTime = '',
   guaranteedDate = '',
   availability = 'Available',
   documentCategory = 'Only Passport',

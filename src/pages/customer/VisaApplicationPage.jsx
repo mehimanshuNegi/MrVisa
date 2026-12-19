@@ -26,6 +26,10 @@ import { useAuth } from '../../context/AuthContext';
 import PassportPhotoUploadCard from '../../components/visa/PassportPhotoUploadCard';
 import { getSafePhotoUploadErrorMessage } from '../../utils/photoUploadError';
 import {
+  DEFAULT_VISA_PROCESSING_FALLBACK,
+  formatVisaProcessingTime
+} from '../../utils/visaTimeline';
+import {
   validateName,
   validateFullName,
   validateFirstName,
@@ -1124,9 +1128,10 @@ export default function VisaApplicationPage() {
     flagUrl = '',
     flagEmoji = '🌍',
     visaType = 'E-Visa',
-    stayPeriod = '60 Days',
-    guaranteedDate = destination?.processingTime || 'Within embassy processing window'
+    stayPeriod = '60 Days'
   } = destination || {};
+  const processingTimeDisplay = formatVisaProcessingTime(destination?.processingTime);
+  const hasSpecificProcessingTime = processingTimeDisplay !== DEFAULT_VISA_PROCESSING_FALLBACK;
 
   const visaBackLink = countryParam && visaParam
     ? `/visa/${countryParam}/${visaParam}`
@@ -3249,8 +3254,8 @@ export default function VisaApplicationPage() {
           status: APPLICATION_STATUS.APPLICATION_RECEIVED,
           requiredAction: REQUIRED_ACTION.NONE,
           adminMessage: 'Application submitted.',
-          expectedDate: guaranteedDate,
-          expectedCompletion: guaranteedDate,
+          expectedDate: processingTimeDisplay,
+          expectedCompletion: processingTimeDisplay,
           amountPaid: `₹${totalEmbassyFee.toLocaleString('en-IN')}`,
           amount: `₹${totalFee.toLocaleString('en-IN')}`,
           additionalInformation: additionalInformation.trim(),
@@ -6095,7 +6100,7 @@ export default function VisaApplicationPage() {
                               </span>
                             </div>
                             <span className="text-xs text-slate-500 font-semibold block mt-0.5">
-                              {stayPeriod} stay • Guaranteed processing by {guaranteedDate}
+                              {stayPeriod} stay • {hasSpecificProcessingTime ? `Est. processing time: ${processingTimeDisplay}` : processingTimeDisplay}
                             </span>
                           </div>
                         </div>

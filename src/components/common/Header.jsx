@@ -20,6 +20,7 @@ import {
 import { countryService, visaService, documentationService, searchCountryDestinations } from '../../services';
 import { useFilter } from '../../context/FilterContext';
 import { useAuth } from '../../context/AuthContext';
+import { formatVisaProcessingTime } from '../../utils/visaTimeline';
 
 const DOC_ICON_MAP = {
   FileText,
@@ -279,7 +280,7 @@ export default function Header() {
                       <div className="flex items-center gap-1.5 text-[10.5px] sm:text-[11px] text-slate-500 font-medium truncate mt-0.5">
                         <span className="font-semibold text-slate-600">{item.visaType || 'E-Visa'}</span>
                         <span>•</span>
-                        <span>{item.processingTime || 'Fast Processing'}</span>
+                        <span>{formatVisaProcessingTime(item.processingTime)}</span>
                         {item.stayPeriod && (
                           <>
                             <span>•</span>

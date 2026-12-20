@@ -146,7 +146,31 @@ export const MAX_OCR_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB OCR upload lim
 export const MAX_OCR_QUEUE_DEPTH = 2;
 export const MAX_OCR_QUEUED_BYTES = 12 * 1024 * 1024; // 12 MB cumulative queued payload cap
 export const OCR_WORK_MAX_SIDE = 1280; // Tuned working dimension preserving MRZ & reducing child RSS
-export const OCR_EXECUTION_TIMEOUT_MS = 25000;
+const rawOcrTimeoutMs = parseInt(process.env.OCR_EXECUTION_TIMEOUT_MS || '', 10);
+// Default 45s sits safely below the 60s frontend HTTP timeout while giving CPU-constrained
+// containers (e.g. Render Starter) headroom for worker startup + ONNX load + fallback pass.
+export const OCR_EXECUTION_TIMEOUT_MS =
+  Number.isFinite(rawOcrTimeoutMs) && rawOcrTimeoutMs >= 10000 && rawOcrTimeoutMs <= 55000
+    ? rawOcrTimeoutMs
+    : 45000;
+const OCR_MIN_ROTATION_REMAINING_MS = 10000;
+
+function throwIfOcrAborted(signal) {
+  if (signal?.aborted) {
+    const abortErr = ApiError.serviceUnavailable('Passport OCR operation aborted.');
+    abortErr.code = 'OCR_ABORTED';
+    throw abortErr;
+  }
+}
+
+function isOcrAbortError(err, signal = null) {
+  return Boolean(
+    signal?.aborted ||
+    err?.code === 'OCR_ABORTED' ||
+    err?.code === 'OCR_TIMEOUT' ||
+    err?.code === 'OCR_CANCELLED'
+  );
+}
 
 // =========================================================================
 // PRODUCTION MEMORY OPTIMIZATIONS (Render 512MB RAM instance protection)
@@ -638,11 +662,19 @@ class PassportOcrService {
       });
     };
 
-    const sendInspect = (imgBuffer, signal = null) =>
-      sendCommand({ cmd: 'inspect', imageBase64: imgBuffer.toString('base64') }, signal);
+    const sendInspect = (imgBuffer, signal = null, cacheKey = '') =>
+      sendCommand(
+        { cmd: 'inspect', imageBase64: imgBuffer.toString('base64'), ...(cacheKey ? { cacheKey } : {}) },
+        signal
+      );
 
-    const sendRecognize = (imgBuffer, signal = null, prepMode = 'raw') =>
-      sendCommand({ cmd: 'recognize', prepMode, imageBase64: imgBuffer.toString('base64') }, signal);
+    const sendRecognize = (imgBuffer, signal = null, prepMode = 'raw', cacheKey = '') =>
+      sendCommand(
+        cacheKey
+          ? { cmd: 'recognize', prepMode, cacheKey }
+          : { cmd: 'recognize', prepMode, imageBase64: imgBuffer.toString('base64') },
+        signal
+      );
 
     const closeWorker = async () => {
       if (closed) return;
@@ -673,7 +705,8 @@ class PassportOcrService {
     }
     return await this.ocrLock.runExclusive(async (opSignal) => {
       const session = this._spawnIsolatedWorker();
-      return await ocrSessionStorage.run({ session, opSignal }, async () => {
+      const deadlineAt = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
+      return await ocrSessionStorage.run({ session, opSignal, deadlineAt, cachedImageKey: '' }, async () => {
         try {
           return await fn(session, opSignal);
         } finally {
@@ -690,7 +723,13 @@ class PassportOcrService {
     const activeSessionCtx = ocrSessionStorage.getStore();
     if (activeSessionCtx?.session && typeof activeSessionCtx.session.sendInspect === 'function') {
       try {
-        const workerInspect = await activeSessionCtx.session.sendInspect(buffer, activeSessionCtx.opSignal || null);
+        const nextCacheKey = `img_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const workerInspect = await activeSessionCtx.session.sendInspect(
+          buffer,
+          activeSessionCtx.opSignal || null,
+          nextCacheKey
+        );
+        activeSessionCtx.cachedImageKey = workerInspect?.cachedImageKey || '';
         const q = workerInspect?.quality || {
           ok: false,
           width: 0,
@@ -853,8 +892,9 @@ class PassportOcrService {
           throw abortErr;
         }
 
-        logger.info(`[OCR Execution] recognizeEncoded started (isolated worker): size=${buffer.length} bytes, prepMode=${prepMode}, orig=${meta.width}x${meta.height}`);
-        const sendPromise = workerSession.sendRecognize(buffer, execSignal, prepMode);
+        const activeCacheKey = ocrSessionStorage.getStore()?.cachedImageKey || '';
+        logger.info(`[OCR Execution] recognizeEncoded started (isolated worker): size=${buffer.length} bytes, prepMode=${prepMode}, orig=${meta.width}x${meta.height}, cached=${Boolean(activeCacheKey)}`);
+        const sendPromise = workerSession.sendRecognize(buffer, execSignal, prepMode, activeCacheKey);
         sendPromise.catch(() => {});
         let workerRes;
         if (execSignal) {
@@ -896,6 +936,9 @@ class PassportOcrService {
         logger.info(`[OCR Result] recognizeEncoded completed in ${Date.now() - startTime}ms: detectedLines=${lines.length}, childRssMB=${workerRes.childRssMB}`);
         return { lines, fullText, error: null, childRssMB: workerRes.childRssMB };
       } catch (err) {
+        if (isOcrAbortError(err, execSignal)) {
+          throw err;
+        }
         this.lastOcrError = err?.message || String(err);
         if (err?.statusCode === 400 || err?.statusCode === 503) {
           throw err;
@@ -972,12 +1015,19 @@ class PassportOcrService {
       };
     }
 
+    const activeCtx = ocrSessionStorage.getStore();
+    const opSignal = activeCtx?.opSignal || null;
+    const deadlineAt = activeCtx?.deadlineAt || 0;
+    const getRemainingMs = () => (deadlineAt > 0 ? deadlineAt - Date.now() : Infinity);
+
     // Stage 2 & 3: Run OCR
     let ocrText = '';
     let mrzLines = [];
     let parsedMrz = null;
 
-    // ATTEMPT 1: Raw image OCR (prep runs inside worker)
+    throwIfOcrAborted(opSignal);
+
+    // ATTEMPT 1: Raw image OCR (reuses worker's normalized <=1280px cache when available)
     try {
       const rawOcr = await this.recognizeText(imageBuffer, { prepMode: 'raw' });
       ocrText = rawOcr.fullText;
@@ -986,8 +1036,11 @@ class PassportOcrService {
         parsedMrz = parseTd3Mrz(mrzLines[0], mrzLines[1]);
       }
     } catch (err1) {
+      if (isOcrAbortError(err1, opSignal)) throw err1;
       logger.warn(`[OCR FRONT Attempt 1] Raw OCR notice: ${err1?.message}`);
     }
+
+    throwIfOcrAborted(opSignal);
 
     // ATTEMPT 2: Preprocessing + MRZ Crop + Sideways Rotation recovery if needed (all Sharp runs in worker)
     if (!parsedMrz || !parsedMrz.checks?.docNumber || !parsedMrz.checks?.expiry) {
@@ -1005,10 +1058,13 @@ class PassportOcrService {
           }
         }
       } catch (err2) {
+        if (isOcrAbortError(err2, opSignal)) throw err2;
         logger.warn(`[OCR FRONT Attempt 2] Preprocessed OCR notice: ${err2?.message}`);
       }
 
-      if (!parsedMrz) {
+      throwIfOcrAborted(opSignal);
+
+      if (!parsedMrz && getRemainingMs() > 4000) {
         try {
           logger.info(`[OCR FRONT MRZ Crop] Attempting dedicated bottom MRZ crop band inside worker...`);
           const cropOcr = await this.recognizeText(imageBuffer, { prepMode: 'cropMrz' });
@@ -1018,17 +1074,29 @@ class PassportOcrService {
             mrzLines = cropLines;
           }
         } catch (err3) {
+          if (isOcrAbortError(err3, opSignal)) throw err3;
           logger.warn(`[OCR FRONT Attempt 2 Crop] MRZ crop notice: ${err3?.message}`);
         }
       }
 
-      // Attempt 3: Recover sideways scans uploaded without EXIF orientation tags
+      throwIfOcrAborted(opSignal);
+
+      // Attempt 3: Recover sideways scans uploaded without EXIF orientation tags.
+      // Skip blind 90/270 rotations when the page is already landscape AND recognized as an upright front page,
+      // or when insufficient deadline remains.
       const isPortraitScan = (quality.height || 0) > (quality.width || 0);
+      const alreadyUprightFront = !isPortraitScan && detectPassportFront(ocrText).isFront;
       const needsOrientationRecovery =
-        (!parsedMrz && mrzLines.length < 2) ||
-        (isPortraitScan && (!parsedMrz?.checks?.docNumber || !parsedMrz?.checks?.expiry));
-      if (needsOrientationRecovery && quality.ok) {
+        !alreadyUprightFront &&
+        ((!parsedMrz && mrzLines.length < 2) ||
+          (isPortraitScan && (!parsedMrz?.checks?.docNumber || !parsedMrz?.checks?.expiry)));
+      if (needsOrientationRecovery && quality.ok && getRemainingMs() >= OCR_MIN_ROTATION_REMAINING_MS) {
         for (const rotMode of ['rotate270', 'rotate90']) {
+          throwIfOcrAborted(opSignal);
+          if (getRemainingMs() < OCR_MIN_ROTATION_REMAINING_MS) {
+            logger.info(`[OCR FRONT Rotation] Skipping ${rotMode}; insufficient remaining deadline (${getRemainingMs()}ms).`);
+            break;
+          }
           try {
             logger.info(`[OCR FRONT Rotation] Attempting ${rotMode} orientation recovery inside worker...`);
             const rotOcr = await this.recognizeText(imageBuffer, { prepMode: rotMode });
@@ -1044,11 +1112,14 @@ class PassportOcrService {
               if (rotValid) break;
             }
           } catch (errRot) {
+            if (isOcrAbortError(errRot, opSignal)) throw errRot;
             logger.warn(`[OCR FRONT ${rotMode}] Rotation notice: ${errRot?.message}`);
           }
         }
       }
     }
+
+    throwIfOcrAborted(opSignal);
 
     logger.info(`[OCR FRONT MRZ Parsing] linesExtracted=${mrzLines.length}, mrzParsed=${!!parsedMrz}, validDocCheck=${!!parsedMrz?.checks?.docNumber}`);
 
@@ -1389,7 +1460,8 @@ class PassportOcrService {
         }
 
         const session = this._spawnIsolatedWorker();
-        return await ocrSessionStorage.run({ session, opSignal }, async () => {
+        const deadlineAt = OCR_EXECUTION_TIMEOUT_MS > 0 ? Date.now() + OCR_EXECUTION_TIMEOUT_MS : 0;
+        return await ocrSessionStorage.run({ session, opSignal, deadlineAt, cachedImageKey: '' }, async () => {
           try {
             let firstPageResult = null;
 
@@ -1479,6 +1551,7 @@ class PassportOcrService {
                       }
                     } catch (backErr) {
                       otherImgBuffer = null;
+                      if (isOcrAbortError(backErr, opSignal)) throw backErr;
                       logger.warn(`[OCR FRONT PDF] Back page inspection notice: ${backErr?.message}`);
                     }
                   }
@@ -1819,7 +1892,8 @@ class PassportOcrService {
         }
 
         const session = this._spawnIsolatedWorker();
-        return await ocrSessionStorage.run({ session, opSignal }, async () => {
+        const deadlineAt = OCR_EXECUTION_TIMEOUT_MS > 0 ? Date.now() + OCR_EXECUTION_TIMEOUT_MS : 0;
+        return await ocrSessionStorage.run({ session, opSignal, deadlineAt, cachedImageKey: '' }, async () => {
           try {
             let firstPageResult = null;
 

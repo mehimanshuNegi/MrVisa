@@ -24,6 +24,21 @@ const OCR_WORK_MAX_SIDE = 1280;
 const OCR_DETECTION_MAX_SIDE = 768;
 
 let engine = null;
+let cachedWorkImage = null; // { key: string, buffer: Buffer } — single <=1280px normalized buffer to avoid redundant IPC/resize
+
+async function buildNormalizedWorkBuffer(imgBuf) {
+  const meta = await sharp(imgBuf, { limitInputPixels: MAX_OCR_INPUT_PIXELS }).metadata();
+  const oversized = (meta.width || 0) > OCR_WORK_MAX_SIDE || (meta.height || 0) > OCR_WORK_MAX_SIDE;
+  const supported = ['jpeg', 'png', 'webp'].includes(meta.format);
+  if (oversized || !supported || meta.orientation) {
+    return await sharp(imgBuf, { limitInputPixels: MAX_OCR_INPUT_PIXELS })
+      .rotate()
+      .resize({ width: OCR_WORK_MAX_SIDE, height: OCR_WORK_MAX_SIDE, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 90 })
+      .toBuffer();
+  }
+  return imgBuf;
+}
 
 async function getWorkerEngine() {
   if (engine) return engine;
@@ -89,17 +104,7 @@ async function prepareImageForRecognition(imgBuf, prepMode = 'raw') {
   }
 
   // Default ('raw' or direct buffer): auto-orient via EXIF & bound to OCR_WORK_MAX_SIDE
-  const meta = await sharp(imgBuf, { limitInputPixels: MAX_OCR_INPUT_PIXELS }).metadata();
-  const oversized = (meta.width || 0) > OCR_WORK_MAX_SIDE || (meta.height || 0) > OCR_WORK_MAX_SIDE;
-  const supported = ['jpeg', 'png', 'webp'].includes(meta.format);
-  if (oversized || !supported || meta.orientation) {
-    return await sharp(imgBuf, { limitInputPixels: MAX_OCR_INPUT_PIXELS })
-      .rotate()
-      .resize({ width: OCR_WORK_MAX_SIDE, height: OCR_WORK_MAX_SIDE, fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality: 90 })
-      .toBuffer();
-  }
-  return imgBuf;
+  return await buildNormalizedWorkBuffer(imgBuf);
 }
 
 const rl = readline.createInterface({
@@ -121,6 +126,7 @@ rl.on('line', async (line) => {
   }
 
   if (req.cmd === 'shutdown') {
+    cachedWorkImage = null;
     if (engine) {
       await engine.close().catch(() => {});
       engine = null;
@@ -154,8 +160,8 @@ rl.on('line', async (line) => {
         return;
       }
       const stats = await sharp(imgBuf, { limitInputPixels: MAX_OCR_INPUT_PIXELS }).stats();
-      imgBuf = null;
-
+      // Cache a single normalized <=1280px working buffer so subsequent OCR attempts skip
+      // repeated full-resolution base64 IPC and redundant EXIF/resize decoding.
       const issues = [];
       if (width < 350 || height < 250) {
         issues.push('INSUFFICIENT_RESOLUTION');
@@ -167,9 +173,23 @@ rl.on('line', async (line) => {
         else if (avgBrightness > 248) issues.push('VERY_BRIGHT');
       }
       const ok = issues.length === 0;
+      let cachedImageKey = '';
+      if (req.cacheKey && !issues.includes('INSUFFICIENT_RESOLUTION')) {
+        try {
+          const workBuf = await buildNormalizedWorkBuffer(imgBuf);
+          cachedWorkImage = { key: String(req.cacheKey), buffer: workBuf };
+          cachedImageKey = String(req.cacheKey);
+        } catch {
+          cachedWorkImage = null;
+        }
+      } else {
+        cachedWorkImage = null;
+      }
+      imgBuf = null;
       writeMsg({
         id: req.id,
         ok: true,
+        cachedImageKey,
         quality: {
           ok,
           width,
@@ -200,10 +220,21 @@ rl.on('line', async (line) => {
     const startMs = performance.now();
     try {
       const eng = await getWorkerEngine();
-      let imgBuf = Buffer.from(String(req.imageBase64 || ''), 'base64');
-      req.imageBase64 = null;
-      let preparedBuf = await prepareImageForRecognition(imgBuf, req.prepMode || 'raw');
-      if (preparedBuf !== imgBuf) {
+      let imgBuf = null;
+      const requestedCacheKey = req.cacheKey ? String(req.cacheKey) : '';
+      const usedCache = Boolean(requestedCacheKey && cachedWorkImage && cachedWorkImage.key === requestedCacheKey);
+      if (usedCache) {
+        imgBuf = cachedWorkImage.buffer;
+      } else {
+        imgBuf = Buffer.from(String(req.imageBase64 || ''), 'base64');
+        req.imageBase64 = null;
+      }
+      const prepMode = req.prepMode || 'raw';
+      // When reusing the already-normalized <=1280px working buffer, 'raw' skips redundant Sharp work
+      let preparedBuf = usedCache && prepMode === 'raw'
+        ? imgBuf
+        : await prepareImageForRecognition(imgBuf, prepMode);
+      if (!usedCache && preparedBuf !== imgBuf) {
         imgBuf = null;
       }
       const result = await eng.recognizeEncoded(preparedBuf, {
@@ -242,6 +273,7 @@ rl.on('line', async (line) => {
 });
 
 rl.on('close', async () => {
+  cachedWorkImage = null;
   if (engine) {
     await engine.close().catch(() => {});
     engine = null;

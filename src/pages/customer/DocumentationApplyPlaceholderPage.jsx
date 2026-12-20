@@ -705,7 +705,7 @@ export default function DocumentationApplyPlaceholderPage() {
         </div>
       </header>
 
-      <main className="max-w-4xl mx-auto px-4 sm:px-6 pt-7 space-y-6">
+      <div className="max-w-4xl mx-auto px-4 sm:px-6 pt-7 space-y-6">
         {/* Clean Step Progress Bar */}
         <nav aria-label="Application steps" className="bg-white border border-slate-200 rounded-2xl p-4">
           <ol className="grid grid-cols-3 gap-2 sm:gap-4">
@@ -837,20 +837,48 @@ export default function DocumentationApplyPlaceholderPage() {
                   {sectionName}
                 </h3>
                 <div className="space-y-5">
-                  {sectionFields.map((field) => (
-                    <DynamicFieldRenderer
-                      key={field.fieldId}
-                      field={field}
-                      value={details[field.fieldId]}
-                      onChange={(val) => handleFieldChange(field.fieldId, val)}
-                      requiredNow={Boolean(requiredMap[field.fieldId])}
-                      error={fieldErrors[field.fieldId] || ''}
-                      fieldErrors={fieldErrors}
-                      countryOptions={countryNames}
-                      allDetails={details}
-                      attachedDoc={uploadedDocs[field.fieldId] || null}
-                    />
-                  ))}
+                  {sectionFields.map((field) => {
+                    const purposeVal = String(details?.purpose_of_travel || '').trim();
+                    const visaTypeVal = (() => {
+                      const raw = details?.visa_type;
+                      if (typeof raw === 'string') return raw.trim();
+                      if (raw && typeof raw === 'object' && typeof raw.text === 'string') return raw.text.trim();
+                      return '';
+                    })();
+                    let contextualHint = '';
+                    if (field.fieldId === 'visa_type' && purposeVal && visaTypeVal) {
+                      const vLower = visaTypeVal.toLowerCase();
+                      if (purposeVal === 'Business' && vLower.includes('tourist')) {
+                        contextualHint = 'Note: Your travel purpose is set to Business, while the selected visa type mentions Tourist. Please review if you intended Business Visa.';
+                      } else if (purposeVal === 'Tourism' && (vLower.includes('business') || vLower.includes('student'))) {
+                        contextualHint = `Note: Your travel purpose is set to Tourism, while the selected visa type is "${visaTypeVal}". Please double-check your selection.`;
+                      } else if (purposeVal === 'Study' && (vLower.includes('tourist') || vLower.includes('business'))) {
+                        contextualHint = `Note: Your travel purpose is set to Study, while the selected visa type is "${visaTypeVal}". Please double-check your selection.`;
+                      } else if (purposeVal === 'Family Visit' && vLower.includes('business')) {
+                        contextualHint = 'Note: Your travel purpose is set to Family Visit, while the selected visa type mentions Business. Please review if needed.';
+                      }
+                    }
+                    return (
+                      <div key={field.fieldId} className="space-y-1.5">
+                        <DynamicFieldRenderer
+                          field={field}
+                          value={details[field.fieldId]}
+                          onChange={(val) => handleFieldChange(field.fieldId, val)}
+                          requiredNow={Boolean(requiredMap[field.fieldId])}
+                          error={fieldErrors[field.fieldId] || ''}
+                          fieldErrors={fieldErrors}
+                          countryOptions={countryNames}
+                          allDetails={details}
+                          attachedDoc={uploadedDocs[field.fieldId] || null}
+                        />
+                        {contextualHint && (
+                          <p className="text-[11.5px] font-medium text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg px-3 py-1.5">
+                            {contextualHint}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
             ))}
@@ -971,7 +999,7 @@ export default function DocumentationApplyPlaceholderPage() {
             </button>
           )}
         </div>
-      </main>
+      </div>
 
       {/* Mobile OTP Modal */}
       {otpModalOpen && (

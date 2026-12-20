@@ -225,9 +225,9 @@ export default function Header() {
     } else {
       isActive = location.pathname.startsWith(path);
     }
-    return `px-2 xl:px-3 py-1.5 text-[13px] font-semibold transition-all whitespace-nowrap cursor-pointer relative ${
+    return `px-2 2xl:px-3 py-1.5 text-[13px] font-semibold transition-all whitespace-nowrap cursor-pointer relative ${
       isActive
-        ? 'text-[#1479F5] font-bold after:content-[""] after:absolute after:bottom-[-6px] after:left-2 xl:after:left-3 after:right-2 xl:after:right-3 after:h-[2.5px] after:bg-[#1479F5] after:rounded-full'
+        ? 'text-[#1479F5] font-bold after:content-[""] after:absolute after:bottom-[-6px] after:left-2 2xl:after:left-3 after:right-2 2xl:after:right-3 after:h-[2.5px] after:bg-[#1479F5] after:rounded-full'
         : 'text-slate-600 hover:text-[#082B61]'
     }`;
   };
@@ -325,7 +325,7 @@ export default function Header() {
       */}
       <header className="sticky top-0 z-50 pt-2 sm:pt-3 pb-1 px-3 sm:px-6 lg:px-8 transition-all">
         <div className="max-w-[1400px] mx-auto">
-          <div className="bg-white/95 backdrop-blur-md rounded-2xl lg:rounded-full border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(8,43,97,0.07)] px-3.5 sm:px-5 lg:px-4 xl:px-7 h-[60px] sm:h-[64px] lg:h-[66px] flex items-center justify-between gap-2.5 xl:gap-6">
+          <div className="bg-white/95 backdrop-blur-md rounded-2xl lg:rounded-full border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(8,43,97,0.07)] px-3.5 sm:px-5 lg:px-4 xl:px-5 2xl:px-7 h-[60px] sm:h-[64px] lg:h-[66px] flex items-center justify-between gap-2 xl:gap-3 2xl:gap-6">
             
             {/* LEFT: NimuFly Unified Mascot + Typography Brand Lockup */}
             <Link
@@ -353,7 +353,7 @@ export default function Header() {
             </Link>
 
             {/* CENTER / NAVIGATION: Visa -> Documentation -> Dummy Tickets -> Travel Support -> About Us */}
-            <nav aria-label="Main Navigation" className="hidden lg:flex items-center gap-1 xl:gap-2">
+            <nav aria-label="Main Navigation" className="hidden lg:flex items-center gap-0.5 xl:gap-1 2xl:gap-2 min-w-0">
               <Link to="/visa" className={navLinkClass('/visa')}>
                 Visa
               </Link>
@@ -433,12 +433,14 @@ export default function Header() {
             </nav>
 
             {/* RIGHT: Compact Search Destinations | Have a Question? | My Account */}
-            <div className="hidden lg:flex items-center gap-2 xl:gap-3 flex-shrink-0">
+            <div className="hidden lg:flex items-center gap-1.5 xl:gap-2 2xl:gap-3 flex-shrink-0">
               {/* Search destinations pill */}
               <div className="relative" ref={desktopSearchRef}>
                 <div className="flex items-center h-[36px] pl-3 pr-1 bg-slate-50 hover:bg-slate-100 border border-slate-200/90 rounded-full shadow-2xs transition-all duration-200">
                   <Search size={13} strokeWidth={2.4} className="text-slate-400 flex-shrink-0" />
                   <input
+                    id="header-search-desktop"
+                    name="destinationSearchDesktop"
                     type="text"
                     value={searchQuery}
                     onFocus={() => {
@@ -451,8 +453,8 @@ export default function Header() {
                     }}
                     onKeyDown={handleKeyDown}
                     placeholder="Search visas..."
-                    className="bg-transparent border-none outline-none text-xs text-[#082B61] placeholder:text-slate-400 font-medium px-2 w-28 xl:w-40"
-                    aria-label="Search destinations"
+                    className="bg-transparent border-none outline-none text-xs text-[#082B61] placeholder:text-slate-400 font-medium px-2 w-24 xl:w-32 2xl:w-44"
+                    aria-label="Search visa destinations"
                     autoComplete="off"
                   />
                   {searchQuery && (
@@ -488,20 +490,21 @@ export default function Header() {
                 )}
               </div>
 
-              {/* Have a Question? / Ask a Question → */}
+              {/* Have a Question? / Ask a Question → (compact icon on lg/xl, full text on 2xl) */}
               <Link
                 to="/contact?ask=true"
-                className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded-full hover:bg-slate-50 transition-all text-left"
+                className="flex items-center gap-2 p-1 2xl:px-2.5 2xl:py-1 rounded-full hover:bg-slate-50 transition-all text-left flex-shrink-0"
                 aria-label="Ask a Question"
+                title="Have a Question? Ask a Question"
               >
-                <div className="w-7 h-7 rounded-full bg-[#EBF3FF] text-[#1479F5] flex items-center justify-center flex-shrink-0">
+                <div className="w-8 h-8 2xl:w-7 2xl:h-7 rounded-full bg-[#EBF3FF] text-[#1479F5] flex items-center justify-center flex-shrink-0">
                   <HelpCircle size={14} strokeWidth={2.4} />
                 </div>
-                <div className="flex flex-col select-none">
+                <div className="hidden 2xl:flex flex-col select-none">
                   <span className="text-[9.5px] font-semibold text-slate-500 leading-none">
                     Have a Question?
                   </span>
-                  <span className="text-[11.5px] font-bold text-[#1479F5] leading-none mt-0.5">
+                  <span className="text-[11.5px] font-bold text-[#1479F5] leading-none mt-0.5 whitespace-nowrap">
                     Ask a Question →
                   </span>
                 </div>
@@ -554,6 +557,8 @@ export default function Header() {
                 >
                   <Search size={14} className="text-[#3B82F6] flex-shrink-0" />
                   <input
+                    id="header-search-mobile"
+                    name="destinationSearchMobile"
                     type="text"
                     value={searchQuery}
                     onFocus={() => {
@@ -567,7 +572,7 @@ export default function Header() {
                     onKeyDown={handleKeyDown}
                     placeholder="Search destinations..."
                     className="bg-transparent border-none outline-none text-xs text-white placeholder:text-blue-200/70 font-medium px-2.5 flex-1 min-w-0"
-                    aria-label="Search destinations"
+                    aria-label="Search visa destinations"
                     autoComplete="off"
                   />
                   {searchQuery && (

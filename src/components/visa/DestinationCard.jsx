@@ -14,8 +14,11 @@ export default function DestinationCard({ destination, index = 0 }) {
     routeId
   } = destination;
 
-  const [flagError, setFlagError] = useState(false);
-  const [imageError, setImageError] = useState(false);
+  const [failedFlagUrl, setFailedFlagUrl] = useState(null);
+  const [failedImageUrl, setFailedImageUrl] = useState(null);
+
+  const flagError = Boolean(flagUrl && failedFlagUrl === flagUrl);
+  const imageError = Boolean(image && failedImageUrl === image);
 
   const countryTitle = country || displayName;
 
@@ -46,11 +49,14 @@ export default function DestinationCard({ destination, index = 0 }) {
             alt={countryTitle}
             loading="lazy"
             className="w-full h-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105"
-            onError={() => setImageError(true)}
+            onError={() => setFailedImageUrl(image || null)}
           />
         ) : (
-          <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-100 to-slate-200 text-slate-400 text-2xl">
-            {flagEmoji || '🌍'}
+          <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-[#082B61] via-[#123B7A] to-[#2563EB] text-white/90 px-2 text-center">
+            <span className="text-2xl leading-none mb-1" aria-hidden="true">{flagEmoji || '🌍'}</span>
+            <span className="text-[10px] font-bold tracking-wider uppercase opacity-80 truncate max-w-full">
+              {countryTitle}
+            </span>
           </div>
         )}
       </div>
@@ -67,14 +73,14 @@ export default function DestinationCard({ destination, index = 0 }) {
                     src={flagUrl}
                     alt={`${countryTitle} flag`}
                     className="w-full h-full object-cover"
-                    onError={() => setFlagError(true)}
+                    onError={() => setFailedFlagUrl(flagUrl || null)}
                   />
                 ) : (
                   <span className="leading-none">{flagEmoji || '🌍'}</span>
                 )}
               </div>
 
-              <h3 className="text-xs sm:text-[13px] font-extrabold text-[#082B61] group-hover:text-[#1479F5] transition-colors truncate">
+              <h3 className="text-xs sm:text-[13px] font-extrabold text-[#082B61] group-hover:text-[#1479F5] transition-colors leading-tight line-clamp-2">
                 {countryTitle}
               </h3>
             </div>

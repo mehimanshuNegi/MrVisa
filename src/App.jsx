@@ -7,6 +7,7 @@ import ErrorBoundary from './components/common/ErrorBoundary';
 import HomePage from './pages/customer/HomePage';
 import { FilterProvider } from './context/FilterContext';
 import { AuthProvider } from './context/AuthContext';
+import { PersistentCtaProvider } from './context/PersistentCtaContext';
 
 /**
  * Wraps React.lazy with automatic single-shot recovery if an outdated cached deployment chunk fails to load.
@@ -60,6 +61,7 @@ const PrivacyPolicyPage = lazyWithRetry(() => import('./pages/customer/PrivacyPo
 const TermsPage = lazyWithRetry(() => import('./pages/customer/TermsPage'));
 const RefundPolicyPage = lazyWithRetry(() => import('./pages/customer/RefundPolicyPage'));
 const DisclaimerPage = lazyWithRetry(() => import('./pages/customer/DisclaimerPage'));
+const ImageCreditsPage = lazyWithRetry(() => import('./pages/customer/ImageCreditsPage'));
 const AccountPage = lazyWithRetry(() => import('./pages/customer/AccountPage'));
 const DocumentationPage = lazyWithRetry(() => import('./pages/customer/DocumentationPage'));
 const DocumentationDetailPage = lazyWithRetry(() => import('./pages/customer/DocumentationDetailPage'));
@@ -151,6 +153,7 @@ function AppContent() {
               <Route path="/refund-policy" element={<RefundPolicyPage />} />
               <Route path="/cancellation-policy" element={<RefundPolicyPage />} />
               <Route path="/disclaimer" element={<DisclaimerPage />} />
+              <Route path="/image-credits" element={<ImageCreditsPage />} />
 
               {/* Documentation Routes */}
               <Route path="/documentation" element={<DocumentationPage />} />
@@ -200,8 +203,10 @@ export default function App() {
       <ErrorBoundary>
         <AuthProvider>
           <FilterProvider>
-            <ScrollToTop />
-            <AppContent />
+            <PersistentCtaProvider>
+              <ScrollToTop />
+              <AppContent />
+            </PersistentCtaProvider>
           </FilterProvider>
         </AuthProvider>
       </ErrorBoundary>

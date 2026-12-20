@@ -21,6 +21,7 @@ import {
   FileCheck2
 } from 'lucide-react';
 import { visaService, countryService } from '../../services';
+import { useRegisterPersistentCta } from '../../context/usePersistentCta';
 import {
   DEFAULT_VISA_PROCESSING_FALLBACK,
   VISA_PROCESSING_DISCLAIMER,
@@ -33,9 +34,12 @@ export default function CountryDetailPage() {
   const [destination, setDestination] = useState(null);
   const [countryData, setCountryData] = useState(null);
   const [countryVisas, setCountryVisas] = useState([]);
-  const [flagError, setFlagError] = useState(false);
+  const [failedFlagUrl, setFailedFlagUrl] = useState(null);
+  const [failedHeroImageUrl, setFailedHeroImageUrl] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
+
+  useRegisterPersistentCta(Boolean(!isLoading && !loadError && destination), `visa-detail:${countryParam || ''}:${visaParam || ''}`);
 
   const [activeTab, setActiveTab] = useState('visa-info');
   const [travellerCount, setTravellerCount] = useState(1);
@@ -282,7 +286,29 @@ export default function CountryDetailPage() {
     }
   ];
 
-  const docCount = documentsRequired.length > 0 ? documentsRequired.length : 1;
+  const flagError = Boolean(flagUrl && failedFlagUrl === flagUrl);
+  const heroImageError = Boolean(image && failedHeroImageUrl === image);
+
+  const uniqueDocuments = [];
+  const seenDocNames = new Set();
+  for (const doc of documentsRequired) {
+    const rawName = typeof doc === 'string' ? doc : (doc?.name || doc?.title || 'Document');
+    const key = String(rawName).trim().toLowerCase();
+    if (!key || seenDocNames.has(key)) continue;
+    seenDocNames.add(key);
+    uniqueDocuments.push(doc);
+  }
+  const hasPhotoDoc = uniqueDocuments.some((doc) => {
+    const name = typeof doc === 'string' ? doc : (doc?.name || doc?.title || '');
+    return /photo|picture|portrait/i.test(String(name));
+  });
+  const showSupplementalPhotoCard =
+    destination?.passportPhotoRequired !== false && !hasPhotoDoc && uniqueDocuments.length < 2;
+  const docCount = uniqueDocuments.length + (showSupplementalPhotoCard ? 1 : 0);
+
+  const trimmedName = String(displayName || '').trim();
+  const indefiniteArticle =
+    /^[aeiou]/i.test(trimmedName) && !/^(united|ukraine|uruguay|european)/i.test(trimmedName) ? 'an' : 'a';
 
   return (
     <div className="bg-[#FAFBFD] min-h-screen text-[#0F172A] selection:bg-[#2563EB]/15 selection:text-[#123B7A] pb-24 sm:pb-28 lg:pb-0">
@@ -308,7 +334,7 @@ export default function CountryDetailPage() {
                     <img
                       src={flagUrl}
                       alt={`${displayName} flag`}
-                      onError={() => setFlagError(true)}
+                      onError={() => setFailedFlagUrl(flagUrl || null)}
                       className="w-full h-full object-cover"
                     />
                   ) : (
@@ -383,7 +409,7 @@ export default function CountryDetailPage() {
       {/* 1. STICKY VISA DETAILS NAVIGATION WITH TRANSITIONING START APPLICATION CTA (Desktop Only) */}
       <nav 
         aria-label="Visa Details Sections"
-        className="hidden lg:block sticky top-[74px] lg:top-[76px] z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.03)]"
+        className="hidden lg:block sticky top-[80px] z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-[0_2px_8px_rgba(0,0,0,0.03)]"
       >
         <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-12 flex items-center justify-between gap-4">
           
@@ -440,7 +466,7 @@ export default function CountryDetailPage() {
           <div className="w-full order-2 lg:order-1 lg:col-span-7 xl:col-span-8 flex flex-col space-y-10 sm:space-y-14 lg:space-y-20">
 
             {/* SECTION 1: VISA INFO */}
-            <section id="visa-info" className="order-1 scroll-mt-36 transition-all duration-300">
+            <section id="visa-info" className="order-1 scroll-mt-40 transition-all duration-300">
               <div className="mb-6">
                 <h2 className="text-2xl sm:text-3xl font-black text-[#082B61] tracking-tight">
                   Visa Information
@@ -529,12 +555,19 @@ export default function CountryDetailPage() {
               </div>
 
               {/* Destination Photo & Quick Highlight */}
-              <div className="rounded-3xl overflow-hidden border border-slate-200/90 shadow-sm relative h-48 sm:h-64 lg:h-80 bg-slate-100">
-                <img
-                  src={image}
-                  alt={`${displayName} scenic`}
-                  className="w-full h-full object-cover"
-                />
+              <div className="rounded-3xl overflow-hidden border border-slate-200/90 shadow-sm relative h-48 sm:h-64 lg:h-80 bg-gradient-to-br from-[#082B61] via-[#123B7A] to-[#2563EB]">
+                {image && !heroImageError ? (
+                  <img
+                    src={image}
+                    alt={`${displayName} scenic`}
+                    className="w-full h-full object-cover"
+                    onError={() => setFailedHeroImageUrl(image || null)}
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center opacity-25 text-7xl sm:text-8xl select-none" aria-hidden="true">
+                    {flagEmoji || '🌍'}
+                  </div>
+                )}
                 <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/20 to-transparent" />
                 <div className="absolute bottom-6 left-6 right-6 text-white">
                   <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/20 backdrop-blur-md text-xs font-bold mb-2">
@@ -552,7 +585,7 @@ export default function CountryDetailPage() {
             </section>
 
             {/* SECTION 2: DOCUMENTS */}
-            <section id="documents" className="order-2 scroll-mt-36 transition-all duration-300">
+            <section id="documents" className="order-2 scroll-mt-40 transition-all duration-300">
               <div className="mb-6 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
                 <div>
                   <h2 className="text-2xl sm:text-3xl font-black text-[#082B61] tracking-tight">
@@ -572,7 +605,7 @@ export default function CountryDetailPage() {
 
               {/* Documents Grid / Visual Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-                {documentsRequired.map((doc, idx) => {
+                {uniqueDocuments.map((doc, idx) => {
                   const docName = typeof doc === 'string' ? doc : (doc?.name || doc?.title || 'Document');
                   const docDetail = typeof doc === 'object' && (doc?.detail || doc?.subtitle || doc?.guidance)
                     ? (doc.detail || doc.subtitle || doc.guidance)
@@ -613,8 +646,8 @@ export default function CountryDetailPage() {
                   );
                 })}
 
-                {/* Always show helper card for simple photo/document scan */}
-                {documentsRequired.length < 2 && (
+                {/* Show supplemental Digital Photograph card only when mandatory and not already listed */}
+                {showSupplementalPhotoCard && (
                   <div className="bg-white rounded-2xl p-6 border border-slate-200/90 shadow-[0_2px_8px_rgba(0,0,0,0.02)] flex flex-col justify-between">
                     <div>
                       <div className="flex items-center justify-between mb-4">
@@ -651,7 +684,7 @@ export default function CountryDetailPage() {
             </section>
 
             {/* SECTION 3: VISA PROCESS */}
-            <section id="visa-process" className="order-4 lg:order-3 scroll-mt-36 transition-all duration-300">
+            <section id="visa-process" className="order-4 lg:order-3 scroll-mt-40 transition-all duration-300">
               <div className="mb-8">
                 <h2 className="text-2xl sm:text-3xl font-black text-[#082B61] tracking-tight">
                   Visa Process
@@ -858,13 +891,13 @@ export default function CountryDetailPage() {
             </section>
 
             {/* SECTION 4: FAQS */}
-            <section id="faqs" className="order-3 lg:order-6 scroll-mt-36 transition-all duration-300">
+            <section id="faqs" className="order-3 lg:order-6 scroll-mt-40 transition-all duration-300">
               <div className="mb-6">
                 <h2 className="text-2xl sm:text-3xl font-black text-[#082B61] tracking-tight">
                   Frequently Asked Questions
                 </h2>
                 <p className="text-sm text-slate-500 font-medium mt-1">
-                  Everything you need to know about applying for a {displayName} visa
+                  Everything you need to know about applying for {indefiniteArticle} {displayName} visa
                 </p>
               </div>
 
@@ -903,7 +936,7 @@ export default function CountryDetailPage() {
           </div>
 
           {/* RIGHT COLUMN: APPLICATION / PAYMENT PANEL (Order 1 on Mobile, Order 2 on Desktop) */}
-          <aside ref={pricingCardRef} className="w-full order-1 lg:order-2 lg:col-span-5 xl:col-span-4 space-y-5 lg:sticky lg:top-36">
+          <aside ref={pricingCardRef} className="w-full order-1 lg:order-2 lg:col-span-5 xl:col-span-4 space-y-5 lg:sticky lg:top-[148px] lg:max-h-[calc(100vh-164px)] lg:overflow-y-auto lg:pr-0.5">
             
             <div className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/90 shadow-[0_8px_30px_rgba(8,43,97,0.06)]">
               

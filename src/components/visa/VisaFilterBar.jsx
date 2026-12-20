@@ -168,10 +168,13 @@ export default function VisaFilterBar({
                 <div className="relative mb-2">
                   <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
+                    id="visa-filter-country-search"
+                    name="visaCountrySearch"
                     type="text"
                     value={countrySearchInput}
                     onChange={(e) => setCountrySearchInput(e.target.value)}
                     placeholder="Search destination..."
+                    aria-label="Search visa destination list"
                     className="w-full h-8.5 pl-8 pr-3 text-xs font-semibold rounded-xl bg-slate-50 border border-slate-200 text-[#123B7A] placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB] focus:bg-white transition-colors"
                   />
                 </div>
@@ -310,6 +313,8 @@ export default function VisaFilterBar({
         <div className="relative w-full sm:w-72">
           <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
+            id="visa-catalogue-search"
+            name="visaCatalogueSearch"
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -317,6 +322,7 @@ export default function VisaFilterBar({
               if (e.key === 'Enter') onSearchSubmit();
             }}
             placeholder="Search by country name..."
+            aria-label="Search visas by country name"
             className="w-full h-9 pl-9 pr-8 bg-white border border-slate-200/90 rounded-full text-xs font-semibold text-[#123B7A] placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB] shadow-sm transition-colors"
           />
           {searchQuery && (

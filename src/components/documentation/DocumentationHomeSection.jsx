@@ -148,7 +148,7 @@ export default function DocumentationHomeSection() {
                     </div>
 
                     {/* Title */}
-                    <h3 className="text-xs sm:text-[13px] font-extrabold text-[#082B61] leading-snug group-hover:text-[#1479F5] transition-colors mb-1 line-clamp-1">
+                    <h3 className="text-xs sm:text-[13px] font-extrabold text-[#082B61] leading-snug group-hover:text-[#1479F5] transition-colors mb-1 line-clamp-2">
                       {title}
                     </h3>
 

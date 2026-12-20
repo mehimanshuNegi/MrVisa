@@ -15,6 +15,7 @@ import {
   Lock
 } from 'lucide-react';
 import { documentationService } from '../../services';
+import { useRegisterPersistentCta } from '../../context/usePersistentCta';
 import { normalizeDocumentationField } from '../../utils/documentationEngine';
 
 export default function DocumentationDetailPage() {
@@ -57,6 +58,17 @@ export default function DocumentationDetailPage() {
       documentFields: reqs.filter((r) => r.inputType === 'file' || r.inputType === 'text-or-file')
     };
   }, [service]);
+
+  const hasPersistentBar = Boolean(
+    !isLoading &&
+      !error &&
+      service &&
+      !service.isComingSoon &&
+      service.slug !== 'gst' &&
+      service.isActive &&
+      service.slug
+  );
+  useRegisterPersistentCta(hasPersistentBar, `doc-detail:${service?.slug || slug || ''}`);
 
   if (isLoading) {
     return (
@@ -171,7 +183,7 @@ export default function DocumentationDetailPage() {
         </div>
       </section>
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8">
         {isComingSoon ? (
           <div className="bg-white border border-amber-200 rounded-2xl p-6 sm:p-8 text-center space-y-3">
             <h2 className="text-lg font-black text-[#082B61]">Service Requirements & Pricing Pending</h2>
@@ -306,7 +318,7 @@ export default function DocumentationDetailPage() {
             {/* DESKTOP STICKY PRICING & APPLICATION CARD */}
             <aside
               aria-label="Service Pricing Summary"
-              className="hidden lg:block lg:col-span-4 lg:sticky lg:top-24 w-full"
+              className="hidden lg:block lg:col-span-4 lg:sticky lg:top-28 lg:max-h-[calc(100vh-128px)] lg:overflow-y-auto w-full"
             >
               <div className="bg-white rounded-3xl p-6 border border-slate-200/90 shadow-[0_8px_30px_rgba(8,43,97,0.06)] space-y-5">
                 <div className="p-3.5 rounded-2xl bg-[#F5F9FF] border border-[#2563EB]/25 flex items-start gap-3">
@@ -377,7 +389,7 @@ export default function DocumentationDetailPage() {
             </aside>
           </div>
         )}
-      </main>
+      </div>
 
       {/* FIXED MOBILE BOTTOM APPLICATION BAR (Active services only) */}
       {hasValidApplyRoute && (

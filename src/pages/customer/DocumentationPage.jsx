@@ -92,15 +92,22 @@ export default function DocumentationPage() {
     };
   }, []);
 
-  const filteredServices = services.filter((service) => {
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
-    return (
-      service.title?.toLowerCase().includes(q) ||
-      service.shortDescription?.toLowerCase().includes(q) ||
-      service.description?.toLowerCase().includes(q)
-    );
-  });
+  const filteredServices = services
+    .filter((service) => {
+      if (!searchQuery.trim()) return true;
+      const q = searchQuery.toLowerCase();
+      return (
+        service.title?.toLowerCase().includes(q) ||
+        service.shortDescription?.toLowerCase().includes(q) ||
+        service.description?.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      const aComing = Boolean(a.isComingSoon || a.slug === 'gst' || a.isActive === false);
+      const bComing = Boolean(b.isComingSoon || b.slug === 'gst' || b.isActive === false);
+      if (aComing !== bComing) return aComing ? 1 : -1;
+      return (Number(a.displayOrder) || 0) - (Number(b.displayOrder) || 0);
+    });
 
   return (
     <div className="bg-white min-h-screen text-[#0F172A] pb-20">
@@ -157,10 +164,13 @@ export default function DocumentationPage() {
             <div className="relative flex items-center">
               <Search size={18} className="absolute left-4 text-slate-400 pointer-events-none" />
               <input
+                id="doc-catalogue-search"
+                name="documentationSearch"
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search documentation services..."
+                aria-label="Search documentation services"
                 className="w-full h-12 pl-11 pr-4 rounded-full bg-white border border-slate-200/90 text-sm font-medium text-[#082B61] placeholder:text-slate-400 focus:outline-none focus:border-[#2563EB] focus:ring-3 focus:ring-blue-100/70 shadow-2xs transition-all"
               />
             </div>
@@ -216,7 +226,7 @@ export default function DocumentationPage() {
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-3 xl:grid-cols-6 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
             {filteredServices.map((service) => {
               const slugKey = service.slug || '';
               const isComingSoon = Boolean(service.isComingSoon || slugKey === 'gst' || service.isActive === false);
@@ -249,11 +259,11 @@ export default function DocumentationPage() {
                       )}
                     </div>
 
-                    <h3 className="text-sm sm:text-base font-extrabold text-[#082B61] leading-snug group-hover:text-[#2563EB] transition-colors mb-2 min-h-[40px]">
+                    <h3 className="text-base font-extrabold text-[#082B61] leading-snug group-hover:text-[#2563EB] transition-colors mb-2">
                       {service.title}
                     </h3>
 
-                    <p className="text-xs text-slate-500 line-clamp-3 leading-relaxed mb-4">
+                    <p className="text-xs sm:text-[13px] text-slate-500 leading-relaxed mb-4">
                       {service.shortDescription || service.description || style.fallbackDesc}
                     </p>
                   </div>

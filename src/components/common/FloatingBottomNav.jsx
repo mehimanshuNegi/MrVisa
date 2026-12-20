@@ -2,20 +2,20 @@ import React, { useState, useEffect } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { Compass, Plane, FileText } from 'lucide-react';
 import { useFilter } from '../../context/FilterContext';
+import { usePersistentCta } from '../../context/usePersistentCta';
 
 export default function FloatingBottomNav() {
   const location = useLocation();
   const { isFilterBarScrolled } = useFilter();
+  const { hasPersistentCta } = usePersistentCta();
 
   const [isScrolledOnOtherPages, setIsScrolledOnOtherPages] = useState(false);
+  const [footerVisibleOnPath, setFooterVisibleOnPath] = useState(null);
 
   const isHomePage = location.pathname === '/';
   const isVisaActive = location.pathname === '/' || location.pathname.startsWith('/visa');
   const isDocActive = location.pathname.startsWith('/documentation');
   const isTicketActive = location.pathname.startsWith('/dummy-ticket');
-
-  // Country detail page renders its own dynamic floating action bar with Start Application
-  const isCountryDetailPage = location.pathname.startsWith('/visa/') && location.pathname !== '/visa';
 
   // Listen to window scroll on non-home pages
   useEffect(() => {
@@ -30,17 +30,38 @@ export default function FloatingBottomNav() {
     return () => window.removeEventListener('scroll', handleScroll);
   }, [isHomePage]);
 
-  if (isCountryDetailPage) return null;
+  // Hide global floating nav when footer enters viewport so it never overlaps copyright/links
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined' || hasPersistentCta) {
+      return undefined;
+    }
+    const footerEl = document.querySelector('footer');
+    if (!footerEl) return undefined;
 
-  // Visible ONLY when hero filter transitioned to header on home, or scrolled on other pages
-  const isVisible = isHomePage ? isFilterBarScrolled : isScrolledOnOtherPages;
+    const observedPath = location.pathname;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        setFooterVisibleOnPath(entry?.isIntersecting ? observedPath : null);
+      },
+      { threshold: 0.05 }
+    );
+    observer.observe(footerEl);
+    return () => observer.disconnect();
+  }, [location.pathname, hasPersistentCta]);
+
+  if (hasPersistentCta) return null;
+
+  const isFooterVisible = footerVisibleOnPath === location.pathname;
+
+  // Visible only on mobile/tablet (desktop keeps full sticky header) when scrolled and footer is not in view
+  const isVisible = (isHomePage ? isFilterBarScrolled : isScrolledOnOtherPages) && !isFooterVisible;
 
   return (
     <nav
       aria-label="Floating Navigation"
       aria-hidden={!isVisible}
       inert={!isVisible}
-      className={`fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 z-40 select-none transition-all duration-300 ease-out ${
+      className={`lg:hidden fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 z-40 select-none transition-all duration-300 ease-out ${
         isVisible
           ? 'translate-y-0 opacity-100 pointer-events-auto'
           : 'translate-y-8 opacity-0 pointer-events-none'

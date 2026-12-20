@@ -156,7 +156,15 @@ export default function DestinationSection() {
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 sm:gap-4">
+          <div
+            className={`grid grid-cols-2 sm:grid-cols-3 gap-3 sm:gap-4 ${
+              displayedDestinations.length === 5
+                ? 'lg:grid-cols-5'
+                : displayedDestinations.length === 4
+                  ? 'lg:grid-cols-4'
+                  : 'xl:grid-cols-6'
+            }`}
+          >
             {displayedDestinations.map((dest, index) => (
               <DestinationCard key={dest.id || dest._id || index} destination={dest} index={index} />
             ))}

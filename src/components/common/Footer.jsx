@@ -12,7 +12,8 @@ export default function Footer() {
     { name: 'Privacy Policy', path: '/privacy-policy' },
     { name: 'Terms & Conditions', path: '/terms-and-conditions' },
     { name: 'Refund Policy', path: '/refund-policy' },
-    { name: 'Disclaimer', path: '/disclaimer' }
+    { name: 'Disclaimer', path: '/disclaimer' },
+    { name: 'Image Credits', path: '/image-credits' }
   ];
 
   return (
@@ -36,7 +37,7 @@ export default function Footer() {
                 <span className="text-2xl font-extrabold text-[#2563EB] tracking-tight leading-none">
                   NimuFly
                 </span>
-                <span className="text-xs font-semibold tracking-wider text-[#2563EB] mt-1.5 leading-none">
+                <span className="text-xs font-semibold tracking-wider text-[#2563EB] mt-1.5 leading-none whitespace-nowrap">
                   On Time, Every Time.
                 </span>
               </div>

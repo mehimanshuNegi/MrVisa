@@ -4,6 +4,13 @@ import { ShieldCheck, AlertTriangle, Mail, ArrowRight } from 'lucide-react';
 import { settingsService } from '../../services';
 import { DEFAULT_SITE_SETTINGS } from '../../constants/legalDefaults';
 
+const CANONICAL_POLICY_PATHS = {
+  privacyPolicy: '/privacy-policy',
+  termsAndConditions: '/terms-and-conditions',
+  refundPolicy: '/refund-policy',
+  disclaimer: '/disclaimer'
+};
+
 export default function LegalPolicyView({ policyKey, highlightCallout = null }) {
   const [settings, setSettings] = useState(DEFAULT_SITE_SETTINGS);
 
@@ -16,6 +23,28 @@ export default function LegalPolicyView({ policyKey, highlightCallout = null }) 
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    const canonicalPath = CANONICAL_POLICY_PATHS[policyKey];
+    if (!canonicalPath || typeof document === 'undefined' || typeof window === 'undefined') return;
+    const href = `${window.location.origin}${canonicalPath}`;
+    let linkEl = document.querySelector('link[rel="canonical"]');
+    const created = !linkEl;
+    if (!linkEl) {
+      linkEl = document.createElement('link');
+      linkEl.setAttribute('rel', 'canonical');
+      document.head.appendChild(linkEl);
+    }
+    const prevHref = linkEl.getAttribute('href');
+    linkEl.setAttribute('href', href);
+    return () => {
+      if (created && linkEl.parentNode) {
+        linkEl.parentNode.removeChild(linkEl);
+      } else if (prevHref) {
+        linkEl.setAttribute('href', prevHref);
+      }
+    };
+  }, [policyKey]);
 
   const policy = settings?.legalPolicies?.[policyKey] || DEFAULT_SITE_SETTINGS.legalPolicies[policyKey];
   const business = settings?.businessInfo || DEFAULT_SITE_SETTINGS.businessInfo;

@@ -12,7 +12,7 @@ export const mockCountries = [
     code: 'TH',
     flagEmoji: '🇹🇭',
     flagUrl: 'https://flagcdn.com/w80/th.png',
-    image: 'https://images.unsplash.com/photo-1552465011-b4e21bf6e79a?auto=format&fit=crop&w=1000&q=85',
+    image: 'https://mrvisa.onrender.com/api/v1/media/images/dest-thailand-1797745038238-80f1e4c0.webp',
     description: 'Golden temples, tropical islands, and warm hospitality.',
     visas: ['thailand']
   },
@@ -33,7 +33,7 @@ export const mockCountries = [
     code: 'LK',
     flagEmoji: '🇱🇰',
     flagUrl: 'https://flagcdn.com/w80/lk.png',
-    image: 'https://images.unsplash.com/photo-1586861635167-e5223aadc9fe?auto=format&fit=crop&w=1000&q=85',
+    image: 'https://mrvisa.onrender.com/api/v1/media/images/dest-sri-lanka-1797745038238-e5bf9f50.webp',
     description: 'Ancient heritage, emerald tea gardens, and golden coasts.',
     visas: ['sri-lanka']
   },
@@ -113,7 +113,7 @@ export const mockCountries = [
     code: 'GE',
     flagEmoji: '🇬🇪',
     flagUrl: 'https://flagcdn.com/w80/ge.png',
-    image: 'https://images.unsplash.com/photo-1565008447742-97f6f38c985c?auto=format&fit=crop&w=1000&q=85',
+    image: 'https://mrvisa.onrender.com/api/v1/media/images/dest-georgia-1797745038238-dcbd0664.webp',
     description: 'Majestic Caucasus mountains and legendary hospitality.',
     visas: ['georgia']
   },

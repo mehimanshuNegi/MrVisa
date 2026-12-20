@@ -56,7 +56,7 @@ export async function cleanupExpiredStagedUploads({
   const activeDrafts = await ApplicationDraftModel.find({
     status: 'ACTIVE',
     expiresAt: { $gt: now }
-  }).select('travellers sharedDocs travellerOcrMap');
+  }).select('travellers sharedDocs travellerOcrMap uploadedDocuments checkoutSessionId');
 
   for (const draft of activeDrafts || []) {
     for (const trav of draft.travellers || []) {
@@ -65,6 +65,9 @@ export async function cleanupExpiredStagedUploads({
       }
     }
     for (const meta of Object.values(draft.sharedDocs || {})) {
+      recordProtectedMeta(meta, protectedDraftKeys, protectedDraftIds);
+    }
+    for (const meta of Object.values(draft.uploadedDocuments || {})) {
       recordProtectedMeta(meta, protectedDraftKeys, protectedDraftIds);
     }
     for (const ocr of Object.values(draft.travellerOcrMap || {})) {

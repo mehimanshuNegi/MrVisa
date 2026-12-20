@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 
 const DRAFT_STEPS = [
   'name',
+  'details',
   'passport_upload',
   'passport_processing',
   'passport_back_upload',
@@ -94,6 +95,43 @@ const applicationDraftSchema = new mongoose.Schema(
       trim: true,
       default: ''
     },
+    serviceType: {
+      type: String,
+      enum: ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL'],
+      default: 'VISA'
+    },
+    serviceSlug: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    packageId: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    configVersion: {
+      type: Number,
+      default: null
+    },
+    formData: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {}
+    },
+    sensitiveDataEncrypted: {
+      type: String,
+      default: '',
+      select: false
+    },
+    uploadedDocuments: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {}
+    },
+    pendingOrderRef: {
+      type: String,
+      trim: true,
+      default: ''
+    },
     currentStep: {
       type: String,
       enum: DRAFT_STEPS,
@@ -168,6 +206,7 @@ const applicationDraftSchema = new mongoose.Schema(
       transform(_, ret) {
         delete ret.guestTokenHash;
         delete ret.uploadSessionHash;
+        delete ret.sensitiveDataEncrypted;
         delete ret.__v;
         return ret;
       }

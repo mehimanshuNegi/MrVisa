@@ -127,6 +127,7 @@ function AppContent() {
             <Routes>
               <Route path="/" element={<HomePage />} />
               <Route path="/visa" element={<VisaPage />} />
+              <Route path="/visas" element={<Navigate to="/visa" replace />} />
               <Route path="/visa/apply" element={<VisaApplicationPage />} />
               <Route path="/visa/:country" element={<CountryDetailPage />} />
               <Route path="/visa/:country/:visaId" element={<CountryDetailPage />} />

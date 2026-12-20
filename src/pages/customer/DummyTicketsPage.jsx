@@ -14,7 +14,7 @@ import {
   ArrowRight,
   FileCheck
 } from 'lucide-react';
-import { dummyTicketService, authService, paymentService } from '../../services';
+import { dummyTicketService, authService, paymentService, applicationService } from '../../services';
 import { useAuth } from '../../context/AuthContext';
 import AirportAutocomplete from '../../components/common/AirportAutocomplete';
 import VerifiedFieldBadge from '../../components/common/VerifiedFieldBadge';
@@ -46,7 +46,7 @@ const PURPOSE_OPTIONS = [
 
 export default function DummyTicketsPage() {
   const navigate = useNavigate();
-  const { user, refreshUser } = useAuth();
+  const { user, refreshProfile } = useAuth();
 
   // Catalogue packages & dynamic backend quote
   const [packages, setPackages] = useState([]);
@@ -57,6 +57,16 @@ export default function DummyTicketsPage() {
   const [checkoutSessionId, setCheckoutSessionId] = useState(
     () => `chk_flt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
   );
+  const draftRevisionRef = React.useRef(null);
+  const draftInitializedRef = React.useRef(false);
+  const draftSaveInFlightRef = React.useRef(false);
+  const draftDirtyWhileSavingRef = React.useRef(false);
+  const draftEpochRef = React.useRef(0);
+  const draftSaveSeqRef = React.useRef(0);
+  const lastSavedDigestRef = React.useRef('');
+  const [draftStatus, setDraftStatus] = useState('idle'); // 'idle' | 'saving' | 'saved' | 'error'
+  const [recoverableDraft, setRecoverableDraft] = useState(null);
+  const [draftRecoveredBanner, setDraftRecoveredBanner] = useState('');
 
   // Trip Type: One Way | Return | Multi-City
   const [tripType, setTripType] = useState('Return');
@@ -144,6 +154,192 @@ export default function DummyTicketsPage() {
     loadPackages();
     return () => { mounted = false; };
   }, []);
+
+  // Load any saved flight reservation draft cleanly (server-side; zero sensitive browser storage)
+  useEffect(() => {
+    let mounted = true;
+    const epoch = draftEpochRef.current;
+    const pkgSlug = selectedPackage?.slug || 'default';
+    async function loadFlightDraft() {
+      try {
+        const res = await applicationService.getApplicationDraft({
+          serviceType: 'DUMMY_TICKET',
+          serviceSlug: pkgSlug,
+          checkoutSessionId
+        });
+        if (!mounted || epoch !== draftEpochRef.current) return;
+        if (res?.draft && (res.draft.formData || res.draft.pendingOrderRef)) {
+          setRecoverableDraft(res.draft);
+        } else {
+          draftInitializedRef.current = true;
+        }
+      } catch {
+        if (mounted && epoch === draftEpochRef.current) draftInitializedRef.current = true;
+      }
+    }
+    if (!packagesLoading) loadFlightDraft();
+    return () => { mounted = false; };
+  }, [packagesLoading, selectedPackage?.slug]);
+
+  const flushFlightDraftSave = async ({ keepalive = false } = {}) => {
+    if (!draftInitializedRef.current || submittedRequest || recoverableDraft) return;
+    const hasContent =
+      Boolean(flight.from || flight.to || contact.phone || contact.email) ||
+      travellers.some((t) => t.firstName || t.lastName) ||
+      Boolean(createdOrder);
+    if (!hasContent) return;
+
+    const epoch = draftEpochRef.current;
+    const payload = {
+      serviceType: 'DUMMY_TICKET',
+      serviceSlug: selectedPackage?.slug || 'default',
+      packageId: selectedPackage?._id || '',
+      checkoutSessionId,
+      currentStep: 'details',
+      expectedRevision: draftRevisionRef.current,
+      pendingOrderRef: createdOrder?.requestId || createdOrder?.referenceNumber || '',
+      formData: {
+        tripType,
+        travellers,
+        contact,
+        flight,
+        purpose,
+        message,
+        requiredDate,
+        deliveryMethod
+      }
+    };
+    const digest = JSON.stringify({ formData: payload.formData, pendingOrderRef: payload.pendingOrderRef });
+    if (digest === lastSavedDigestRef.current && !keepalive) return;
+    if (draftSaveInFlightRef.current) {
+      draftDirtyWhileSavingRef.current = true;
+      return;
+    }
+
+    draftSaveInFlightRef.current = true;
+    const seq = ++draftSaveSeqRef.current;
+    setDraftStatus('saving');
+    try {
+      const res = await applicationService.saveApplicationDraft(payload, { keepalive });
+      if (epoch === draftEpochRef.current && seq === draftSaveSeqRef.current) {
+        if (res?.draft?.revision) draftRevisionRef.current = res.draft.revision;
+        lastSavedDigestRef.current = digest;
+        setDraftStatus('saved');
+      }
+    } catch (err) {
+      if (epoch === draftEpochRef.current && seq === draftSaveSeqRef.current) {
+        if (err?.status === 409 && err?.data?.data?.latestRevision) {
+          draftRevisionRef.current = err.data.data.latestRevision;
+        }
+        setDraftStatus('error');
+      }
+    } finally {
+      if (epoch === draftEpochRef.current) {
+        draftSaveInFlightRef.current = false;
+        if (draftDirtyWhileSavingRef.current) {
+          draftDirtyWhileSavingRef.current = false;
+          setTimeout(() => { flushFlightDraftSave(); }, 500);
+        }
+      }
+    }
+  };
+
+  const handleSelectPackage = async (pkg) => {
+    const currentKey = selectedPackage?._id || selectedPackage?.slug;
+    const nextKey = pkg?._id || pkg?.slug;
+    if (!pkg || currentKey === nextKey) return;
+
+    // Best-effort flush of current package draft before isolating the next package
+    await flushFlightDraftSave();
+    draftEpochRef.current += 1;
+    draftSaveSeqRef.current += 1;
+    draftRevisionRef.current = null;
+    draftInitializedRef.current = false;
+    draftSaveInFlightRef.current = false;
+    draftDirtyWhileSavingRef.current = false;
+    lastSavedDigestRef.current = '';
+    setRecoverableDraft(null);
+    setDraftRecoveredBanner('');
+    setDraftStatus('idle');
+    setCreatedOrder(null);
+    setVerifiedTokenState({ phone: '', token: '' });
+    setCheckoutSessionId(`chk_flt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+    setSelectedPackage(pkg);
+    if (Array.isArray(pkg.supportedItineraryTypes) && pkg.supportedItineraryTypes.length > 0 && !pkg.supportedItineraryTypes.includes(tripType)) {
+      setTripType(pkg.supportedItineraryTypes[0]);
+    }
+  };
+
+  useEffect(() => {
+    if (!draftInitializedRef.current || submittedRequest || recoverableDraft) return undefined;
+    const t = setTimeout(() => { flushFlightDraftSave(); }, 2500);
+    return () => clearTimeout(t);
+  }, [tripType, travellers, contact, flight, purpose, message, requiredDate, deliveryMethod, createdOrder, selectedPackage?.slug, submittedRequest, recoverableDraft]);
+
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') flushFlightDraftSave({ keepalive: true });
+    };
+    const onPageHide = () => {
+      flushFlightDraftSave({ keepalive: true });
+    };
+    document.addEventListener('visibilitychange', onHidden);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHidden);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  });
+
+  const handleResumeFlightDraft = async () => {
+    const d = recoverableDraft;
+    if (!d) return;
+    draftRevisionRef.current = d.revision || 1;
+    if (d.checkoutSessionId) setCheckoutSessionId(d.checkoutSessionId);
+    const fd = d.formData || {};
+    if (fd.tripType) setTripType(fd.tripType);
+    if (Array.isArray(fd.travellers) && fd.travellers.length > 0) setTravellers(fd.travellers);
+    if (fd.contact) setContact((p) => ({ ...p, ...fd.contact }));
+    if (fd.flight) setFlight((p) => ({ ...p, ...fd.flight }));
+    if (fd.purpose) setPurpose(fd.purpose);
+    if (typeof fd.message === 'string') setMessage(fd.message);
+    if (typeof fd.requiredDate === 'string') setRequiredDate(fd.requiredDate);
+    if (fd.deliveryMethod) setDeliveryMethod(fd.deliveryMethod);
+
+    if (d.pendingOrderRef) {
+      try {
+        const existing = await dummyTicketService.getRequestById(d.pendingOrderRef);
+        if (existing && !['CANCELLED', 'Cancelled'].includes(existing.status)) {
+          setCreatedOrder(existing);
+          if (existing.paymentStatus === 'SUCCESS' || existing.paymentStatus === 'NO_PAYMENT_REQUIRED') {
+            setSubmittedRequest(existing);
+            setRecoverableDraft(null);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to form recovery when unauthenticated or order inaccessible
+      }
+    }
+
+    setRecoverableDraft(null);
+    setDraftRecoveredBanner('Your saved flight reservation details have been restored.');
+    setDraftStatus('saved');
+    draftInitializedRef.current = true;
+  };
+
+  const handleDiscardFlightDraft = async () => {
+    if (!window.confirm('Discard your saved flight reservation draft and start fresh?')) return;
+    await applicationService.deleteApplicationDraft({
+      serviceType: 'DUMMY_TICKET',
+      serviceSlug: selectedPackage?.slug || 'default'
+    }).catch(() => {});
+    draftRevisionRef.current = null;
+    lastSavedDigestRef.current = '';
+    setRecoverableDraft(null);
+    setDraftStatus('idle');
+    draftInitializedRef.current = true;
+  };
 
   // Re-fetch authoritative quote whenever package, traveller count, or itinerary segment count changes
   const segmentCount = tripType === 'Multi-City'
@@ -531,7 +727,12 @@ export default function DummyTicketsPage() {
       if (!token) throw new Error('Verification proof was not returned.');
       setVerifiedTokenState({ phone: fullPhoneTarget, token });
       setOtpModalOpen(false);
-      await refreshUser?.();
+      await refreshProfile?.();
+      await applicationService.claimApplicationDraft({
+        serviceType: 'DUMMY_TICKET',
+        serviceSlug: selectedPackage?.slug || 'default',
+        checkoutSessionId
+      }).catch(() => {});
       await finalizeBookingAndPay(token);
     } catch (err) {
       setOtpError(err?.message || 'Invalid or expired verification code.');
@@ -685,7 +886,7 @@ export default function DummyTicketsPage() {
                   <button
                     key={pkg._id || pkg.slug}
                     type="button"
-                    onClick={() => setSelectedPackage(pkg)}
+                    onClick={() => handleSelectPackage(pkg)}
                     className={`px-4 py-2 rounded-2xl border text-xs font-bold transition-all cursor-pointer flex items-center gap-2 ${
                       isSelected
                         ? 'bg-[#082B61] text-white border-[#082B61] shadow-sm'
@@ -728,6 +929,37 @@ export default function DummyTicketsPage() {
         )}
 
         <form onSubmit={handleSubmit} noValidate className="space-y-10 sm:space-y-12">
+          {recoverableDraft && (
+            <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-[#082B61]">
+                <p className="font-extrabold">Unfinished flight reservation draft found</p>
+                <p className="text-slate-600 mt-0.5">Resume where you left off or discard to start fresh.</p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button type="button" onClick={handleDiscardFlightDraft} className="px-3.5 py-2 rounded-full border border-slate-300 bg-white text-xs font-bold text-slate-700 cursor-pointer">
+                  Start Fresh
+                </button>
+                <button type="button" onClick={handleResumeFlightDraft} className="px-4 py-2 rounded-full bg-[#2563EB] text-xs font-bold text-white cursor-pointer">
+                  Resume Application
+                </button>
+              </div>
+            </div>
+          )}
+
+          {draftRecoveredBanner && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center justify-between">
+              <span>{draftRecoveredBanner}</span>
+              <button type="button" onClick={() => setDraftRecoveredBanner('')} className="font-bold hover:underline cursor-pointer">Dismiss</button>
+            </div>
+          )}
+
+          {draftStatus !== 'idle' && (
+            <div className="flex justify-end -mt-6">
+              {draftStatus === 'saving' && <span className="text-[11px] font-semibold text-slate-500">Saving progress...</span>}
+              {draftStatus === 'saved' && <span className="text-[11px] font-semibold text-emerald-700">Progress saved</span>}
+              {draftStatus === 'error' && <span className="text-[11px] font-semibold text-amber-800">Unable to save — retrying</span>}
+            </div>
+          )}
 
           {/* ==================================================== */}
           {/* SECTION 1: PERSONAL DETAILS */}
@@ -760,10 +992,12 @@ export default function DummyTicketsPage() {
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 sm:gap-4">
                     {/* Title */}
                     <div className="sm:col-span-3">
-                      <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                      <label htmlFor={`trav-${traveller.id}-title`} className="block text-xs font-bold text-[#082B61] mb-1.5">
                         Title
                       </label>
                       <select
+                        id={`trav-${traveller.id}-title`}
+                        name={`traveller_${index}_title`}
                         value={traveller.title}
                         onChange={(e) => handleUpdateTraveller(traveller.id, 'title', e.target.value)}
                         className="w-full bg-[#E2E8F0]/50 hover:bg-[#E2E8F0]/70 focus:bg-white border border-slate-300 rounded-xl px-3.5 py-3 text-sm font-semibold text-[#082B61] outline-none focus:border-[#082B61] focus:ring-2 focus:ring-blue-100 transition"
@@ -776,10 +1010,12 @@ export default function DummyTicketsPage() {
 
                     {/* First Name */}
                     <div className="sm:col-span-5">
-                      <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                      <label htmlFor={`trav-${traveller.id}-firstName`} className="block text-xs font-bold text-[#082B61] mb-1.5">
                         First Name
                       </label>
                       <input
+                        id={`trav-${traveller.id}-firstName`}
+                        name={`traveller_${index}_firstName`}
                         type="text"
                         value={traveller.firstName}
                         onChange={(e) => handleUpdateTraveller(traveller.id, 'firstName', e.target.value)}
@@ -799,10 +1035,12 @@ export default function DummyTicketsPage() {
 
                     {/* Last Name */}
                     <div className="sm:col-span-4">
-                      <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                      <label htmlFor={`trav-${traveller.id}-lastName`} className="block text-xs font-bold text-[#082B61] mb-1.5">
                         Last Name
                       </label>
                       <input
+                        id={`trav-${traveller.id}-lastName`}
+                        name={`traveller_${index}_lastName`}
                         type="text"
                         value={traveller.lastName}
                         onChange={(e) => handleUpdateTraveller(traveller.id, 'lastName', e.target.value)}
@@ -825,10 +1063,12 @@ export default function DummyTicketsPage() {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                     {/* Date of Birth */}
                     <div>
-                      <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                      <label htmlFor={`trav-${traveller.id}-dob`} className="block text-xs font-bold text-[#082B61] mb-1.5">
                         D.O.B
                       </label>
                       <input
+                        id={`trav-${traveller.id}-dob`}
+                        name={`traveller_${index}_dob`}
                         type="date"
                         max={new Date().toISOString().split('T')[0]}
                         value={traveller.dateOfBirth}
@@ -839,10 +1079,12 @@ export default function DummyTicketsPage() {
 
                     {/* Nationality */}
                     <div>
-                      <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                      <label htmlFor={`trav-${traveller.id}-nationality`} className="block text-xs font-bold text-[#082B61] mb-1.5">
                         Nationality
                       </label>
                       <input
+                        id={`trav-${traveller.id}-nationality`}
+                        name={`traveller_${index}_nationality`}
                         type="text"
                         value={traveller.nationality}
                         onChange={(e) => handleUpdateTraveller(traveller.id, 'nationality', e.target.value)}
@@ -878,10 +1120,12 @@ export default function DummyTicketsPage() {
               {/* Row 1: Dial Code, Contact Number */}
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 sm:gap-4">
                 <div className="sm:col-span-4">
-                  <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                  <label htmlFor="dt-dial-code" className="block text-xs font-bold text-[#082B61] mb-1.5">
                     Dial Code
                   </label>
                   <select
+                    id="dt-dial-code"
+                    name="dialCode"
                     value={contact.dialCode}
                     onChange={(e) => setContact((prev) => ({ ...prev, dialCode: e.target.value }))}
                     className="w-full bg-[#E2E8F0]/50 hover:bg-[#E2E8F0]/70 focus:bg-white border border-slate-300 rounded-xl px-3.5 py-3 text-sm font-semibold text-[#082B61] outline-none focus:border-[#082B61] focus:ring-2 focus:ring-blue-100 transition"
@@ -896,7 +1140,7 @@ export default function DummyTicketsPage() {
 
                 <div className="sm:col-span-8">
                   <div className="flex items-center justify-between mb-1.5">
-                    <label className="block text-xs font-bold text-[#082B61]">
+                    <label htmlFor="dt-contact-phone" className="block text-xs font-bold text-[#082B61]">
                       Contact Number
                     </label>
                     <VerifiedFieldBadge
@@ -908,6 +1152,8 @@ export default function DummyTicketsPage() {
                     />
                   </div>
                   <input
+                    id="dt-contact-phone"
+                    name="contactPhone"
                     type="tel"
                     value={contact.phone}
                     onChange={(e) => {
@@ -939,12 +1185,14 @@ export default function DummyTicketsPage() {
               {/* Row 2: E-Mail */}
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-bold text-[#082B61]">
+                  <label htmlFor="dt-contact-email" className="block text-xs font-bold text-[#082B61]">
                     E-Mail
                   </label>
                 </div>
                 <div className="relative">
                   <input
+                    id="dt-contact-email"
+                    name="contactEmail"
                     type="email"
                     value={contact.email}
                     onChange={(e) => {
@@ -1017,12 +1265,7 @@ export default function DummyTicketsPage() {
                       <button
                         key={pkg._id || pkg.slug}
                         type="button"
-                        onClick={() => {
-                          setSelectedPackage(pkg);
-                          if (Array.isArray(pkg.supportedItineraryTypes) && pkg.supportedItineraryTypes.length > 0 && !pkg.supportedItineraryTypes.includes(tripType)) {
-                            setTripType(pkg.supportedItineraryTypes[0]);
-                          }
-                        }}
+                        onClick={() => handleSelectPackage(pkg)}
                         className={`text-left p-4 rounded-2xl border-2 transition cursor-pointer ${
                           isSelected
                             ? 'border-[#082B61] bg-blue-50/40'
@@ -1040,7 +1283,7 @@ export default function DummyTicketsPage() {
                             ? 'Per passenger'
                             : pkg.pricingUnit === 'PER_BOOKING'
                             ? 'Per booking'
-                            : 'Pricing unit pending admin configuration'} • {pkg.deliveryTime || 'Standard Delivery'}
+                            : 'Pricing being finalized'} • {pkg.deliveryTime || 'Standard Delivery'}
                         </p>
                       </button>
                     );
@@ -1132,8 +1375,10 @@ export default function DummyTicketsPage() {
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-bold text-[#082B61] mb-1">Departure Date</label>
+                      <label htmlFor={`seg-${sIdx}-date`} className="block text-xs font-bold text-[#082B61] mb-1">Departure Date</label>
                       <input
+                        id={`seg-${sIdx}-date`}
+                        name={`segment_${sIdx}_departureDate`}
                         type="date"
                         min={new Date().toISOString().split('T')[0]}
                         value={seg.departureDate}
@@ -1231,10 +1476,12 @@ export default function DummyTicketsPage() {
               {/* Row 2: Departure Date and Return Date */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                 <div>
-                  <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                  <label htmlFor="dt-departure-date" className="block text-xs font-bold text-[#082B61] mb-1.5">
                     Departure
                   </label>
                   <input
+                    id="dt-departure-date"
+                    name="departureDate"
                     type="date"
                     min={new Date().toISOString().split('T')[0]}
                     value={flight.departureDate}
@@ -1261,10 +1508,12 @@ export default function DummyTicketsPage() {
 
                 {tripType === 'Return' && (
                   <div>
-                    <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                    <label htmlFor="dt-return-date" className="block text-xs font-bold text-[#082B61] mb-1.5">
                       Return Date
                     </label>
                     <input
+                      id="dt-return-date"
+                      name="returnDate"
                       type="date"
                       min={flight.departureDate || new Date().toISOString().split('T')[0]}
                       value={flight.returnDate}
@@ -1305,10 +1554,12 @@ export default function DummyTicketsPage() {
             <div className="space-y-4">
               {/* Purpose */}
               <div>
-                <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                <label htmlFor="dt-purpose" className="block text-xs font-bold text-[#082B61] mb-1.5">
                   Purpose to buy dummy ticket
                 </label>
                 <select
+                  id="dt-purpose"
+                  name="purpose"
                   value={purpose}
                   onChange={(e) => setPurpose(e.target.value)}
                   className="w-full bg-[#E2E8F0]/50 hover:bg-[#E2E8F0]/70 focus:bg-white border border-slate-300 rounded-xl px-3.5 py-3 text-sm font-semibold text-[#082B61] outline-none focus:border-[#082B61] focus:ring-2 focus:ring-blue-100 transition"
@@ -1323,10 +1574,12 @@ export default function DummyTicketsPage() {
 
               {/* Any Message */}
               <div>
-                <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                <label htmlFor="dt-message" className="block text-xs font-bold text-[#082B61] mb-1.5">
                   Any Message
                 </label>
                 <textarea
+                  id="dt-message"
+                  name="message"
                   rows={3}
                   value={message}
                   onChange={(e) => setMessage(e.target.value)}
@@ -1351,10 +1604,12 @@ export default function DummyTicketsPage() {
                 <h3 className="text-sm sm:text-base font-bold text-[#082B61] mb-2">
                   When Do You Want to Receive?
                 </h3>
-                <label className="block text-xs font-bold text-[#082B61] mb-1.5">
+                <label htmlFor="dt-required-date" className="block text-xs font-bold text-[#082B61] mb-1.5">
                   Receiving Date
                 </label>
                 <input
+                  id="dt-required-date"
+                  name="requiredDate"
                   type="date"
                   min={new Date().toISOString().split('T')[0]}
                   value={requiredDate}
@@ -1433,8 +1688,15 @@ export default function DummyTicketsPage() {
             return (
               <div className="pt-6 border-t border-slate-200">
                 {quoteError && (
-                  <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold">
-                    {quoteError}
+                  <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <span>
+                      {/pricing unit/i.test(quoteError)
+                        ? 'Online flight reservation checkout is temporarily unavailable while package pricing is being finalized. Please contact support to request assistance.'
+                        : quoteError}
+                    </span>
+                    <Link to="/contact?ask=true" className="font-bold text-[#082B61] underline shrink-0">
+                      Contact Support
+                    </Link>
                   </div>
                 )}
                 {priceChangedNotice && (
@@ -1448,7 +1710,7 @@ export default function DummyTicketsPage() {
                     {liveQuote?.pricingUnit === 'PER_BOOKING' ? ' • Flat Booking Rate' : liveQuote?.pricingUnit === 'PER_PASSENGER' ? ' • Per Passenger' : ''})
                   </span>
                   <span className="text-xl font-black text-[#2563EB]">
-                    {totalPrice !== null ? `₹${totalPrice.toLocaleString('en-IN')}` : '—'}
+                    {totalPrice !== null ? `₹${totalPrice.toLocaleString('en-IN')}` : 'Pending'}
                   </span>
                 </div>
 
@@ -1465,13 +1727,15 @@ export default function DummyTicketsPage() {
                   ) : (
                     <>
                       <span>
-                        {createdOrder
-                          ? `Retry Payment (₹${(totalPrice ?? 0).toLocaleString('en-IN')})`
+                        {totalPrice === null
+                          ? 'Pricing Unavailable — Contact Support'
+                          : createdOrder
+                          ? `Retry Payment (₹${totalPrice.toLocaleString('en-IN')})`
                           : totalPrice === 0
                           ? 'Verify & Submit Order'
-                          : `Continue to Payment (₹${(totalPrice ?? 0).toLocaleString('en-IN')})`}
+                          : `Continue to Payment (₹${totalPrice.toLocaleString('en-IN')})`}
                       </span>
-                      <ArrowRight size={18} />
+                      {totalPrice !== null && <ArrowRight size={18} />}
                     </>
                   )}
                 </button>

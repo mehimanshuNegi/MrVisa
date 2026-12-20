@@ -47,5 +47,8 @@ export const getMyHotelRequests = asyncHandler(async (req, res) => {
 
 export const getAllHotelRequests = asyncHandler(async (req, res) => {
   const result = await hotelService.getAllRequests(req.query);
-  return ApiResponse.paginated(res, result.items, result.pagination, 'Hotel reservation requests retrieved');
+  const items = (result.items || []).map((doc) =>
+    typeof doc?.toJSON === 'function' ? doc.toJSON({ isAdmin: true }) : doc
+  );
+  return ApiResponse.paginated(res, items, result.pagination, 'Hotel reservation requests retrieved');
 });

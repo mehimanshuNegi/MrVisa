@@ -1933,9 +1933,9 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                           </div>
                         </div>
 
-                        {(ticket.adminMessage || ticket.adminNotes) && (
+                        {ticket.adminMessage && (
                           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
-                            <span className="font-bold text-[#082B61]">Booking Note:</span> {ticket.adminMessage || ticket.adminNotes}
+                            <span className="font-bold text-[#082B61]">Booking Note:</span> {ticket.adminMessage}
                           </div>
                         )}
 

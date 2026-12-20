@@ -654,7 +654,7 @@ class ApplicationService {
   /**
    * Fetch active server-side application draft for customer or guest HttpOnly cookie
    */
-  async getApplicationDraft({ visaSlug = '', countrySlug = '', checkoutSessionId = '' } = {}) {
+  async getApplicationDraft({ visaSlug = '', countrySlug = '', serviceType = 'VISA', serviceSlug = '', checkoutSessionId = '' } = {}) {
     if (isMockMode()) {
       return { draft: null, missingDocumentsCount: 0, expiredNotice: false, uploadSessionToken: '' };
     }
@@ -664,7 +664,7 @@ class ApplicationService {
       ...(checkoutSessionId ? { 'x-checkout-session-id': checkoutSessionId } : {})
     };
     const res = await apiClient('/applications/draft', {
-      params: { visaSlug, countrySlug },
+      params: { visaSlug, countrySlug, serviceType, serviceSlug },
       headers,
       authContext: AUTH_CONTEXTS.CUSTOMER
     });
@@ -679,7 +679,7 @@ class ApplicationService {
   /**
    * Persist application draft to server cleanly with optimistic concurrency revision
    */
-  async saveApplicationDraft(payload) {
+  async saveApplicationDraft(payload, options = {}) {
     if (isMockMode()) {
       return { draft: null };
     }
@@ -696,6 +696,7 @@ class ApplicationService {
         ...(uploadSessionToken ? { uploadSessionToken } : {})
       },
       headers,
+      keepalive: Boolean(options?.keepalive),
       authContext: AUTH_CONTEXTS.CUSTOMER
     });
     return res?.data || res || {};
@@ -704,11 +705,11 @@ class ApplicationService {
   /**
    * Transfer guest draft ownership onto the newly authenticated customer session
    */
-  async claimApplicationDraft({ checkoutSessionId = '', visaSlug = '' } = {}) {
+  async claimApplicationDraft({ checkoutSessionId = '', visaSlug = '', serviceType = 'VISA', serviceSlug = '' } = {}) {
     if (isMockMode()) return { claimed: false };
     const res = await apiClient('/applications/draft/claim', {
       method: 'POST',
-      body: { checkoutSessionId, visaSlug },
+      body: { checkoutSessionId, visaSlug, serviceType, serviceSlug },
       authContext: AUTH_CONTEXTS.CUSTOMER
     });
     return res?.data || res || {};
@@ -717,11 +718,11 @@ class ApplicationService {
   /**
    * Clear active draft and guest draft cookie
    */
-  async deleteApplicationDraft({ visaSlug = '', countrySlug = '' } = {}) {
+  async deleteApplicationDraft({ visaSlug = '', countrySlug = '', serviceType = 'VISA', serviceSlug = '' } = {}) {
     if (isMockMode()) return { invalidatedCount: 0 };
     const res = await apiClient('/applications/draft', {
       method: 'DELETE',
-      params: { visaSlug, countrySlug },
+      params: { visaSlug, countrySlug, serviceType, serviceSlug },
       authContext: AUTH_CONTEXTS.CUSTOMER
     });
     return res?.data || res || {};

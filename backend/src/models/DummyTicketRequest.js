@@ -256,7 +256,8 @@ const dummyTicketRequestSchema = new mongoose.Schema(
     timestamps: true,
     toJSON: {
       virtuals: true,
-      transform: (_, ret) => {
+      transform: (_, ret, options = {}) => {
+        const isAdmin = options?.isAdmin === true || options?.role === 'ADMIN' || options?.role === 'SUPER_ADMIN';
         ret.id = ret._id.toString();
         ret.referenceNumber = ret.referenceNumber || ret.requestId;
         const effectiveAmount = ret.totalAmount ?? ret.price ?? 0;
@@ -264,6 +265,25 @@ const dummyTicketRequestSchema = new mongoose.Schema(
         ret.route = `${ret.flight?.from || ''} → ${ret.flight?.to || ''}`;
         delete ret.paymentLocks;
         delete ret.__v;
+        if (!isAdmin) {
+          delete ret.adminNotes;
+          delete ret.checkoutSessionId;
+          if (Array.isArray(ret.timeline)) {
+            const SAFE_FIXED_NOTE_RE = /^(Order created, awaiting payment|Submitted \(no fee due\)|Customer submitted supporting correction document|Deliverable itinerary uploaded \()/i;
+            ret.timeline = ret.timeline.map((entry) => {
+              if (!entry || typeof entry !== 'object') return entry;
+              const safeStatus = entry.status || 'updated';
+              const hasSafeProvenance =
+                entry.source === 'CUSTOMER_VISIBLE' ||
+                (typeof entry.note === 'string' && SAFE_FIXED_NOTE_RE.test(entry.note.trim()));
+              return {
+                status: safeStatus,
+                note: hasSafeProvenance ? String(entry.note || '') : `Status updated to ${safeStatus}`,
+                updatedAt: entry.updatedAt || null
+              };
+            });
+          }
+        }
         return ret;
       }
     }

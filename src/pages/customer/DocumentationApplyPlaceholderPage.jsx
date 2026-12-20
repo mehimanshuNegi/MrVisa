@@ -15,12 +15,14 @@ import {
   countryService,
   authService,
   paymentService,
-  settingsService
+  settingsService,
+  applicationService
 } from '../../services';
 import { useAuth } from '../../context/AuthContext';
 import { validateName } from '../../utils/nameValidator';
 import { validateEmail } from '../../utils/emailValidator';
 import { validatePhone } from '../../utils/phoneValidator';
+import { sanitizeCustomerDocCopy } from '../../utils/docDisplayCopy';
 import {
   normalizeDocumentationField,
   buildFieldLookupMap,
@@ -35,10 +37,12 @@ import SupportingDocumentsStep from '../../components/documentation/SupportingDo
 import DocumentationReviewStep from '../../components/documentation/DocumentationReviewStep';
 
 const STEPS = [
-  { id: 'details', number: 1, title: 'Application Details' },
-  { id: 'documents', number: 2, title: 'Supporting Documents' },
-  { id: 'review', number: 3, title: 'Review & Payment' }
+  { id: 'details', number: 1, title: 'Application Details', shortTitle: 'Details' },
+  { id: 'documents', number: 2, title: 'Supporting Documents', shortTitle: 'Documents' },
+  { id: 'review', number: 3, title: 'Review & Payment', shortTitle: 'Review' }
 ];
+const STEP_INDEX_TO_DRAFT_KEY = ['details', 'documents', 'review'];
+const DRAFT_KEY_TO_STEP_INDEX = { details: 0, documents: 1, review: 2, payment: 2 };
 
 const CHECKOUT_SID_STORAGE_PREFIX = 'nimufly_doc_checkout_sid:';
 
@@ -132,6 +136,18 @@ export default function DocumentationApplyPlaceholderPage() {
   const [verifiedTokenState, setVerifiedTokenState] = useState({ phone: '', token: '' });
 
   const hasUnsavedWorkRef = useRef(false);
+  const draftRevisionRef = useRef(null);
+  const draftInitializedRef = useRef(false);
+  const draftSaveInFlightRef = useRef(false);
+  const draftDirtyWhileSavingRef = useRef(false);
+  const draftSaveSeqRef = useRef(0);
+  const preserveExistingSensitiveRef = useRef(false);
+  const lastSavedDigestRef = useRef('');
+  const [draftStatus, setDraftStatus] = useState('idle'); // 'idle' | 'saving' | 'saved' | 'error'
+  const [recoverableDraft, setRecoverableDraft] = useState(null);
+  const [draftMissingDocsCount, setDraftMissingDocsCount] = useState(0);
+  const [draftRecoveredBanner, setDraftRecoveredBanner] = useState('');
+  const [sensitiveDecryptionWarning, setSensitiveDecryptionWarning] = useState('');
 
   useEffect(() => {
     if (user) {
@@ -178,6 +194,8 @@ export default function DocumentationApplyPlaceholderPage() {
     setSubmitError('');
     setVerifiedTokenState({ phone: '', token: '' });
     setConsentState({ termsAccepted: false, dataProcessingAccepted: false });
+    preserveExistingSensitiveRef.current = false;
+    setSensitiveDecryptionWarning('');
   }, [slug, userScopeId]);
 
   useEffect(() => {
@@ -237,6 +255,30 @@ export default function DocumentationApplyPlaceholderPage() {
         if (Object.keys(defaults).length > 0) {
           setDetails((prev) => ({ ...defaults, ...prev }));
         }
+
+        // Check for an existing server-side draft (strictly authorized; zero sensitive browser storage)
+        try {
+          const draftRes = await applicationService.getApplicationDraft({
+            serviceType: 'DOCUMENTATION',
+            serviceSlug: String(hydrated.slug || slug).toLowerCase(),
+            checkoutSessionId
+          });
+          if (!active) return;
+          if (draftRes?.draft && (draftRes.draft.formData || Object.keys(draftRes.draft.uploadedDocuments || {}).length > 0 || draftRes.draft.pendingOrderRef)) {
+            setRecoverableDraft(draftRes.draft);
+            setDraftMissingDocsCount(Number(draftRes.missingDocumentsCount || 0));
+            if (draftRes.sensitiveDecryptionFailed) {
+              preserveExistingSensitiveRef.current = true;
+              setSensitiveDecryptionWarning(
+                'Some previously saved sensitive fields could not be decrypted. Please re-enter them before checkout — your previously saved encrypted data has not been overwritten.'
+              );
+            }
+          } else {
+            draftInitializedRef.current = true;
+          }
+        } catch {
+          draftInitializedRef.current = true;
+        }
       } catch (err) {
         if (active) {
           setLoadError(err?.message || 'Unable to load service configuration right now.');
@@ -261,6 +303,30 @@ export default function DocumentationApplyPlaceholderPage() {
 
   const fieldMap = useMemo(() => buildFieldLookupMap(normalizedFields), [normalizedFields]);
 
+  const duplicateEmailField = useMemo(
+    () => normalizedFields.find((f) => f.fieldId === 'email_id' && f.inputType === 'email' && isFieldVisible(f, details, fieldMap)),
+    [normalizedFields, details, fieldMap]
+  );
+  const duplicatePhoneField = useMemo(
+    () => normalizedFields.find((f) => f.fieldId === 'mobile_number' && f.inputType === 'phone' && isFieldVisible(f, details, fieldMap)),
+    [normalizedFields, details, fieldMap]
+  );
+  const isApplicantEmailRequired = Boolean(
+    duplicateEmailField && isFieldRequired(duplicateEmailField, details, fieldMap)
+  );
+
+  // Merge single-source Applicant Contact values into mirrored legacy detail keys before validation/submission
+  const buildMergedDetails = () => {
+    const merged = { ...details };
+    if (duplicatePhoneField && applicant.phone.trim()) {
+      merged.mobile_number = applicant.phone.trim();
+    }
+    if (duplicateEmailField && applicant.email.trim()) {
+      merged.email_id = applicant.email.trim();
+    }
+    return merged;
+  };
+
   const {
     visibleDetailFields,
     groupedSections,
@@ -282,6 +348,10 @@ export default function DocumentationApplyPlaceholderPage() {
         visDetails.push(f);
         hybrids.push(f);
       } else {
+        // Hide duplicate mobile_number / email_id inputs; Applicant Contact Info is the single entry point
+        if ((f.fieldId === 'mobile_number' && f.inputType === 'phone') || (f.fieldId === 'email_id' && f.inputType === 'email')) {
+          continue;
+        }
         visDetails.push(f);
       }
     }
@@ -293,7 +363,7 @@ export default function DocumentationApplyPlaceholderPage() {
 
     const groups = new Map();
     for (const f of visDetails) {
-      const secName = f.section || f.category || 'Service Details';
+      const secName = sanitizeCustomerDocCopy(f.section || f.category || 'Service Details');
       if (!groups.has(secName)) groups.set(secName, []);
       groups.get(secName).push(f);
     }
@@ -320,6 +390,195 @@ export default function DocumentationApplyPlaceholderPage() {
       .map(([, doc]) => doc);
   }, [uploadedDocs, fileFields, hybridFields]);
 
+  // Server-side debounced draft autosave (zero sensitive browser storage)
+  const buildSanitizedDraftPayload = () => {
+    const docMeta = {};
+    for (const [k, d] of Object.entries(uploadedDocs || {})) {
+      if (d && (d.storageKey || d.documentId)) {
+        docMeta[k] = {
+          name: d.name || '',
+          originalFilename: d.originalFilename || d.name || '',
+          storageKey: d.storageKey || '',
+          documentId: d.documentId || d._id || d.id || '',
+          requirementKey: d.requirementKey || k,
+          documentType: d.documentType || d.name || '',
+          mimeType: d.mimeType || '',
+          fileSize: Number(d.fileSize) || 0
+        };
+      }
+    }
+    return {
+      serviceType: 'DOCUMENTATION',
+      serviceSlug: String(service?.slug || slug || '').toLowerCase(),
+      configVersion: Number(service?.configVersion || 1),
+      checkoutSessionId,
+      currentStep: STEP_INDEX_TO_DRAFT_KEY[currentStep] || 'details',
+      expectedRevision: draftRevisionRef.current,
+      pendingOrderRef: createdOrder?.requestId || createdOrder?.referenceNumber || '',
+      ...(preserveExistingSensitiveRef.current ? { preserveExistingSensitive: true } : {}),
+      formData: {
+        applicant,
+        details: buildMergedDetails(),
+        consentState
+      },
+      uploadedDocuments: docMeta
+    };
+  };
+
+  const flushDraftSave = async ({ keepalive = false } = {}) => {
+    if (!draftInitializedRef.current || !service || submissionSuccess) return;
+    const hasAnyContent =
+      Boolean(applicant.name.trim()) ||
+      Boolean(applicant.phone.trim()) ||
+      Object.keys(details).length > 0 ||
+      Object.keys(uploadedDocs).length > 0 ||
+      Boolean(createdOrder);
+    if (!hasAnyContent) return;
+
+    const payload = buildSanitizedDraftPayload();
+    const digest = JSON.stringify({
+      step: payload.currentStep,
+      formData: payload.formData,
+      docs: payload.uploadedDocuments,
+      pendingOrderRef: payload.pendingOrderRef
+    });
+    if (digest === lastSavedDigestRef.current && !keepalive) return;
+    if (draftSaveInFlightRef.current) {
+      draftDirtyWhileSavingRef.current = true;
+      return;
+    }
+
+    draftSaveInFlightRef.current = true;
+    const seq = ++draftSaveSeqRef.current;
+    setDraftStatus('saving');
+    try {
+      const res = await applicationService.saveApplicationDraft(payload, { keepalive });
+      if (seq === draftSaveSeqRef.current) {
+        if (res?.draft?.revision) {
+          draftRevisionRef.current = res.draft.revision;
+        }
+        lastSavedDigestRef.current = digest;
+        setDraftStatus('saved');
+      }
+    } catch (err) {
+      if (seq === draftSaveSeqRef.current) {
+        if (err?.status === 409 && err?.data?.data?.latestRevision) {
+          draftRevisionRef.current = err.data.data.latestRevision;
+        }
+        setDraftStatus('error');
+      }
+    } finally {
+      draftSaveInFlightRef.current = false;
+      if (draftDirtyWhileSavingRef.current) {
+        draftDirtyWhileSavingRef.current = false;
+        setTimeout(() => { flushDraftSave(); }, 500);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!draftInitializedRef.current || !service || submissionSuccess || recoverableDraft) return undefined;
+    const timer = setTimeout(() => {
+      flushDraftSave();
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [applicant, details, uploadedDocs, currentStep, consentState, createdOrder, service, submissionSuccess, recoverableDraft]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushDraftSave({ keepalive: true });
+      }
+    };
+    const handlePageHide = () => {
+      flushDraftSave({ keepalive: true });
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  });
+
+  const handleResumeDraft = async () => {
+    const d = recoverableDraft;
+    if (!d) return;
+    draftRevisionRef.current = d.revision || 1;
+    if (d.checkoutSessionId && /^doc_[a-zA-Z0-9_-]{8,64}$/.test(d.checkoutSessionId)) {
+      setCheckoutSessionId(d.checkoutSessionId);
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.setItem(getCheckoutSessionStorageKey(slug, userScopeId), d.checkoutSessionId);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+    if (d.formData?.applicant) setApplicant((p) => ({ ...p, ...d.formData.applicant }));
+    if (d.formData?.details) setDetails((p) => ({ ...p, ...d.formData.details }));
+    if (d.formData?.consentState) setConsentState((p) => ({ ...p, ...d.formData.consentState }));
+    if (d.uploadedDocuments && typeof d.uploadedDocuments === 'object') {
+      setUploadedDocs(d.uploadedDocuments);
+    }
+    if (d.configVersion && service?.configVersion && Number(d.configVersion) !== Number(service.configVersion)) {
+      setConfigOrPriceChangeNotice(
+        'This service configuration was updated since you saved your draft. Please review your restored fields carefully.'
+      );
+    }
+    if (d.pendingOrderRef) {
+      try {
+        const existing = await documentationService.getRequestById(d.pendingOrderRef);
+        if (existing && !['CANCELLED', 'REJECTED'].includes(existing.status)) {
+          setCreatedOrder(existing);
+          if (existing.paymentStatus === 'SUCCESS' || existing.paymentStatus === 'NO_PAYMENT_REQUIRED') {
+            setSubmissionSuccess(existing);
+            setRecoverableDraft(null);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to form recovery if order cannot be fetched without auth
+      }
+    }
+    const targetStep = DRAFT_KEY_TO_STEP_INDEX[d.currentStep];
+    if (typeof targetStep === 'number') setCurrentStep(targetStep);
+    setDraftRecoveredBanner(
+      draftMissingDocsCount > 0
+        ? `Progress restored. ${draftMissingDocsCount} previously uploaded file(s) expired or are missing — please re-upload before checkout.`
+        : 'Your saved progress and uploaded documents have been restored.'
+    );
+    setRecoverableDraft(null);
+    draftInitializedRef.current = true;
+    setDraftStatus('saved');
+  };
+
+  const handleStartFreshDraft = async () => {
+    const confirmed = window.confirm('Discard your saved draft and start fresh? Uploaded files will need to be re-attached.');
+    if (!confirmed) return;
+    try {
+      await applicationService.deleteApplicationDraft({
+        serviceType: 'DOCUMENTATION',
+        serviceSlug: String(service?.slug || slug || '').toLowerCase()
+      });
+    } catch {
+      // non-fatal
+    }
+    draftRevisionRef.current = null;
+    lastSavedDigestRef.current = '';
+    setRecoverableDraft(null);
+    setDraftMissingDocsCount(0);
+    setDraftRecoveredBanner('');
+    preserveExistingSensitiveRef.current = false;
+    setSensitiveDecryptionWarning('');
+    setCurrentStep(0);
+    setDetails({});
+    setUploadedDocs({});
+    setCreatedOrder(null);
+    setDraftStatus('idle');
+    draftInitializedRef.current = true;
+  };
+
   const handleFieldChange = (fieldId, val) => {
     setDetails((prev) => ({ ...prev, [fieldId]: val }));
     setFieldErrors((prev) => {
@@ -333,10 +592,13 @@ export default function DocumentationApplyPlaceholderPage() {
   };
 
   const validateStep1 = () => {
+    const mergedDetails = buildMergedDetails();
     const appErrs = {};
     const nameCheck = validateName(applicant.name);
     if (!nameCheck.isValid) appErrs.name = nameCheck.error || 'Please enter your full name.';
-    if (applicant.email.trim()) {
+    if (isApplicantEmailRequired && !applicant.email.trim()) {
+      appErrs.email = 'Email address is required for this service.';
+    } else if (applicant.email.trim()) {
       const emailCheck = validateEmail(applicant.email);
       if (!emailCheck.isValid) appErrs.email = emailCheck.error || 'Please enter a valid email address.';
     }
@@ -361,7 +623,7 @@ export default function DocumentationApplyPlaceholderPage() {
 
     const dynCheck = validateDynamicDetailsAndDocs({
       fields: step1Fields,
-      details,
+      details: mergedDetails,
       documents: uploadedDocsList,
       validateEmailFn: validateEmail,
       validatePhoneFn: validatePhone
@@ -418,12 +680,14 @@ export default function DocumentationApplyPlaceholderPage() {
   const handleNext = () => {
     if (currentStep === 0) {
       if (!validateStep1()) return;
+      flushDraftSave();
       setCurrentStep(1);
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
     if (currentStep === 1) {
       if (!validateStep2()) return;
+      flushDraftSave();
       setCurrentStep(2);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -532,7 +796,7 @@ export default function DocumentationApplyPlaceholderPage() {
         return;
       }
 
-      const stripped = stripHiddenConditionalDetails(normalizedFields, details, uploadedDocsList);
+      const stripped = stripHiddenConditionalDetails(normalizedFields, buildMergedDetails(), uploadedDocsList);
       const policies = publicSettings?.legalPolicies || {};
 
       const payload = {
@@ -651,6 +915,11 @@ export default function DocumentationApplyPlaceholderPage() {
       setVerifiedTokenState({ phone: applicant.phone.trim(), token });
       setOtpModalOpen(false);
       await refreshProfile?.();
+      await applicationService.claimApplicationDraft({
+        serviceType: 'DOCUMENTATION',
+        serviceSlug: String(service?.slug || slug || '').toLowerCase(),
+        checkoutSessionId
+      }).catch(() => {});
       await finalizeOrderAndPay(token);
     } catch (err) {
       setOtpError(err?.message || 'Invalid or expired verification code.');
@@ -789,41 +1058,106 @@ export default function DocumentationApplyPlaceholderPage() {
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] pb-16">
       {/* Focused Application Header */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
-        <div className="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <Link
               to={`/documentation/${service.slug}`}
               className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 hover:text-[#082B61] shrink-0"
             >
               <ArrowLeft size={15} />
-              <span>Service Info</span>
+              <span className="hidden sm:inline">Service Info</span>
             </Link>
-            <span className="text-slate-300">|</span>
+            <span className="hidden sm:inline text-slate-300">|</span>
             <h1 className="text-sm sm:text-base font-black text-[#082B61] truncate">{service.title}</h1>
           </div>
-          <div className="text-right shrink-0">
-            <span className="text-xs text-slate-400 block">Total Fee</span>
-            <span className="text-sm font-black text-[#082B61]">₹{totalPayableAmount.toLocaleString('en-IN')}</span>
+          <div className="flex items-center gap-2.5 shrink-0 pr-1">
+            {draftStatus === 'saving' && (
+              <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 bg-slate-100 px-2.5 py-0.5 rounded-full">
+                <Loader2 size={11} className="animate-spin" />
+                <span>Saving progress...</span>
+              </span>
+            )}
+            {draftStatus === 'saved' && (
+              <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200/70 px-2.5 py-0.5 rounded-full">
+                <CheckCircle2 size={11} />
+                <span>Progress saved</span>
+              </span>
+            )}
+            {draftStatus === 'error' && (
+              <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                <AlertCircle size={11} />
+                <span>Unable to save — retrying</span>
+              </span>
+            )}
+            <div className="text-right">
+              <span className="text-[10.5px] sm:text-xs text-slate-400 block leading-tight">Total Fee</span>
+              <span className="text-sm font-black text-[#082B61] leading-tight whitespace-nowrap">₹{totalPayableAmount.toLocaleString('en-IN')}</span>
+            </div>
           </div>
         </div>
       </header>
 
-      <div className="max-w-4xl mx-auto px-4 sm:px-6 pt-7 space-y-6">
+      <div className="max-w-4xl mx-auto px-4 sm:px-6 pt-6 sm:pt-7 space-y-5 sm:space-y-6">
+        {recoverableDraft && (
+          <div className="p-4 rounded-2xl bg-blue-50 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs sm:text-[13px] text-[#082B61] space-y-0.5">
+              <p className="font-extrabold">Unfinished draft found</p>
+              <p className="text-slate-600">
+                Resume your saved {service.title} progress{draftMissingDocsCount > 0 ? ` (${draftMissingDocsCount} expired file(s) will need re-upload)` : ''}.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleStartFreshDraft}
+                className="px-3.5 py-2 rounded-full border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:border-red-300 cursor-pointer"
+              >
+                Start Fresh
+              </button>
+              <button
+                type="button"
+                onClick={handleResumeDraft}
+                className="px-4 py-2 rounded-full bg-[#2563EB] hover:bg-blue-700 text-xs font-bold text-white cursor-pointer"
+              >
+                Resume Application
+              </button>
+            </div>
+          </div>
+        )}
+
+        {sensitiveDecryptionWarning && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold flex items-center justify-between gap-2" role="alert">
+            <span>{sensitiveDecryptionWarning}</span>
+            <button type="button" onClick={() => setSensitiveDecryptionWarning('')} className="text-amber-800 hover:underline font-bold cursor-pointer shrink-0">
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {draftRecoveredBanner && (
+          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center justify-between gap-2">
+            <span>{draftRecoveredBanner}</span>
+            <button type="button" onClick={() => setDraftRecoveredBanner('')} className="text-emerald-700 hover:underline font-bold cursor-pointer">
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {/* Clean Step Progress Bar */}
-        <nav aria-label="Application steps" className="bg-white border border-slate-200 rounded-2xl p-4">
+        <nav aria-label="Application steps" className="bg-white border border-slate-200 rounded-2xl p-3 sm:p-4">
           <ol className="grid grid-cols-3 gap-2 sm:gap-4">
             {STEPS.map((st, idx) => {
               const isActive = idx === currentStep;
               const isDone = idx < currentStep;
               return (
-                <li key={st.id} className="flex items-center gap-2.5">
+                <li key={st.id} className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
                   <button
                     type="button"
                     onClick={() => {
                       if (idx < currentStep && !isSubmitting) setCurrentStep(idx);
                     }}
                     disabled={idx > currentStep || isSubmitting}
-                    className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-black shrink-0 transition-colors ${
+                    className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full flex items-center justify-center text-[11px] sm:text-xs font-black shrink-0 transition-colors ${
                       isDone
                         ? 'bg-emerald-600 text-white cursor-pointer'
                         : isActive
@@ -831,14 +1165,15 @@ export default function DocumentationApplyPlaceholderPage() {
                           : 'bg-slate-100 text-slate-500'
                     }`}
                   >
-                    {isDone ? <CheckCircle2 size={14} /> : st.number}
+                    {isDone ? <CheckCircle2 size={13} /> : st.number}
                   </button>
                   <span
-                    className={`text-xs sm:text-[13px] font-bold truncate ${
+                    className={`text-[11.5px] sm:text-[13px] font-bold leading-tight ${
                       isActive ? 'text-[#082B61]' : isDone ? 'text-emerald-700' : 'text-slate-400'
                     }`}
                   >
-                    {st.title}
+                    <span className="sm:hidden">{st.shortTitle}</span>
+                    <span className="hidden sm:inline">{st.title}</span>
                   </span>
                 </li>
               );
@@ -861,7 +1196,7 @@ export default function DocumentationApplyPlaceholderPage() {
             {service.sensitiveDataNotice && (
               <div className="p-3.5 rounded-xl bg-blue-50/60 border border-blue-200/80 flex items-start gap-2.5 text-xs text-[#082B61]">
                 <ShieldCheck size={16} className="text-[#2563EB] shrink-0 mt-0.5" />
-                <span>{service.sensitiveDataNotice}</span>
+                <span>{sanitizeCustomerDocCopy(service.sensitiveDataNotice)}</span>
               </div>
             )}
 
@@ -920,7 +1255,7 @@ export default function DocumentationApplyPlaceholderPage() {
 
                 <div>
                   <label htmlFor="doc-app-email" className="block text-[13.5px] font-bold text-[#082B61] mb-1.5">
-                    Email Address
+                    Email Address {isApplicantEmailRequired && <span className="text-red-500">*</span>}
                   </label>
                   <input
                     id="doc-app-email"
@@ -971,7 +1306,11 @@ export default function DocumentationApplyPlaceholderPage() {
                     return (
                       <div key={field.fieldId} className="space-y-1.5">
                         <DynamicFieldRenderer
-                          field={field}
+                          field={{
+                            ...field,
+                            title: sanitizeCustomerDocCopy(field.title),
+                            helpText: sanitizeCustomerDocCopy(field.helpText || field.description || '')
+                          }}
                           value={details[field.fieldId]}
                           onChange={(val) => handleFieldChange(field.fieldId, val)}
                           requiredNow={Boolean(requiredMap[field.fieldId])}

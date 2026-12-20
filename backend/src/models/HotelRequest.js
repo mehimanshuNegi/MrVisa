@@ -131,11 +131,16 @@ const hotelRequestSchema = new mongoose.Schema(
     timestamps: true,
     toJSON: {
       virtuals: true,
-      transform: (_, ret) => {
+      transform: (_, ret, options = {}) => {
+        const isAdmin = options?.isAdmin === true || options?.role === 'ADMIN' || options?.role === 'SUPER_ADMIN';
         ret.id = ret._id.toString();
         ret.referenceNumber = ret.referenceNumber || ret.requestId;
         delete ret.paymentLocks;
         delete ret.__v;
+        if (!isAdmin) {
+          delete ret.adminNotes;
+          delete ret.checkoutSessionId;
+        }
         return ret;
       }
     }

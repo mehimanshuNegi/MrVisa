@@ -555,7 +555,7 @@ export function shouldAttachHostedTestToken(endpoint = '', method = 'GET', effec
  */
 export async function apiClient(
   endpoint,
-  { method = 'GET', body, headers = {}, params, authContext = AUTH_CONTEXTS.AUTO, _isRetry = false } = {}
+  { method = 'GET', body, headers = {}, params, authContext = AUTH_CONTEXTS.AUTO, keepalive = false, _isRetry = false } = {}
 ) {
   const baseUrl = resolveApiBaseUrl(endpoint);
   let url = `${baseUrl}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
@@ -618,14 +618,25 @@ export async function apiClient(
   const timeoutId = setTimeout(() => controller.abort(), API_CONFIG.TIMEOUT_MS || 25000);
 
   try {
+    const serializedBody = isFormData
+      ? body
+      : (body !== undefined && body !== null
+        ? (typeof body === 'string' ? body : JSON.stringify(body))
+        : undefined);
+    // Respect browser keepalive payload limit (64 KiB spec cap; stay safely under 60,000 bytes)
+    let useKeepalive = false;
+    if (keepalive && !isFormData && typeof serializedBody === 'string') {
+      const byteLength = typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(serializedBody).length
+        : serializedBody.length * 2;
+      useKeepalive = byteLength > 0 && byteLength < 60000;
+    }
+
     const response = await fetch(url, {
       method,
       headers: requestHeaders,
-      body: isFormData
-        ? body
-        : (body !== undefined && body !== null
-          ? (typeof body === 'string' ? body : JSON.stringify(body))
-          : undefined),
+      body: serializedBody,
+      ...(useKeepalive ? { keepalive: true } : {}),
       signal: controller.signal,
       credentials: 'include' // Always include cookies for cross-origin and HttpOnly refresh token
     });

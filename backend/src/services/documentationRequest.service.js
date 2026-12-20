@@ -13,6 +13,7 @@ import { pricingService } from './pricing.service.js';
 import { verificationService } from './verification.service.js';
 import { documentService, resolveUploadSessionToken } from './document.service.js';
 import { siteSettingsService } from './siteSettings.service.js';
+import { applicationDraftService, DRAFT_COOKIE_NAME } from './applicationDraft.service.js';
 import {
   AUDIT_ACTIONS,
   AUDIT_ENTITIES,
@@ -392,6 +393,7 @@ class DocumentationRequestService {
           {
             status: initialStatus,
             note: isZeroFee ? 'Submitted (no fee due)' : 'Order created, awaiting payment',
+            source: 'CUSTOMER_VISIBLE',
             updatedAt: new Date(),
             updatedBy: nameCheck.normalized
           }
@@ -434,6 +436,12 @@ class DocumentationRequestService {
       if (!committed) {
         throw ApiError.conflict('Verification lock could not be finalized; please retry cleanly.');
       }
+      await applicationDraftService.markFinalizedByCheckout({
+        customerId: user._id,
+        checkoutSessionId,
+        referenceNumber: createdRequest.requestId,
+        guestToken: req?.cookies?.[DRAFT_COOKIE_NAME] || ''
+      }).catch(() => {});
     } catch (err) {
       if (createdRequest?._id) {
         await Document.updateMany(
@@ -652,9 +660,11 @@ class DocumentationRequestService {
       }
 
       setFields.status = status;
+      const safeCustomerNote = String(adminMessage || '').trim() || `Status updated to ${status}`;
       timelineEntry = {
         status,
-        note: adminMessage || adminNotes || `Status updated to ${status}`,
+        note: safeCustomerNote,
+        source: 'CUSTOMER_VISIBLE',
         updatedAt: new Date(),
         updatedBy: adminUser?.email || 'Admin'
       };
@@ -753,6 +763,7 @@ class DocumentationRequestService {
     const timelineEntry = {
       status: DOCUMENTATION_STATUS.ACTION_REQUIRED,
       note: `Correction requested: ${reason}`,
+      source: 'CUSTOMER_VISIBLE',
       updatedAt: new Date(),
       updatedBy: adminUser?.email || 'Admin'
     };
@@ -928,6 +939,7 @@ class DocumentationRequestService {
     const timelineEntry = {
       status: nextStatus,
       note: resolved ? 'Customer submitted requested correction document' : 'Customer uploaded supporting document',
+      source: 'CUSTOMER_VISIBLE',
       updatedAt: new Date(),
       updatedBy: customerUser.name || customerUser.phone || 'Customer'
     };
@@ -1059,6 +1071,7 @@ class DocumentationRequestService {
         timeline: {
           status: DOCUMENTATION_STATUS.COMPLETED,
           note: `Deliverable PDF uploaded (${doc.name})`,
+          source: 'CUSTOMER_VISIBLE',
           updatedAt: new Date(),
           updatedBy: adminUser?.email || 'Admin'
         }

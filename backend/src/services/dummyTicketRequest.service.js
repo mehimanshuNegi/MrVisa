@@ -13,6 +13,7 @@ import { pricingService } from './pricing.service.js';
 import { verificationService } from './verification.service.js';
 import { documentService, resolveUploadSessionToken } from './document.service.js';
 import { siteSettingsService } from './siteSettings.service.js';
+import { applicationDraftService, DRAFT_COOKIE_NAME } from './applicationDraft.service.js';
 import {
   AUDIT_ACTIONS,
   AUDIT_ENTITIES,
@@ -352,6 +353,7 @@ class DummyTicketRequestService {
           {
             status: initialStatus,
             note: isZeroFee ? 'Submitted (no fee due)' : 'Order created, awaiting payment',
+            source: 'CUSTOMER_VISIBLE',
             updatedAt: new Date(),
             updatedBy: leadPassengerName
           }
@@ -364,6 +366,12 @@ class DummyTicketRequestService {
       if (!committed) {
         throw ApiError.conflict('Verification lock could not be finalized; please retry cleanly.');
       }
+      await applicationDraftService.markFinalizedByCheckout({
+        customerId: user._id,
+        checkoutSessionId,
+        referenceNumber: request.requestId,
+        guestToken: req?.cookies?.[DRAFT_COOKIE_NAME] || ''
+      }).catch(() => {});
     } catch (err) {
       if (request?._id) {
         await DummyTicketRequest.findByIdAndUpdate(request._id, { $set: { isDeleted: true } }).catch(() => {});
@@ -556,9 +564,11 @@ class DummyTicketRequestService {
 
       request.status = status;
       request.timeline = request.timeline || [];
+      const safeCustomerNote = String(adminMessage || '').trim() || `Status updated to ${status}`;
       request.timeline.push({
         status,
-        note: adminMessage || adminNotes || `Status updated to ${status}`,
+        note: safeCustomerNote,
+        source: 'CUSTOMER_VISIBLE',
         updatedAt: new Date(),
         updatedBy: adminUser?.email || 'Admin'
       });
@@ -615,6 +625,7 @@ class DummyTicketRequestService {
     request.timeline.push({
       status: DUMMY_TICKET_STATUS.ACTION_REQUIRED,
       note: `Correction requested: ${reason}`,
+      source: 'CUSTOMER_VISIBLE',
       updatedAt: new Date(),
       updatedBy: adminUser?.email || 'Admin'
     });
@@ -691,6 +702,7 @@ class DummyTicketRequestService {
     request.timeline.push({
       status: request.status,
       note: 'Customer submitted supporting correction document',
+      source: 'CUSTOMER_VISIBLE',
       updatedAt: new Date(),
       updatedBy: customerUser.name || customerUser.phone || 'Customer'
     });
@@ -729,6 +741,7 @@ class DummyTicketRequestService {
       request.timeline.push({
         status: DUMMY_TICKET_STATUS.COMPLETED,
         note: `Deliverable itinerary uploaded (${doc.name})`,
+        source: 'CUSTOMER_VISIBLE',
         updatedAt: new Date(),
         updatedBy: adminUser?.email || 'Admin'
       });

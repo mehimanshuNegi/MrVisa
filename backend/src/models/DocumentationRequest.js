@@ -283,6 +283,21 @@ const documentationRequestSchema = new mongoose.Schema(
               return copy;
             });
           }
+          if (Array.isArray(ret.timeline)) {
+            const SAFE_FIXED_NOTE_RE = /^(Order created, awaiting payment|Submitted \(no fee due\)|Customer (submitted|uploaded) |Deliverable PDF uploaded \()/i;
+            ret.timeline = ret.timeline.map((entry) => {
+              if (!entry || typeof entry !== 'object') return entry;
+              const safeStatus = entry.status || 'updated';
+              const hasSafeProvenance =
+                entry.source === 'CUSTOMER_VISIBLE' ||
+                (typeof entry.note === 'string' && SAFE_FIXED_NOTE_RE.test(entry.note.trim()));
+              return {
+                status: safeStatus,
+                note: hasSafeProvenance ? String(entry.note || '') : `Status updated to ${safeStatus}`,
+                updatedAt: entry.updatedAt || null
+              };
+            });
+          }
         }
         return ret;
       }

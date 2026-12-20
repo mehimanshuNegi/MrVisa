@@ -17,6 +17,7 @@ import {
 import { documentationService } from '../../services';
 import { useRegisterPersistentCta } from '../../context/usePersistentCta';
 import { normalizeDocumentationField } from '../../utils/documentationEngine';
+import { sanitizeCustomerDocCopy } from '../../utils/docDisplayCopy';
 
 export default function DocumentationDetailPage() {
   const { slug } = useParams();
@@ -197,7 +198,7 @@ export default function DocumentationDetailPage() {
               {service.sensitiveDataNotice && (
                 <div className="p-4 rounded-2xl bg-blue-50/70 border border-blue-200/80 flex items-start gap-3">
                   <ShieldCheck size={18} className="text-[#2563EB] shrink-0 mt-0.5" />
-                  <p className="text-xs sm:text-sm text-[#082B61] leading-relaxed">{service.sensitiveDataNotice}</p>
+                  <p className="text-xs sm:text-sm text-[#082B61] leading-relaxed">{sanitizeCustomerDocCopy(service.sensitiveDataNotice)}</p>
                 </div>
               )}
 
@@ -217,7 +218,7 @@ export default function DocumentationDetailPage() {
                         return (
                           <li key={f.fieldId} className="flex items-start justify-between gap-2 pb-2 border-b border-slate-100 last:border-b-0 last:pb-0">
                             <div className="min-w-0">
-                              <span className="font-semibold text-[#0F172A] break-words">{f.title}</span>
+                              <span className="font-semibold text-[#0F172A] break-words">{sanitizeCustomerDocCopy(f.title)}</span>
                               {hasCondition && (
                                 <span className="block text-[11px] text-slate-500">Conditional based on your answers</span>
                               )}
@@ -247,7 +248,7 @@ export default function DocumentationDetailPage() {
                         return (
                           <li key={f.fieldId} className="flex items-start justify-between gap-2 pb-2 border-b border-slate-100 last:border-b-0 last:pb-0">
                             <div className="min-w-0">
-                              <span className="font-semibold text-[#0F172A] break-words">{f.title}</span>
+                              <span className="font-semibold text-[#0F172A] break-words">{sanitizeCustomerDocCopy(f.title)}</span>
                               <span className="block text-[11px] text-slate-400">
                                 {(f.acceptedFormats || ['PDF', 'JPG', 'PNG']).join(', ')} • Max {f.maxSizeMb || 25} MB
                               </span>

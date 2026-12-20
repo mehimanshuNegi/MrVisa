@@ -523,15 +523,15 @@ export const PHASE7_DOCUMENTATION_TEMPLATES = Object.freeze({
     sensitiveDataNotice:
       'Security Commitment: Your PAN, Aadhaar, and mobile details are collected strictly for ITR preparation under encrypted private storage. NimuFly NEVER asks for your Income Tax portal password, Aadhaar OTP, or net-banking passwords.',
     eligibilityNotes: [
-      'Detailed income-specific statutory checklists remain configurable per client case and will be coordinated cleanly by our team if additional records are needed.'
+      'Income-specific supporting documents are optional at intake; our specialist will confirm any additional records needed for your case.'
     ],
     disclaimers: [
       'Final tax liability depends on verified income records and applicable Income Tax Act rules.',
-      'Income-specific supplemental document requests remain pending final detailed checklist configuration and are marked optional here.'
+      'Additional income-specific records may be requested by our specialist after reviewing your initial details.'
     ],
     sections: [
       { id: 'taxpayer_profile', name: 'Taxpayer Contact & Income Profile', description: 'Basic mobile and income category selection', order: 1 },
-      { id: 'income_specific_optional', name: 'Income-Specific Information (Optional / Configurable)', description: 'Relevant optional fields shown based on selected income category', order: 2 }
+      { id: 'income_specific_optional', name: 'Income-Specific Information (Optional)', description: 'Relevant optional fields shown based on selected income category', order: 2 }
     ],
     requirements: [
       {
@@ -563,8 +563,8 @@ export const PHASE7_DOCUMENTATION_TEMPLATES = Object.freeze({
       },
       {
         fieldId: 'salaried_income_details',
-        title: 'Salaried income information (optional — pending detailed checklist)',
-        section: 'Income-Specific Information (Optional / Configurable)',
+        title: 'Salaried income information (optional)',
+        section: 'Income-Specific Information (Optional)',
         inputType: 'text-or-file',
         placeholder: 'Optional: employer name or attach Form 16 / salary summary in Step 2',
         acceptedFormats: ['PDF', 'JPG', 'JPEG', 'PNG'],
@@ -578,8 +578,8 @@ export const PHASE7_DOCUMENTATION_TEMPLATES = Object.freeze({
       },
       {
         fieldId: 'business_professional_details',
-        title: 'Business / professional income notes (optional — pending detailed checklist)',
-        section: 'Income-Specific Information (Optional / Configurable)',
+        title: 'Business / professional income notes (optional)',
+        section: 'Income-Specific Information (Optional)',
         inputType: 'text-or-file',
         placeholder: 'Optional: firm name / nature of work or attach statement in Step 2',
         acceptedFormats: ['PDF', 'JPG', 'JPEG', 'PNG'],
@@ -593,8 +593,8 @@ export const PHASE7_DOCUMENTATION_TEMPLATES = Object.freeze({
       },
       {
         fieldId: 'other_income_details',
-        title: 'Rental / capital gains / other income notes (optional — pending detailed checklist)',
-        section: 'Income-Specific Information (Optional / Configurable)',
+        title: 'Rental / capital gains / other income notes (optional)',
+        section: 'Income-Specific Information (Optional)',
         inputType: 'text-or-file',
         placeholder: 'Optional: describe source or attach supporting statement in Step 2',
         acceptedFormats: ['PDF', 'JPG', 'JPEG', 'PNG'],
@@ -798,9 +798,9 @@ export const PHASE7_DOCUMENTATION_TEMPLATES = Object.freeze({
       'NIC business activity classification'
     ],
     sensitiveDataNotice:
-      'Aadhaar, PAN, and bank details are encrypted at rest and masked in summary screens. Initial configuration covers Proprietorship applicants; additional entity types can be configured by admin.',
+      'Aadhaar, PAN, and bank details are encrypted at rest and masked in summary screens. This service currently covers Proprietorship applicants.',
     eligibilityNotes: [
-      'Configured initially for Proprietorship enterprises with Aadhaar-linked mobile number.'
+      'Currently available for Proprietorship enterprises with an Aadhaar-linked mobile number.'
     ],
     disclaimers: [
       'Zero government fee applies to standard MSME Udyam registration; NimuFly charges an assisted preparation service fee only.'

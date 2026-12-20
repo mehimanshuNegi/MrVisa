@@ -899,7 +899,7 @@ export default function VisaApplicationPage() {
       if (err?.status === 409 && err?.data?.data?.latestRevision) {
         draftRevisionRef.current = err.data.data.latestRevision;
       }
-      setDraftStatus('idle');
+      setDraftStatus('error');
     } finally {
       draftSaveInFlightRef.current = false;
       if (draftDirtyWhileSavingRef.current) {
@@ -3602,10 +3602,22 @@ export default function VisaApplicationPage() {
 
             {/* Right: Draft Status & Calculated Progress Indicator */}
             <div className="flex items-center gap-3">
+              {!isSubmitted && !createdApplicationRef && draftStatus === 'saving' && (
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2.5 py-0.5 rounded-full">
+                  <Loader2 size={11} className="animate-spin" />
+                  <span>Saving progress...</span>
+                </span>
+              )}
               {!isSubmitted && !createdApplicationRef && draftStatus === 'saved' && (
                 <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200/70 px-2.5 py-0.5 rounded-full">
                   <Check size={11} strokeWidth={2.5} />
-                  <span>Draft saved</span>
+                  <span>Progress saved</span>
+                </span>
+              )}
+              {!isSubmitted && !createdApplicationRef && draftStatus === 'error' && (
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                  <AlertCircle size={11} />
+                  <span>Unable to save — retrying</span>
                 </span>
               )}
               <span className="text-[11px] font-black tracking-wider text-[#2563EB] uppercase">

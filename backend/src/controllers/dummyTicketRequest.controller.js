@@ -22,7 +22,10 @@ export const getAllDummyTicketRequests = asyncHandler(async (req, res) => {
     page: Number(page) || 1,
     limit: Number(limit) || 50
   });
-  return ApiResponse.paginated(res, result.items, result.pagination, 'Flight reservation requests retrieved');
+  const items = (result.items || []).map((doc) =>
+    typeof doc?.toJSON === 'function' ? doc.toJSON({ isAdmin: true }) : doc
+  );
+  return ApiResponse.paginated(res, items, result.pagination, 'Flight reservation requests retrieved');
 });
 
 export const getMyDummyTicketRequests = asyncHandler(async (req, res) => {
@@ -39,7 +42,8 @@ export const getDummyTicketRequestById = asyncHandler(async (req, res) => {
     throw ApiError.notFound(`Dummy ticket request '${id}' not found`);
   }
 
-  if (req.user && req.user.role !== ROLES.ADMIN && req.user.role !== ROLES.SUPER_ADMIN) {
+  const isAdmin = req.user && (req.user.role === ROLES.ADMIN || req.user.role === ROLES.SUPER_ADMIN);
+  if (req.user && !isAdmin) {
     const ownerRef = request.customer || request.user;
     const ownerId = ownerRef?._id ? ownerRef._id.toString() : ownerRef?.toString();
     if (!ownerId || ownerId !== req.user._id.toString()) {
@@ -47,7 +51,8 @@ export const getDummyTicketRequestById = asyncHandler(async (req, res) => {
     }
   }
 
-  return ApiResponse.success(res, request);
+  const serialized = typeof request?.toJSON === 'function' ? request.toJSON({ isAdmin: Boolean(isAdmin) }) : request;
+  return ApiResponse.success(res, serialized);
 });
 
 export const getDummyTicketRequestDocuments = asyncHandler(async (req, res) => {
@@ -64,7 +69,8 @@ export const updateDummyTicketRequestStatus = asyncHandler(async (req, res) => {
     req.user,
     req
   );
-  return ApiResponse.success(res, updated, 'Flight reservation status updated successfully');
+  const serialized = typeof updated?.toJSON === 'function' ? updated.toJSON({ isAdmin: true }) : updated;
+  return ApiResponse.success(res, serialized, 'Flight reservation status updated successfully');
 });
 
 export const requestDummyTicketCorrections = asyncHandler(async (req, res) => {
@@ -74,7 +80,8 @@ export const requestDummyTicketCorrections = asyncHandler(async (req, res) => {
     req.user,
     req
   );
-  return ApiResponse.success(res, updated, 'Correction request sent to customer');
+  const serialized = typeof updated?.toJSON === 'function' ? updated.toJSON({ isAdmin: true }) : updated;
+  return ApiResponse.success(res, serialized, 'Correction request sent to customer');
 });
 
 export const submitDummyTicketCorrection = asyncHandler(async (req, res) => {
@@ -101,7 +108,10 @@ export const uploadDummyTicketDeliverable = asyncHandler(async (req, res) => {
     req.user,
     req
   );
-  return ApiResponse.created(res, result, 'Flight reservation itinerary PDF uploaded successfully');
+  const serialized = result && typeof result.request?.toJSON === 'function'
+    ? { ...result, request: result.request.toJSON({ isAdmin: true }) }
+    : result;
+  return ApiResponse.created(res, serialized, 'Flight reservation itinerary PDF uploaded successfully');
 });
 
 export const deleteDummyTicketRequest = asyncHandler(async (req, res) => {

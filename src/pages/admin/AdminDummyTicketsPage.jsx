@@ -82,6 +82,7 @@ export default function AdminDummyTicketsPage() {
   // Selected Request Modal State
   const [selectedRequest, setSelectedRequest] = useState(null);
   const [selectedReqStatus, setSelectedReqStatus] = useState('');
+  const [selectedReqMessage, setSelectedReqMessage] = useState('');
   const [selectedReqNotes, setSelectedReqNotes] = useState('');
   const [isUpdatingRequest, setIsUpdatingRequest] = useState(false);
   const [requestUpdateSuccess, setRequestUpdateSuccess] = useState(false);
@@ -230,6 +231,7 @@ export default function AdminDummyTicketsPage() {
   const handleOpenRequestModal = async (req) => {
     setSelectedRequest(req);
     setSelectedReqStatus(req.status || 'New');
+    setSelectedReqMessage(req.adminMessage || '');
     setSelectedReqNotes(req.adminNotes || '');
     setRequestUpdateSuccess(false);
     setCorrectionReason('');
@@ -296,12 +298,15 @@ export default function AdminDummyTicketsPage() {
         selectedRequest._id || selectedRequest.id,
         {
           status: targetStatus,
+          adminMessage: selectedReqMessage,
           adminNotes: selectedReqNotes
         },
         { authContext: 'admin' }
       );
       setSelectedRequest(updated);
       setSelectedReqStatus(updated.status);
+      setSelectedReqMessage(updated.adminMessage || '');
+      setSelectedReqNotes(updated.adminNotes || '');
       setRequests((prev) =>
         prev.map((r) =>
           (r._id || r.id) === (updated._id || updated.id) ? updated : r
@@ -903,17 +908,32 @@ export default function AdminDummyTicketsPage() {
                   </div>
 
                   <div>
-                    <label className="text-xs font-bold text-slate-700 block mb-1">
-                      Admin / Booking Notes
+                    <label htmlFor="dt-admin-msg" className="text-xs font-bold text-slate-700 block mb-1">
+                      Customer-Visible Message
                     </label>
                     <input
+                      id="dt-admin-msg"
                       type="text"
-                      placeholder="e.g. Itinerary prepared & attached"
-                      value={selectedReqNotes}
-                      onChange={(e) => setSelectedReqNotes(e.target.value)}
+                      placeholder="Shown to the customer in My Account"
+                      value={selectedReqMessage}
+                      onChange={(e) => setSelectedReqMessage(e.target.value)}
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61] bg-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/20"
                     />
                   </div>
+                </div>
+
+                <div>
+                  <label htmlFor="dt-admin-notes" className="text-xs font-bold text-slate-700 block mb-1">
+                    Private Admin Notes (Internal Only — Never Shown to Customer)
+                  </label>
+                  <textarea
+                    id="dt-admin-notes"
+                    rows={2}
+                    placeholder="Internal staff remarks..."
+                    value={selectedReqNotes}
+                    onChange={(e) => setSelectedReqNotes(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs text-[#082B61] bg-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/20 resize-y"
+                  />
                 </div>
 
                 {/* Deliverable Upload & Corrections */}

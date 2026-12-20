@@ -240,6 +240,7 @@ export const claimApplicationSchema = Joi.object({
 
 const draftStepEnum = [
   'name',
+  'details',
   'passport_upload',
   'passport_processing',
   'passport_back_upload',
@@ -253,6 +254,14 @@ const draftStepEnum = [
 ];
 
 export const saveApplicationDraftSchema = Joi.object({
+  serviceType: Joi.string().valid('VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL').default('VISA'),
+  serviceSlug: Joi.string().trim().max(120).allow('').optional(),
+  packageId: Joi.string().trim().max(120).allow('').optional(),
+  configVersion: Joi.number().integer().min(1).allow(null).optional(),
+  pendingOrderRef: Joi.string().trim().max(120).allow('').optional(),
+  preserveExistingSensitive: Joi.boolean().optional(),
+  formData: Joi.object().unknown(true).default({}),
+  uploadedDocuments: Joi.object().unknown(true).default({}),
   visaSlug: Joi.string().trim().max(120).allow('').optional(),
   countrySlug: Joi.string().trim().max(120).allow('').optional(),
   visaId: Joi.string().trim().max(120).allow('').optional(),
@@ -295,6 +304,8 @@ export const saveApplicationDraftSchema = Joi.object({
 
 export const claimApplicationDraftSchema = Joi.object({
   checkoutSessionId: Joi.string().trim().max(120).allow('').optional(),
+  serviceType: Joi.string().valid('VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL').optional(),
+  serviceSlug: Joi.string().trim().max(120).allow('').optional(),
   visaSlug: Joi.string().trim().max(120).allow('').optional()
 }).options({ stripUnknown: true });
 

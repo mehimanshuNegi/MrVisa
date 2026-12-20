@@ -8,8 +8,8 @@ import {
 } from '../services/applicationDraft.service.js';
 
 export const getApplicationDraft = asyncHandler(async (req, res) => {
-  const { visaSlug, countrySlug } = req.query;
-  const result = await applicationDraftService.getActiveDraft({ req, visaSlug, countrySlug });
+  const { visaSlug, countrySlug, serviceType, serviceSlug } = req.query;
+  const result = await applicationDraftService.getActiveDraft({ req, visaSlug, countrySlug, serviceType, serviceSlug });
   if (result.expiredNotice) {
     res.clearCookie(DRAFT_COOKIE_NAME, getClearDraftCookieOptions());
   }
@@ -25,14 +25,14 @@ export const saveApplicationDraft = asyncHandler(async (req, res) => {
 });
 
 export const claimApplicationDraft = asyncHandler(async (req, res) => {
-  const { checkoutSessionId, visaSlug } = req.body || {};
-  const result = await applicationDraftService.claimGuestDraft({ req, checkoutSessionId, visaSlug });
+  const { checkoutSessionId, visaSlug, serviceType, serviceSlug } = req.body || {};
+  const result = await applicationDraftService.claimGuestDraft({ req, checkoutSessionId, visaSlug, serviceType, serviceSlug });
   return ApiResponse.success(res, result, result.claimed ? 'Draft ownership transferred' : 'No guest draft to transfer');
 });
 
 export const deleteApplicationDraft = asyncHandler(async (req, res) => {
-  const { visaSlug, countrySlug } = req.query;
-  const result = await applicationDraftService.invalidateActiveDraft({ req, visaSlug, countrySlug });
+  const { visaSlug, countrySlug, serviceType, serviceSlug } = req.query;
+  const result = await applicationDraftService.invalidateActiveDraft({ req, visaSlug, countrySlug, serviceType, serviceSlug });
   res.clearCookie(DRAFT_COOKIE_NAME, getClearDraftCookieOptions());
   return ApiResponse.success(res, result, 'Application draft cleared');
 });

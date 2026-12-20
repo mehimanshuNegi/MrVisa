@@ -11,9 +11,106 @@ import { env } from '../config/environment.js';
 import { ApiError } from '../utils/apiError.js';
 import { ROLES } from '../constants/roles.js';
 import { logger } from '../utils/logger.js';
+import {
+  encryptSensitivePayload,
+  decryptSensitivePayload,
+  shouldTreatFieldAsSensitive
+} from '../utils/fieldEncryption.js';
 
 export const DRAFT_COOKIE_NAME = 'nimufly_draft_token';
 export const DRAFT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours inactivity expiry
+
+const DRAFT_SERVICE_TYPES = ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL'];
+const EXTRA_SENSITIVE_DRAFT_PATTERNS = [
+  /\bgstin\b/i,
+  /\bbank\s*account\b/i,
+  /\baccount\s*(no|num|number)\b/i
+];
+
+/**
+ * Aligns draft key sensitivity detection with `fieldEncryption.js` while normalizing
+ * camelCase / snake_case / kebab-case boundaries so benign fields like `company_name`
+ * are not false-positived as `pan`, while `companyPanNumber`, `pan_number`, `bankIfsc`,
+ * `aadhaar_number`, `passportNumber`, `gstin`, etc. remain strictly protected.
+ */
+export function isSensitiveDraftKey(rawKey = '') {
+  const normalized = String(rawKey || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_\-.]+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+  if (shouldTreatFieldAsSensitive({}, normalized)) return true;
+  return EXTRA_SENSITIVE_DRAFT_PATTERNS.some((re) => re.test(normalized));
+}
+
+function normalizeDraftServiceType(rawType) {
+  const up = String(rawType || 'VISA').trim().toUpperCase();
+  return DRAFT_SERVICE_TYPES.includes(up) ? up : 'VISA';
+}
+
+/**
+ * Computes a collision-free indexed `visaSlug` scope key so existing Atlas `applicationdrafts`
+ * indexes serve Visa, Documentation, Flight, and Hotel drafts with ZERO index migration.
+ */
+export function buildScopedDraftSlug({ serviceType = 'VISA', serviceSlug = '', visaSlug = '' } = {}) {
+  const type = normalizeDraftServiceType(serviceType);
+  const cleanService = String(serviceSlug || '').trim().toLowerCase();
+  const cleanVisa = String(visaSlug || '').trim();
+  if (type === 'DOCUMENTATION') {
+    return `doc:${cleanService || cleanVisa.replace(/^doc:/, '') || 'default'}`;
+  }
+  if (type === 'DUMMY_TICKET') {
+    return `flight:${cleanService || cleanVisa.replace(/^flight:/, '') || 'default'}`;
+  }
+  if (type === 'HOTEL') {
+    return `hotel:${cleanService || cleanVisa.replace(/^hotel:/, '') || 'default'}`;
+  }
+  return cleanVisa;
+}
+
+function splitDraftFormData(rawFormData = {}) {
+  if (!rawFormData || typeof rawFormData !== 'object' || Array.isArray(rawFormData)) {
+    return { publicData: {}, sensitiveData: {} };
+  }
+  const publicData = {};
+  const sensitiveData = {};
+  for (const [k, v] of Object.entries(rawFormData)) {
+    if (isSensitiveDraftKey(k)) {
+      sensitiveData[k] = v;
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const nested = splitDraftFormData(v);
+      publicData[k] = nested.publicData;
+      if (Object.keys(nested.sensitiveData).length > 0) {
+        sensitiveData[k] = nested.sensitiveData;
+      }
+    } else {
+      publicData[k] = v;
+    }
+  }
+  return { publicData, sensitiveData };
+}
+
+function mergeDraftFormData(publicData = {}, sensitiveData = null) {
+  if (!sensitiveData || typeof sensitiveData !== 'object' || Array.isArray(sensitiveData)) {
+    return publicData && typeof publicData === 'object' ? publicData : {};
+  }
+  const merged = { ...(publicData && typeof publicData === 'object' ? publicData : {}) };
+  for (const [k, v] of Object.entries(sensitiveData)) {
+    if (
+      v &&
+      typeof v === 'object' &&
+      !Array.isArray(v) &&
+      merged[k] &&
+      typeof merged[k] === 'object' &&
+      !Array.isArray(merged[k])
+    ) {
+      merged[k] = mergeDraftFormData(merged[k], v);
+    } else {
+      merged[k] = v;
+    }
+  }
+  return merged;
+}
 
 const TRANSIENT_OCR_STEP_RECOVERY = Object.freeze({
   passport_processing: 'passport_upload',
@@ -98,7 +195,7 @@ function sanitizeOcrStateForDraft(rawState = {}) {
   };
 }
 
-function collectDraftStorageKeys({ travellers = [], sharedDocs = {}, travellerOcrMap = {} }) {
+function collectDraftStorageKeys({ travellers = [], sharedDocs = {}, travellerOcrMap = {}, uploadedDocuments = {} }) {
   const keys = new Set();
   for (const t of travellers) {
     if (t?.docs && typeof t.docs === 'object') {
@@ -109,6 +206,10 @@ function collectDraftStorageKeys({ travellers = [], sharedDocs = {}, travellerOc
     }
   }
   for (const docMeta of Object.values(sharedDocs || {})) {
+    const k = String(docMeta?.storageKey || '').trim();
+    if (k) keys.add(k);
+  }
+  for (const docMeta of Object.values(uploadedDocuments || {})) {
     const k = String(docMeta?.storageKey || '').trim();
     if (k) keys.add(k);
   }
@@ -135,7 +236,7 @@ class ApplicationDraftService {
     const docs = await Document.find({
       storageKey: { $in: storageKeys },
       isDeleted: false
-    }).select('_id storageKey customer checkoutSessionId stagingSessionHash stagingExpiresAt application');
+    }).select('_id storageKey customer checkoutSessionId stagingSessionHash stagingExpiresAt application documentationRequest dummyTicketRequest hotelRequest');
 
     const now = new Date();
     const tokenHash = uploadSessionToken ? hashUploadSessionToken(uploadSessionToken) : '';
@@ -154,8 +255,8 @@ class ApplicationDraftService {
         missingCount += 1;
         continue;
       }
-      // Never link documents belonging to another user or finalized elsewhere
-      if (doc.application) {
+      // Never link documents belonging to another user or already finalized elsewhere
+      if (doc.application || doc.documentationRequest || doc.dummyTicketRequest || doc.hotelRequest) {
         continue;
       }
       if (doc.customer && (!customerUser || doc.customer.toString() !== customerUser._id.toString())) {
@@ -253,7 +354,10 @@ class ApplicationDraftService {
 
     const rawGuestCookie = String(req.cookies?.[DRAFT_COOKIE_NAME] || '').trim();
     const guestTokenHash = hashDraftGuestToken(rawGuestCookie);
-    const visaSlug = String(payload?.visaSlug || '').trim();
+    const serviceType = normalizeDraftServiceType(payload?.serviceType);
+    const serviceSlug = String(payload?.serviceSlug || '').trim().toLowerCase();
+    const packageId = String(payload?.packageId || '').trim();
+    const visaSlug = buildScopedDraftSlug({ serviceType, serviceSlug, visaSlug: payload?.visaSlug });
     const countrySlug = String(payload?.countrySlug || '').trim();
     const visaId = String(payload?.visaId || '').trim();
     const checkoutSessionId = String(payload?.checkoutSessionId || '').trim();
@@ -262,7 +366,7 @@ class ApplicationDraftService {
     const expectedRevision = payload?.expectedRevision ? Number(payload.expectedRevision) : null;
 
     if (!visaSlug && !countrySlug) {
-      throw ApiError.badRequest('Visa or country identifier is required to save a draft.');
+      throw ApiError.badRequest('Visa, service, or country identifier is required to save a draft.');
     }
     if (!checkoutSessionId) {
       throw ApiError.badRequest('Checkout session context is required to save a draft.');
@@ -279,7 +383,7 @@ class ApplicationDraftService {
         expiresAt: { $gt: now },
         ...(visaSlug ? { visaSlug } : { countrySlug })
       };
-      existingDraft = await ApplicationDraft.findOne(query).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash');
+      existingDraft = await ApplicationDraft.findOne(query).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash +sensitiveDataEncrypted');
 
       if (!existingDraft && guestTokenHash) {
         existingDraft = await ApplicationDraft.findOne({
@@ -288,7 +392,7 @@ class ApplicationDraftService {
           status: 'ACTIVE',
           expiresAt: { $gt: now },
           ...(visaSlug ? { visaSlug } : { countrySlug })
-        }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash');
+        }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash +sensitiveDataEncrypted');
       }
     } else if (guestTokenHash) {
       existingDraft = await ApplicationDraft.findOne({
@@ -297,7 +401,7 @@ class ApplicationDraftService {
         status: 'ACTIVE',
         expiresAt: { $gt: now },
         ...(visaSlug ? { visaSlug } : { countrySlug })
-      }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash');
+      }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash +sensitiveDataEncrypted');
     }
 
     // Never allow updating another draft if expectedRevision belongs to a stale tab state
@@ -314,7 +418,8 @@ class ApplicationDraftService {
     const storageKeys = collectDraftStorageKeys({
       travellers: payload?.travellers,
       sharedDocs: payload?.sharedDocs,
-      travellerOcrMap: payload?.travellerOcrMap
+      travellerOcrMap: payload?.travellerOcrMap,
+      uploadedDocuments: payload?.uploadedDocuments
     });
 
     const { validKeys, validDocIds } = await this._resolveAuthorizedDraftDocMap({
@@ -332,10 +437,74 @@ class ApplicationDraftService {
       validKeys
     });
 
+    const cleanUploadedDocuments = {};
+    for (const [docKey, meta] of Object.entries(payload?.uploadedDocuments || {})) {
+      const safe = sanitizeDocMetadata(meta);
+      if (safe && (!safe.storageKey || validKeys.has(safe.storageKey))) {
+        cleanUploadedDocuments[docKey] = {
+          ...safe,
+          requirementKey: String(meta?.requirementKey || docKey).trim(),
+          documentType: String(meta?.documentType || safe.name || '').trim(),
+          fileSize: Number(meta?.fileSize) || 0
+        };
+      }
+    }
+
+    const { publicData, sensitiveData } = splitDraftFormData(payload?.formData || {});
+    const hasIncomingSensitive = Object.keys(sensitiveData).length > 0;
+    const hasExistingCipher = Boolean(existingDraft?.sensitiveDataEncrypted);
+
+    // Server-side integrity check: never rely solely on the client-provided preserveExistingSensitive flag.
+    let existingCipherUnreadable = false;
+    if (hasExistingCipher) {
+      const existingDecrypted = decryptSensitivePayload(
+        existingDraft.sensitiveDataEncrypted,
+        `draft:${existingDraft.checkoutSessionId || ''}`
+      );
+      existingCipherUnreadable = !existingDecrypted;
+    }
+
+    let effectiveCheckoutSessionId = checkoutSessionId;
+    let sensitiveDataEncrypted = '';
+
+    if (existingCipherUnreadable) {
+      if (hasIncomingSensitive) {
+        throw ApiError.conflict(
+          'Previously saved sensitive information could not be decrypted. Partial updates to sensitive fields are blocked to prevent data loss. Retry once encryption is restored, or choose Start Fresh to discard the old draft.'
+        );
+      }
+      // Preserve unreadable ciphertext and its AAD-bound checkoutSessionId intact across non-sensitive saves
+      sensitiveDataEncrypted = existingDraft.sensitiveDataEncrypted;
+      effectiveCheckoutSessionId = existingDraft.checkoutSessionId || checkoutSessionId;
+    } else if (hasIncomingSensitive) {
+      try {
+        sensitiveDataEncrypted = encryptSensitivePayload(sensitiveData, `draft:${checkoutSessionId}`);
+        if (!sensitiveDataEncrypted) {
+          throw new Error('Encryption returned empty ciphertext.');
+        }
+      } catch (encErr) {
+        logger.error('Draft sensitive field encryption failed; aborting save to protect data:', encErr?.message);
+        throw ApiError.serviceUnavailable(
+          'Unable to securely save sensitive form fields right now. Your previously saved progress has been preserved.'
+        );
+      }
+    } else if (payload?.preserveExistingSensitive && hasExistingCipher) {
+      // Defensive preservation when client indicates it omitted sensitive fields after an earlier decrypt warning
+      sensitiveDataEncrypted = existingDraft.sensitiveDataEncrypted;
+      effectiveCheckoutSessionId = existingDraft.checkoutSessionId || checkoutSessionId;
+    }
+
     // Refresh staging TTL (24h) on unclaimed documents still referenced by this active draft
     if (validDocIds.length > 0) {
       await Document.updateMany(
-        { _id: { $in: validDocIds }, application: null, isDeleted: false },
+        {
+          _id: { $in: validDocIds },
+          application: null,
+          documentationRequest: null,
+          dummyTicketRequest: null,
+          hotelRequest: null,
+          isDeleted: false
+        },
         {
           $set: {
             stagingExpiresAt: newExpiresAt,
@@ -350,10 +519,14 @@ class ApplicationDraftService {
 
     if (existingDraft) {
       const nextSet = {
+        serviceType,
+        serviceSlug,
+        packageId,
+        configVersion: payload?.configVersion ?? existingDraft.configVersion ?? null,
         visaSlug: visaSlug || existingDraft.visaSlug,
         countrySlug: countrySlug || existingDraft.countrySlug,
         visaId: visaId || existingDraft.visaId,
-        checkoutSessionId,
+        checkoutSessionId: effectiveCheckoutSessionId,
         ...(uploadSessionHash ? { uploadSessionHash } : {}),
         ...(customerUser ? { customer: customerUser._id } : {}),
         currentStep: safeStep,
@@ -363,6 +536,10 @@ class ApplicationDraftService {
         travellers: cleanTravellers,
         travellerOcrMap: cleanOcrMap,
         sharedDocs: cleanSharedDocs,
+        formData: publicData,
+        sensitiveDataEncrypted,
+        uploadedDocuments: cleanUploadedDocuments,
+        pendingOrderRef: String(payload?.pendingOrderRef || '').trim(),
         additionalInformation: String(payload?.additionalInformation || '').trim(),
         previousVisaRefusal: Boolean(payload?.previousVisaRefusal),
         previousVisaRefusalReason: payload?.previousVisaRefusal
@@ -399,6 +576,10 @@ class ApplicationDraftService {
 
       savedDraft = await ApplicationDraft.create({
         draftKey: `drf_${crypto.randomUUID()}`,
+        serviceType,
+        serviceSlug,
+        packageId,
+        configVersion: payload?.configVersion ?? null,
         customer: customerUser ? customerUser._id : null,
         guestTokenHash: nextGuestHash,
         checkoutSessionId,
@@ -413,6 +594,10 @@ class ApplicationDraftService {
         travellers: cleanTravellers,
         travellerOcrMap: cleanOcrMap,
         sharedDocs: cleanSharedDocs,
+        formData: publicData,
+        sensitiveDataEncrypted,
+        uploadedDocuments: cleanUploadedDocuments,
+        pendingOrderRef: String(payload?.pendingOrderRef || '').trim(),
         additionalInformation: String(payload?.additionalInformation || '').trim(),
         previousVisaRefusal: Boolean(payload?.previousVisaRefusal),
         previousVisaRefusalReason: payload?.previousVisaRefusal
@@ -434,7 +619,7 @@ class ApplicationDraftService {
    * Restores the active non-expired draft for the authenticated customer or matching guest cookie.
    * Rotates guest uploadSessionToken if sessionStorage was lost after browser restart.
    */
-  async getActiveDraft({ req, visaSlug = '', countrySlug = '' }) {
+  async getActiveDraft({ req, visaSlug = '', countrySlug = '', serviceType = 'VISA', serviceSlug = '' }) {
     const customerUser = req.user || null;
     if (isAdminRole(customerUser)) {
       return { draft: null, missingDocumentsCount: 0, expiredNotice: false, uploadSessionToken: '' };
@@ -442,12 +627,13 @@ class ApplicationDraftService {
 
     const rawGuestCookie = String(req.cookies?.[DRAFT_COOKIE_NAME] || '').trim();
     const guestTokenHash = hashDraftGuestToken(rawGuestCookie);
-    const cleanVisa = String(visaSlug || '').trim();
+    const normalizedType = normalizeDraftServiceType(serviceType);
+    const cleanVisa = buildScopedDraftSlug({ serviceType: normalizedType, serviceSlug, visaSlug });
     const cleanCountry = String(countrySlug || '').trim();
     const now = new Date();
 
     const scopeQuery = cleanVisa
-      ? { $or: [{ visaSlug: cleanVisa }, ...(cleanCountry ? [{ countrySlug: cleanCountry, visaSlug: '' }] : [])] }
+      ? { $or: [{ visaSlug: cleanVisa }, ...(normalizedType === 'VISA' && cleanCountry ? [{ countrySlug: cleanCountry, visaSlug: '' }] : [])] }
       : cleanCountry
         ? { countrySlug: cleanCountry }
         : {};
@@ -460,7 +646,7 @@ class ApplicationDraftService {
         customer: customerUser._id,
         status: 'ACTIVE',
         ...scopeQuery
-      }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash');
+      }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash +sensitiveDataEncrypted');
 
       if (!draft && guestTokenHash) {
         draft = await ApplicationDraft.findOne({
@@ -468,7 +654,7 @@ class ApplicationDraftService {
           customer: null,
           status: 'ACTIVE',
           ...scopeQuery
-        }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash');
+        }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash +sensitiveDataEncrypted');
         if (draft) {
           matchedViaGuestCookie = true;
         }
@@ -479,7 +665,7 @@ class ApplicationDraftService {
         customer: null,
         status: 'ACTIVE',
         ...scopeQuery
-      }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash');
+      }).sort({ updatedAt: -1 }).select('+guestTokenHash +uploadSessionHash +sensitiveDataEncrypted');
       if (draft) {
         matchedViaGuestCookie = true;
       }
@@ -498,7 +684,8 @@ class ApplicationDraftService {
     const storageKeys = collectDraftStorageKeys({
       travellers: draft.travellers,
       sharedDocs: draft.sharedDocs,
-      travellerOcrMap: draft.travellerOcrMap
+      travellerOcrMap: draft.travellerOcrMap,
+      uploadedDocuments: draft.uploadedDocuments
     });
     const clientUploadToken = resolveUploadSessionToken(req, {});
     const { validKeys, validDocIds, missingCount } = await this._resolveAuthorizedDraftDocMap({
@@ -515,6 +702,32 @@ class ApplicationDraftService {
       travellerOcrMap: draft.travellerOcrMap,
       validKeys
     });
+
+    const cleanUploadedDocuments = {};
+    for (const [docKey, meta] of Object.entries(draft.uploadedDocuments || {})) {
+      const safe = sanitizeDocMetadata(meta);
+      if (safe && (!safe.storageKey || validKeys.has(safe.storageKey))) {
+        cleanUploadedDocuments[docKey] = {
+          ...safe,
+          requirementKey: String(meta?.requirementKey || docKey).trim(),
+          documentType: String(meta?.documentType || safe.name || '').trim(),
+          fileSize: Number(meta?.fileSize) || 0
+        };
+      }
+    }
+
+    let decryptedSensitive = null;
+    let sensitiveDecryptionFailed = false;
+    if (draft.sensitiveDataEncrypted) {
+      decryptedSensitive = decryptSensitivePayload(
+        draft.sensitiveDataEncrypted,
+        `draft:${draft.checkoutSessionId || ''}`
+      );
+      if (!decryptedSensitive) {
+        sensitiveDecryptionFailed = true;
+        logger.warn('Draft sensitive payload could not be decrypted; preserving ciphertext untouched.');
+      }
+    }
 
     // Ensure sessionStorage has a valid uploadSessionToken even after closing & reopening browser
     let effectiveUploadToken = clientUploadToken;
@@ -553,11 +766,14 @@ class ApplicationDraftService {
     jsonDraft.travellers = cleanTravellers;
     jsonDraft.sharedDocs = cleanSharedDocs;
     jsonDraft.travellerOcrMap = cleanOcrMap;
+    jsonDraft.uploadedDocuments = cleanUploadedDocuments;
+    jsonDraft.formData = mergeDraftFormData(draft.formData || {}, decryptedSensitive);
 
     return {
       draft: jsonDraft,
       missingDocumentsCount: missingCount,
       expiredNotice: false,
+      sensitiveDecryptionFailed,
       uploadSessionToken: effectiveUploadToken || ''
     };
   }
@@ -565,7 +781,7 @@ class ApplicationDraftService {
   /**
    * Transfers ownership of a guest draft & its staged documents cleanly to the newly authenticated customer.
    */
-  async claimGuestDraft({ req, checkoutSessionId = '', visaSlug = '' }) {
+  async claimGuestDraft({ req, checkoutSessionId = '', visaSlug = '', serviceType = 'VISA', serviceSlug = '' }) {
     const customerUser = req.user;
     if (!customerUser || isAdminRole(customerUser)) {
       throw ApiError.forbidden('Customer authentication is required to transfer draft ownership.');
@@ -577,13 +793,14 @@ class ApplicationDraftService {
       return { claimed: false, draft: null };
     }
 
+    const scopedSlug = buildScopedDraftSlug({ serviceType, serviceSlug, visaSlug });
     const now = new Date();
     const draft = await ApplicationDraft.findOne({
       guestTokenHash,
       status: 'ACTIVE',
       expiresAt: { $gt: now },
       ...(checkoutSessionId ? { checkoutSessionId } : {}),
-      ...(visaSlug ? { visaSlug } : {})
+      ...(scopedSlug ? { visaSlug: scopedSlug } : {})
     }).sort({ updatedAt: -1 }).select('+guestTokenHash');
 
     if (!draft) {
@@ -600,7 +817,8 @@ class ApplicationDraftService {
     const keys = collectDraftStorageKeys({
       travellers: draft.travellers,
       sharedDocs: draft.sharedDocs,
-      travellerOcrMap: draft.travellerOcrMap
+      travellerOcrMap: draft.travellerOcrMap,
+      uploadedDocuments: draft.uploadedDocuments
     });
     if (keys.length > 0) {
       await Document.updateMany(
@@ -649,7 +867,8 @@ class ApplicationDraftService {
           const keys = collectDraftStorageKeys({
             travellers: draft.travellers,
             sharedDocs: draft.sharedDocs,
-            travellerOcrMap: draft.travellerOcrMap
+            travellerOcrMap: draft.travellerOcrMap,
+            uploadedDocuments: draft.uploadedDocuments
           });
           authorized = keys.includes(doc.storageKey);
         }
@@ -695,22 +914,23 @@ class ApplicationDraftService {
     ).catch((err) => logger.warn('Failed to finalize active drafts:', err?.message));
   }
 
-  async invalidateActiveDraft({ req, visaSlug = '', countrySlug = '' }) {
+  async invalidateActiveDraft({ req, visaSlug = '', countrySlug = '', serviceType = 'VISA', serviceSlug = '' }) {
     const customerUser = req.user || null;
     const rawGuestCookie = String(req.cookies?.[DRAFT_COOKIE_NAME] || '').trim();
     const guestTokenHash = hashDraftGuestToken(rawGuestCookie);
+    const scopedSlug = buildScopedDraftSlug({ serviceType, serviceSlug, visaSlug });
     const orClauses = [];
 
     if (customerUser && !isAdminRole(customerUser)) {
       orClauses.push({
         customer: customerUser._id,
-        ...(visaSlug ? { visaSlug } : countrySlug ? { countrySlug } : {})
+        ...(scopedSlug ? { visaSlug: scopedSlug } : countrySlug ? { countrySlug } : {})
       });
     }
     if (guestTokenHash) {
       orClauses.push({
         guestTokenHash,
-        ...(visaSlug ? { visaSlug } : countrySlug ? { countrySlug } : {})
+        ...(scopedSlug ? { visaSlug: scopedSlug } : countrySlug ? { countrySlug } : {})
       });
     }
 

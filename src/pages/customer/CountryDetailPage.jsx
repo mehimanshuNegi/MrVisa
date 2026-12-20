@@ -55,7 +55,6 @@ export default function CountryDetailPage() {
     async function loadVisaData() {
       setIsLoading(true);
       setLoadError(null);
-      setFlagError(false);
       try {
         let selectedVisa = null;
         let fetchedCountry = null;

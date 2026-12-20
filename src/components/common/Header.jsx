@@ -225,9 +225,9 @@ export default function Header() {
     } else {
       isActive = location.pathname.startsWith(path);
     }
-    return `px-2 2xl:px-3 py-1.5 text-[13px] font-semibold transition-all whitespace-nowrap cursor-pointer relative ${
+    return `px-1.5 xl:px-2 2xl:px-3 py-1.5 text-[12.5px] xl:text-[13px] font-semibold transition-all whitespace-nowrap cursor-pointer relative ${
       isActive
-        ? 'text-[#1479F5] font-bold after:content-[""] after:absolute after:bottom-[-6px] after:left-2 2xl:after:left-3 after:right-2 2xl:after:right-3 after:h-[2.5px] after:bg-[#1479F5] after:rounded-full'
+        ? 'text-[#1479F5] font-bold after:content-[""] after:absolute after:bottom-[-6px] after:left-1.5 xl:after:left-2 2xl:after:left-3 after:right-1.5 xl:after:right-2 2xl:after:right-3 after:h-[2.5px] after:bg-[#1479F5] after:rounded-full'
         : 'text-slate-600 hover:text-[#082B61]'
     }`;
   };
@@ -346,7 +346,7 @@ export default function Header() {
                 <span className="text-xl sm:text-2xl font-extrabold text-[#2563EB] tracking-tight leading-none">
                   NimuFly
                 </span>
-                <span className="text-[10px] sm:text-[11px] font-bold tracking-[0.03em] text-[#2563EB] mt-1 leading-none">
+                <span className="text-[10px] sm:text-[11px] font-bold tracking-[0.03em] text-[#2563EB] mt-1 leading-none lg:hidden xl:block">
                   On Time, Every Time.
                 </span>
               </div>
@@ -434,8 +434,18 @@ export default function Header() {
 
             {/* RIGHT: Compact Search Destinations | Have a Question? | My Account */}
             <div className="hidden lg:flex items-center gap-1.5 xl:gap-2 2xl:gap-3 flex-shrink-0">
-              {/* Search destinations pill */}
-              <div className="relative" ref={desktopSearchRef}>
+              {/* Compact Search icon button on lg (1024px–1279px) so nav links never collide */}
+              <Link
+                to="/visa"
+                className="flex xl:hidden items-center justify-center w-9 h-9 rounded-full bg-slate-50 hover:bg-slate-100 border border-slate-200/90 text-[#082B61] transition-colors flex-shrink-0"
+                aria-label="Search visa destinations"
+                title="Search visa destinations"
+              >
+                <Search size={14} strokeWidth={2.4} className="text-slate-500" />
+              </Link>
+
+              {/* Search destinations pill (xl / 1280px+) */}
+              <div className="relative hidden xl:block" ref={desktopSearchRef}>
                 <div className="flex items-center h-[36px] pl-3 pr-1 bg-slate-50 hover:bg-slate-100 border border-slate-200/90 rounded-full shadow-2xs transition-all duration-200">
                   <Search size={13} strokeWidth={2.4} className="text-slate-400 flex-shrink-0" />
                   <input
@@ -490,10 +500,10 @@ export default function Header() {
                 )}
               </div>
 
-              {/* Have a Question? / Ask a Question → (compact icon on lg/xl, full text on 2xl) */}
+              {/* Have a Question? / Ask a Question → (compact icon on xl, full text on 2xl) */}
               <Link
                 to="/contact?ask=true"
-                className="flex items-center gap-2 p-1 2xl:px-2.5 2xl:py-1 rounded-full hover:bg-slate-50 transition-all text-left flex-shrink-0"
+                className="hidden xl:flex items-center gap-2 p-1 2xl:px-2.5 2xl:py-1 rounded-full hover:bg-slate-50 transition-all text-left flex-shrink-0"
                 aria-label="Ask a Question"
                 title="Have a Question? Ask a Question"
               >

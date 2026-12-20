@@ -110,7 +110,7 @@ export default function DocumentationDetailPage() {
   };
 
   return (
-    <div className={`bg-[#F8FAFC] min-h-screen text-[#0F172A] overflow-x-clip ${hasValidApplyRoute ? 'pb-28 lg:pb-16' : 'pb-16'}`}>
+    <div className={`bg-[#F8FAFC] min-h-screen text-[#0F172A] overflow-x-clip ${hasValidApplyRoute ? 'pb-6 lg:pb-12' : 'pb-12'}`}>
       <section className="bg-white border-b border-slate-200/80 py-7 sm:py-9">
         <div className="max-w-6xl mx-auto px-4 sm:px-6">
           <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-500 mb-4">
@@ -183,7 +183,7 @@ export default function DocumentationDetailPage() {
         </div>
       </section>
 
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 pt-6 pb-4 sm:py-8">
         {isComingSoon ? (
           <div className="bg-white border border-amber-200 rounded-2xl p-6 sm:p-8 text-center space-y-3">
             <h2 className="text-lg font-black text-[#082B61]">Service Requirements & Pricing Pending</h2>
@@ -201,7 +201,7 @@ export default function DocumentationDetailPage() {
                 </div>
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
                 {/* Step 1 preview: Details collected online */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
                   <div className="flex items-center gap-2">

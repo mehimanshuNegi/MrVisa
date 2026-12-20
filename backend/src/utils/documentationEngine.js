@@ -90,6 +90,116 @@ export function normalizeConditionRules(rawRules) {
   return { logic, rules };
 }
 
+const DEFAULT_MAX_TEXT_LENGTH = 5000;
+const PAN_FIELD_ID_RE = /^(pan|pan_number|pan_num|applicant_pan|business_pan)$/i;
+const IFSC_FIELD_ID_RE = /^(ifsc|ifsc_code|bank_ifsc)$/i;
+const PINCODE_FIELD_ID_RE = /^(pincode|pin_code|postal_code)$/i;
+const PAN_VALUE_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+const IFSC_VALUE_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+const PINCODE_VALUE_RE = /^[1-9][0-9]{5}$/;
+
+function todayIsoDate() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function parseDateOnly(raw) {
+  const str = String(raw || '').trim();
+  if (!str) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    const [y, m, d] = str.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+      return null;
+    }
+    return str;
+  }
+  const dt = new Date(str);
+  if (Number.isNaN(dt.getTime())) return null;
+  return dt.toISOString().slice(0, 10);
+}
+
+function resolveDateBound(bound) {
+  const raw = String(bound || '').trim();
+  if (!raw) return null;
+  if (raw.toLowerCase() === 'today') return todayIsoDate();
+  return parseDateOnly(raw);
+}
+
+function validateConfiguredStringFormat(fieldMeta, rawValue) {
+  const inputType = String(fieldMeta?.inputType || 'text');
+  if (inputType === 'file') return null;
+  const fieldId = String(fieldMeta?.fieldId || '').trim();
+  const normalized = String(rawValue || '').trim().toUpperCase();
+  if (!normalized) return null;
+
+  if (PAN_FIELD_ID_RE.test(fieldId) && !PAN_VALUE_RE.test(normalized)) {
+    return `Enter a valid 10-character PAN (e.g., ABCDE1234F) for ${fieldMeta.title || 'PAN'}.`;
+  }
+  if (IFSC_FIELD_ID_RE.test(fieldId) && !IFSC_VALUE_RE.test(normalized)) {
+    return `Enter a valid 11-character IFSC code (e.g., HDFC0001234) for ${fieldMeta.title || 'IFSC Code'}.`;
+  }
+  if (PINCODE_FIELD_ID_RE.test(fieldId) && !PINCODE_VALUE_RE.test(String(rawValue || '').trim())) {
+    return `Enter a valid 6-digit PIN code for ${fieldMeta.title || 'PIN Code'}.`;
+  }
+  return null;
+}
+
+function validateOptionsMembership(fieldMeta, rawValue) {
+  const inputType = String(fieldMeta?.inputType || '');
+  if (!['select', 'radio', 'multi-select'].includes(inputType)) return null;
+  const options = Array.isArray(fieldMeta?.options)
+    ? fieldMeta.options.map((o) => String(o || '').trim()).filter(Boolean)
+    : [];
+  if (options.length === 0) return null;
+  const allowedLower = new Set(options.map((o) => o.toLowerCase()));
+
+  if (inputType === 'multi-select') {
+    const selections = Array.isArray(rawValue)
+      ? rawValue.map((v) => String(v || '').trim()).filter(Boolean)
+      : String(rawValue || '')
+          .split(',')
+          .map((v) => v.trim())
+          .filter(Boolean);
+    const invalid = selections.find((sel) => !allowedLower.has(sel.toLowerCase()));
+    if (invalid) {
+      return `Invalid option selected for ${fieldMeta.title}.`;
+    }
+    return null;
+  }
+
+  const single = String(rawValue || '').trim();
+  if (single && !allowedLower.has(single.toLowerCase())) {
+    return `Select a valid option for ${fieldMeta.title}.`;
+  }
+  return null;
+}
+
+function validateDateBounds(fieldMeta, isoDate) {
+  if (!isoDate) return null;
+  const minBound = resolveDateBound(fieldMeta?.minDate);
+  if (minBound && isoDate < minBound) {
+    return fieldMeta.minDate.toLowerCase() === 'today'
+      ? `${fieldMeta.title} cannot be in the past.`
+      : `${fieldMeta.title} cannot be earlier than ${minBound}.`;
+  }
+  const maxBound = resolveDateBound(fieldMeta?.maxDate);
+  if (maxBound && isoDate > maxBound) {
+    return fieldMeta.maxDate.toLowerCase() === 'today'
+      ? `${fieldMeta.title} cannot be in the future.`
+      : `${fieldMeta.title} cannot be later than ${maxBound}.`;
+  }
+  return null;
+}
+
 export function normalizeSubField(sub = {}, idx = 0) {
   const title = String(sub.title || sub.label || `Field ${idx + 1}`).trim();
   const fieldId = String(sub.fieldId || '').trim() || slugifyFieldId(title) || `sub_${idx + 1}`;
@@ -106,6 +216,8 @@ export function normalizeSubField(sub = {}, idx = 0) {
     maxValue: sub.maxValue !== undefined && sub.maxValue !== '' && sub.maxValue !== null ? Number(sub.maxValue) : undefined,
     minLength: sub.minLength !== undefined && sub.minLength !== '' && sub.minLength !== null ? Number(sub.minLength) : undefined,
     maxLength: sub.maxLength !== undefined && sub.maxLength !== '' && sub.maxLength !== null ? Number(sub.maxLength) : undefined,
+    minDate: String(sub.minDate || '').trim(),
+    maxDate: String(sub.maxDate || '').trim(),
     isSensitive: Boolean(sub.isSensitive),
     displayOrder: Number.isFinite(Number(sub.displayOrder)) ? Number(sub.displayOrder) : idx + 1
   };
@@ -182,6 +294,8 @@ export function normalizeDocumentationField(raw = {}, idx = 0) {
     minLength: raw.minLength !== undefined && raw.minLength !== '' && raw.minLength !== null ? Number(raw.minLength) : undefined,
     maxLength: raw.maxLength !== undefined && raw.maxLength !== '' && raw.maxLength !== null ? Number(raw.maxLength) : undefined,
     minDate: String(raw.minDate || '').trim(),
+    maxDate: String(raw.maxDate || '').trim(),
+    afterField: String(raw.afterField || '').trim(),
     conditionField: String(raw.conditionField || '').trim(),
     conditionValue: String(raw.conditionValue || '').trim(),
     visibilityRules: normalizeConditionRules(raw.visibilityRules),
@@ -658,6 +772,16 @@ export function validateDynamicDetailsAndDocs({
       if (reqNow && !textVal && !matched) {
         missingFields.push(field.title);
         fieldErrors[field.fieldId] = `Provide ${field.title} details or attach a supporting file.`;
+      } else if (textVal) {
+        const maxLen = field.maxLength !== undefined ? field.maxLength : DEFAULT_MAX_TEXT_LENGTH;
+        if (field.minLength !== undefined && textVal.length < field.minLength) {
+          fieldErrors[field.fieldId] = `${field.title} must be at least ${field.minLength} characters.`;
+        } else if (textVal.length > maxLen) {
+          fieldErrors[field.fieldId] = `${field.title} must not exceed ${maxLen} characters.`;
+        } else {
+          const fmtErr = validateConfiguredStringFormat(field, textVal);
+          if (fmtErr) fieldErrors[field.fieldId] = fmtErr;
+        }
       }
       continue;
     }
@@ -670,15 +794,49 @@ export function validateDynamicDetailsAndDocs({
       let groupMissing = false;
       for (const sub of field.subFields || []) {
         const subVal = subValues[sub.fieldId];
+        const subErrKey = `${field.fieldId}.${sub.fieldId}`;
         if (checkSubRequired && sub.required !== false && isValueEmpty(subVal, sub.inputType)) {
           groupMissing = true;
-          fieldErrors[`${field.fieldId}.${sub.fieldId}`] = `${sub.title} is required.`;
+          fieldErrors[subErrKey] = `${sub.title} is required.`;
         } else if (!isValueEmpty(subVal, sub.inputType)) {
           if (sub.inputType === 'email' && validateEmailFn && !validateEmailFn(subVal)?.isValid) {
-            fieldErrors[`${field.fieldId}.${sub.fieldId}`] = 'Enter a valid email address.';
-          }
-          if (sub.inputType === 'phone' && validatePhoneFn && !validatePhoneFn(subVal)?.isValid) {
-            fieldErrors[`${field.fieldId}.${sub.fieldId}`] = 'Enter a valid mobile number.';
+            fieldErrors[subErrKey] = 'Enter a valid email address.';
+          } else if (sub.inputType === 'phone' && validatePhoneFn && !validatePhoneFn(subVal)?.isValid) {
+            fieldErrors[subErrKey] = 'Enter a valid mobile number.';
+          } else if (sub.inputType === 'number') {
+            const subNum = Number(subVal);
+            if (Number.isNaN(subNum) || !Number.isFinite(subNum)) {
+              fieldErrors[subErrKey] = `${sub.title} must be a valid number.`;
+            } else {
+              if (sub.minValue !== undefined && subNum < sub.minValue) {
+                fieldErrors[subErrKey] = `${sub.title} must be at least ${sub.minValue}.`;
+              }
+              if (sub.maxValue !== undefined && subNum > sub.maxValue) {
+                fieldErrors[subErrKey] = `${sub.title} cannot exceed ${sub.maxValue}.`;
+              }
+            }
+          } else if (sub.inputType === 'date') {
+            const iso = parseDateOnly(subVal);
+            if (!iso) {
+              fieldErrors[subErrKey] = `Select a valid date for ${sub.title}.`;
+            } else {
+              const dateErr = validateDateBounds(sub, iso);
+              if (dateErr) fieldErrors[subErrKey] = dateErr;
+            }
+          } else if (['select', 'radio', 'multi-select'].includes(sub.inputType)) {
+            const optErr = validateOptionsMembership(sub, subVal);
+            if (optErr) fieldErrors[subErrKey] = optErr;
+          } else if (typeof subVal === 'string') {
+            const trimmed = subVal.trim();
+            const maxLen = sub.maxLength !== undefined ? sub.maxLength : DEFAULT_MAX_TEXT_LENGTH;
+            if (sub.minLength !== undefined && trimmed.length < sub.minLength) {
+              fieldErrors[subErrKey] = `${sub.title} must be at least ${sub.minLength} characters.`;
+            } else if (trimmed.length > maxLen) {
+              fieldErrors[subErrKey] = `${sub.title} must not exceed ${maxLen} characters.`;
+            } else {
+              const fmtErr = validateConfiguredStringFormat(sub, trimmed);
+              if (fmtErr) fieldErrors[subErrKey] = fmtErr;
+            }
           }
         }
       }
@@ -722,40 +880,65 @@ export function validateDynamicDetailsAndDocs({
           fieldErrors[field.fieldId] = `${field.title} cannot exceed ${field.maxValue}.`;
         }
       }
+    } else if (['select', 'radio', 'multi-select'].includes(field.inputType)) {
+      const optErr = validateOptionsMembership(field, val);
+      if (optErr) fieldErrors[field.fieldId] = optErr;
     } else if (field.inputType === 'date-range' && typeof val === 'object') {
-      const s = new Date(val.startDate);
-      const e = new Date(val.endDate);
-      if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) {
+      const s = parseDateOnly(val.startDate);
+      const e = parseDateOnly(val.endDate);
+      if (!s || !e) {
         fieldErrors[field.fieldId] = 'Select valid start and end dates.';
       } else if (e < s) {
         fieldErrors[field.fieldId] = 'Return / end date cannot be earlier than start date.';
+      } else {
+        const startErr = validateDateBounds(field, s);
+        const endErr = field.maxDate ? validateDateBounds({ ...field, minDate: '' }, e) : null;
+        if (startErr) fieldErrors[field.fieldId] = startErr;
+        else if (endErr) fieldErrors[field.fieldId] = endErr;
       }
     } else if (field.inputType === 'date') {
-      const d = new Date(val);
-      if (Number.isNaN(d.getTime())) {
+      const iso = parseDateOnly(val);
+      if (!iso) {
         fieldErrors[field.fieldId] = 'Select a valid date.';
-      }
-      if (field.fieldId === 'return_date') {
-        const depRaw = resolveDetailValue('departure_date', details, fieldMap);
-        if (depRaw) {
-          const depDate = new Date(depRaw);
-          if (!Number.isNaN(depDate.getTime()) && d < depDate) {
-            fieldErrors[field.fieldId] = 'Return date cannot precede departure date.';
+      } else {
+        const dateErr = validateDateBounds(field, iso);
+        if (dateErr) {
+          fieldErrors[field.fieldId] = dateErr;
+        }
+        const compareKey = field.afterField || (field.fieldId === 'return_date' ? 'departure_date' : '');
+        if (!fieldErrors[field.fieldId] && compareKey) {
+          const refRaw = resolveDetailValue(compareKey, details, fieldMap);
+          const refIso = refRaw ? parseDateOnly(refRaw) : null;
+          if (refIso && iso < refIso) {
+            fieldErrors[field.fieldId] =
+              field.fieldId === 'return_date'
+                ? 'Return date cannot precede departure date.'
+                : `${field.title} cannot precede ${fieldMap.get(compareKey)?.title || compareKey}.`;
           }
         }
       }
     } else if (field.inputType === 'repeatable-text') {
       const items = Array.isArray(val) ? val.map((x) => String(x || '').trim()).filter(Boolean) : [];
       const minItems = field.repeatableConfig?.minItems ?? (reqNow ? 1 : 0);
+      const maxItems = field.repeatableConfig?.maxItems;
+      const itemMaxLen = field.maxLength !== undefined ? field.maxLength : DEFAULT_MAX_TEXT_LENGTH;
       if (reqNow && items.length < Math.max(1, minItems)) {
         fieldErrors[field.fieldId] = `Add at least ${Math.max(1, minItems)} ${field.repeatableConfig?.itemLabel || 'entry'}.`;
+      } else if (Number.isFinite(Number(maxItems)) && Number(maxItems) > 0 && items.length > Number(maxItems)) {
+        fieldErrors[field.fieldId] = `You can add at most ${Number(maxItems)} ${field.repeatableConfig?.itemLabel || 'entries'} for ${field.title}.`;
+      } else if (items.some((item) => item.length > itemMaxLen)) {
+        fieldErrors[field.fieldId] = `Each ${field.repeatableConfig?.itemLabel || 'entry'} in ${field.title} must not exceed ${itemMaxLen} characters.`;
       }
     } else if (typeof val === 'string') {
-      if (field.minLength !== undefined && val.trim().length < field.minLength) {
+      const trimmed = val.trim();
+      const maxLen = field.maxLength !== undefined ? field.maxLength : DEFAULT_MAX_TEXT_LENGTH;
+      if (field.minLength !== undefined && trimmed.length < field.minLength) {
         fieldErrors[field.fieldId] = `${field.title} must be at least ${field.minLength} characters.`;
-      }
-      if (field.maxLength !== undefined && val.trim().length > field.maxLength) {
-        fieldErrors[field.fieldId] = `${field.title} must not exceed ${field.maxLength} characters.`;
+      } else if (trimmed.length > maxLen) {
+        fieldErrors[field.fieldId] = `${field.title} must not exceed ${maxLen} characters.`;
+      } else {
+        const fmtErr = validateConfiguredStringFormat(field, trimmed);
+        if (fmtErr) fieldErrors[field.fieldId] = fmtErr;
       }
     }
   }

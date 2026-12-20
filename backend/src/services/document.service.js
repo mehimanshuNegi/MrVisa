@@ -646,7 +646,10 @@ class DocumentService {
           storageKey: key,
           application: null,
           isDeleted: false,
-          $or: sessionConditions
+          $and: [
+            { $or: sessionConditions },
+            { $or: [{ cleanupReservedAt: null }, { cleanupReservedAt: { $exists: false } }] }
+          ]
         },
         {
           $set: {
@@ -797,7 +800,10 @@ class DocumentService {
           dummyTicketRequest: null,
           hotelRequest: null,
           isDeleted: false,
-          $or: sessionConditions
+          $and: [
+            { $or: sessionConditions },
+            { $or: [{ cleanupReservedAt: null }, { cleanupReservedAt: { $exists: false } }] }
+          ]
         },
         {
           $set: {
@@ -873,6 +879,8 @@ class DocumentService {
       docJson.id = doc._id.toString();
       docJson.documentId = doc._id.toString();
       docJson.downloadFilename = getSensibleFilename(doc, resourceDoc);
+      docJson.isSuperseded = Boolean(doc.supersededBy);
+      docJson.uploadedAt = doc.createdAt || docJson.createdAt || null;
       const isDeliverable = doc.documentCategory === DOCUMENT_CATEGORY.DELIVERABLE;
 
       if (!adminCaller && isDeliverable && !policy.canDeliver) {
@@ -943,6 +951,10 @@ class DocumentService {
     }
     if (!resourceDoc || resourceDoc.isDeleted) {
       throw ApiError.notFound('Order not found');
+    }
+
+    if (['CANCELLED', 'REJECTED'].includes(String(resourceDoc.status || '').toUpperCase())) {
+      throw ApiError.badRequest(`Cannot upload deliverable PDF when order is '${resourceDoc.status}'.`);
     }
 
     const fieldMap = {
@@ -1931,6 +1943,40 @@ class DocumentService {
       }
     ];
     await document.save();
+
+    // Keep embedded DocumentationRequest.documents status aligned with canonical Document status.
+    // Canonical Document remains authoritative if embedded sync fails; log warning for reconciliation.
+    if (document.documentationRequest) {
+      try {
+        const syncById = await DocumentationRequest.updateOne(
+          {
+            _id: document.documentationRequest,
+            isDeleted: false,
+            'documents.documentId': document._id
+          },
+          {
+            $set: { 'documents.$.status': status }
+          }
+        );
+        if (!syncById?.matchedCount && document.storageKey) {
+          await DocumentationRequest.updateOne(
+            {
+              _id: document.documentationRequest,
+              isDeleted: false,
+              'documents.storageKey': document.storageKey
+            },
+            {
+              $set: { 'documents.$.status': status }
+            }
+          );
+        }
+      } catch (syncErr) {
+        logger.warn(`Canonical Document ${document._id} status saved, but embedded DocumentationRequest summary sync failed:`, {
+          documentationRequestId: document.documentationRequest,
+          error: syncErr?.message
+        });
+      }
+    }
 
     await auditService.log({
       action: status === DOCUMENT_STATUS.VERIFIED ? AUDIT_ACTIONS.DOCUMENT_VERIFY : AUDIT_ACTIONS.DOCUMENT_REJECT,

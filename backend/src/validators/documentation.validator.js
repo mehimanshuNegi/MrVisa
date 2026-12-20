@@ -236,6 +236,9 @@ export const updateDocumentationRequestStatusSchema = Joi.object({
 export const documentationCorrectionRequestSchema = Joi.object({
   title: Joi.string().trim().min(2).max(120).optional(),
   documentType: Joi.string().trim().max(120).allow('').optional(),
+  requirementKey: Joi.string().trim().max(120).allow('').optional(),
+  targetDocumentId: Joi.string().trim().max(64).allow('').optional(),
+  allowDuplicate: Joi.boolean().optional(),
   reason: Joi.string().trim().min(3).max(1000).required(),
   adminMessage: Joi.string().trim().max(2000).allow('').optional()
 }).options({ stripUnknown: true });
@@ -243,6 +246,8 @@ export const documentationCorrectionRequestSchema = Joi.object({
 export const submitDocumentationCorrectionSchema = Joi.object({
   correctionId: Joi.string().trim().allow('').optional(),
   documentId: Joi.string().trim().allow('').optional(),
+  requirementKey: Joi.string().trim().max(120).allow('').optional(),
+  checkoutSessionId: Joi.string().trim().max(128).allow('').optional(),
   storageKey: Joi.string().trim().required(),
   documentType: Joi.string().trim().allow('').optional(),
   name: Joi.string().trim().allow('').optional(),

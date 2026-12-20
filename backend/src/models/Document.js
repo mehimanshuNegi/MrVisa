@@ -158,6 +158,10 @@ const documentSchema = new mongoose.Schema(
     stagingExpiresAt: {
       type: Date,
       default: null
+    },
+    cleanupReservedAt: {
+      type: Date,
+      default: null
     }
   },
   {

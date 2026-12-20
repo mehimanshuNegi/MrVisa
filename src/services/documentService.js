@@ -218,6 +218,9 @@ export function normalizeDocument(rawDoc, applicationId = '', travellerId = '') 
       documentCategory: docObj.documentCategory || 'TRAVELLER',
       requirementKey: docObj.requirementKey || '',
       correctionRequestId: docObj.correctionRequestId || '',
+      supersededBy: docObj.supersededBy || null,
+      supersedesDocumentId: docObj.supersedesDocumentId || null,
+      isSuperseded: Boolean(docObj.isSuperseded || docObj.supersededBy),
       reviewHistory: Array.isArray(docObj.reviewHistory) ? docObj.reviewHistory : [],
       documentType: docObj.documentType || docObj.type || docObj.name || 'DOCUMENT',
       name: docObj.name || docObj.documentType || 'Uploaded Document',
@@ -231,11 +234,12 @@ export function normalizeDocument(rawDoc, applicationId = '', travellerId = '') 
       verificationStatus: docObj.verificationStatus || docObj.status || 'PENDING',
       rejectionReason: docObj.rejectionReason || docObj.note || undefined,
       note: docObj.note || docObj.rejectionReason || undefined,
+      verifiedAt: docObj.verifiedAt || null,
       downloadLocked: Boolean(docObj.downloadLocked),
       lockReason: docObj.lockReason || '',
       fileUrl: docObj.fileUrl || docObj.signedUrl || docObj.url || '',
       signedUrl: docObj.signedUrl || docObj.fileUrl || docObj.url || '',
-      uploadedAt: docObj.uploadedAt || new Date().toISOString()
+      uploadedAt: docObj.uploadedAt || docObj.createdAt || new Date().toISOString()
     };
   } catch (err) {
     console.warn('Document normalization notice:', err);

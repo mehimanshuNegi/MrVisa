@@ -2,6 +2,21 @@ import mongoose from 'mongoose';
 
 const requestedDocumentSchema = new mongoose.Schema(
   {
+    documentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Document',
+      default: null
+    },
+    requirementKey: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    correctionRequestId: {
+      type: String,
+      trim: true,
+      default: ''
+    },
     documentType: {
       type: String,
       required: true,
@@ -31,8 +46,21 @@ const requestedDocumentSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['PENDING', 'VERIFIED', 'REJECTED'],
+      enum: ['PENDING', 'VERIFIED', 'NEEDS_REUPLOAD', 'REJECTED'],
       default: 'PENDING'
+    },
+    isSuperseded: {
+      type: Boolean,
+      default: false
+    },
+    supersededBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Document',
+      default: null
+    },
+    uploadedAt: {
+      type: Date,
+      default: Date.now
     }
   },
   { _id: true }
@@ -258,6 +286,18 @@ const documentationRequestSchema = new mongoose.Schema(
         }
         return ret;
       }
+    }
+  }
+);
+
+documentationRequestSchema.index(
+  { customer: 1, checkoutSessionId: 1 },
+  {
+    unique: true,
+    name: 'customer_1_checkoutSessionId_1',
+    partialFilterExpression: {
+      checkoutSessionId: { $type: 'string', $gt: '' },
+      isDeleted: false
     }
   }
 );

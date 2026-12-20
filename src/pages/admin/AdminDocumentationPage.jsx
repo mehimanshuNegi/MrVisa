@@ -21,6 +21,7 @@ import {
   Upload,
   Image as ImageIcon,
   Eye,
+  EyeOff,
   Download
 } from 'lucide-react';
 import { documentationService, adminService, documentService } from '../../services';
@@ -35,6 +36,52 @@ const STATUS_FILTER_OPTIONS = [
   { value: 'Inactive', label: 'Inactive Services' }
 ];
 
+// Mirrors canonical backend DOCUMENTATION_STATUS_TRANSITIONS for clear admin guidance
+// (backend remains the sole authoritative enforcer).
+const DOCUMENTATION_ALLOWED_TRANSITIONS = {
+  PENDING_PAYMENT: ['IN_REVIEW', 'CANCELLED'],
+  PENDING: ['IN_REVIEW', 'ACTION_REQUIRED', 'ADDITIONAL_INFORMATION_REQUIRED', 'PROCESSING', 'REJECTED', 'CANCELLED'],
+  IN_REVIEW: ['ACTION_REQUIRED', 'ADDITIONAL_INFORMATION_REQUIRED', 'PROCESSING', 'COMPLETED', 'REJECTED', 'CANCELLED'],
+  ACTION_REQUIRED: ['IN_REVIEW', 'PROCESSING', 'COMPLETED', 'REJECTED', 'CANCELLED'],
+  ADDITIONAL_INFORMATION_REQUIRED: ['IN_REVIEW', 'PROCESSING', 'COMPLETED', 'REJECTED', 'CANCELLED'],
+  PROCESSING: ['ACTION_REQUIRED', 'ADDITIONAL_INFORMATION_REQUIRED', 'COMPLETED', 'REJECTED', 'CANCELLED'],
+  COMPLETED: [],
+  REJECTED: [],
+  CANCELLED: []
+};
+
+const SENSITIVE_KEY_RE = /pan|aadhaa?r|passport|account.*(num|no)|ifsc|iban|swift|routing|tax|tin|gstin|ssn/i;
+
+function maskValuePreview(val) {
+  const str = String(val ?? '').trim();
+  if (!str) return '—';
+  if (str.length <= 4) return '•'.repeat(str.length);
+  return `${'•'.repeat(Math.min(10, Math.max(4, str.length - 4)))}${str.slice(-4)}`;
+}
+
+function getDocStatusBadgeClasses(status) {
+  const up = String(status || 'PENDING').toUpperCase();
+  if (up === 'VERIFIED') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  if (up === 'NEEDS_REUPLOAD') return 'bg-amber-50 text-amber-800 border-amber-200';
+  if (up === 'REJECTED') return 'bg-rose-50 text-rose-700 border-rose-200';
+  return 'bg-slate-100 text-slate-700 border-slate-200';
+}
+
+function formatDateTimeShort(val) {
+  if (!val) return '—';
+  try {
+    return new Date(val).toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch {
+    return String(val);
+  }
+}
+
 export default function AdminDocumentationPage() {
   const [adminTab, setAdminTab] = useState('orders'); // 'orders' | 'catalogue'
   const [services, setServices] = useState([]);
@@ -48,10 +95,21 @@ export default function AdminDocumentationPage() {
   const [orderStatusFilter, setOrderStatusFilter] = useState('ALL');
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [orderDocs, setOrderDocs] = useState([]);
+  const [orderDocsLoading, setOrderDocsLoading] = useState(false);
   const [orderStatusDraft, setOrderStatusDraft] = useState('IN_REVIEW');
-  const [orderNotesDraft, setOrderNotesDraft] = useState('');
+  const [orderMessageDraft, setOrderMessageDraft] = useState('');
+  const [orderAdminNotesDraft, setOrderAdminNotesDraft] = useState('');
   const [correctionReason, setCorrectionReason] = useState('');
   const [correctionTitle, setCorrectionTitle] = useState('');
+  const [correctionReqKey, setCorrectionReqKey] = useState('');
+  const [correctionTargetDocId, setCorrectionTargetDocId] = useState('');
+  const [correctionAllowDuplicate, setCorrectionAllowDuplicate] = useState(false);
+  const [deliverableNameDraft, setDeliverableNameDraft] = useState('');
+  const [completeAfterUpload, setCompleteAfterUpload] = useState(false);
+  const [revealedSensitiveKeys, setRevealedSensitiveKeys] = useState({});
+  const [docReviewNotes, setDocReviewNotes] = useState({});
+  const [docReviewBusyId, setDocReviewBusyId] = useState(null);
+  const [docReviewFeedback, setDocReviewFeedback] = useState({});
   const [orderActionLoading, setOrderActionLoading] = useState(false);
   const [orderActionMsg, setOrderActionMsg] = useState('');
   const [orderActionErr, setOrderActionErr] = useState('');
@@ -178,45 +236,137 @@ export default function AdminDocumentationPage() {
     loadOrders();
   }, [orderStatusFilter]);
 
+  const closeOrderModal = () => {
+    setSelectedOrder(null);
+    setRevealedSensitiveKeys({});
+    setOrderDocs([]);
+    setDocReviewNotes({});
+    setDocReviewFeedback({});
+    setOrderActionMsg('');
+    setOrderActionErr('');
+  };
+
   const openOrderModal = async (order) => {
+    setRevealedSensitiveKeys({});
     setSelectedOrder(order);
     setOrderStatusDraft(order.status || 'IN_REVIEW');
-    setOrderNotesDraft(order.adminMessage || order.adminNotes || '');
+    setOrderMessageDraft(order.adminMessage || '');
+    setOrderAdminNotesDraft(order.adminNotes || '');
     setCorrectionReason('');
     setCorrectionTitle('');
+    setCorrectionReqKey('');
+    setCorrectionTargetDocId('');
+    setCorrectionAllowDuplicate(false);
+    setDeliverableNameDraft(`${order.serviceTitle || 'Documentation'} Deliverable PDF`);
+    setCompleteAfterUpload(false);
+    setDocReviewNotes({});
+    setDocReviewFeedback({});
     setOrderActionMsg('');
     setOrderActionErr('');
     setOrderDocs([]);
+    setOrderDocsLoading(true);
     try {
       const [fullOrder, docs] = await Promise.all([
         documentationService.getRequestById(order._id || order.id, { authContext: 'admin' }).catch(() => order),
         documentationService.getRequestDocuments(order._id || order.id, { authContext: 'admin' }).catch(() => [])
       ]);
-      if (fullOrder) setSelectedOrder(fullOrder);
+      if (fullOrder) {
+        setSelectedOrder(fullOrder);
+        setOrderStatusDraft(fullOrder.status || 'IN_REVIEW');
+        setOrderMessageDraft(fullOrder.adminMessage || '');
+        setOrderAdminNotesDraft(fullOrder.adminNotes || '');
+      }
       setOrderDocs(Array.isArray(docs) ? docs : []);
     } catch {
       setOrderDocs([]);
+    } finally {
+      setOrderDocsLoading(false);
     }
   };
 
-  const handleSaveOrderStatus = async () => {
+  const refreshSelectedOrderAndDocs = async (orderId) => {
+    const [fullOrder, docs] = await Promise.all([
+      documentationService.getRequestById(orderId, { authContext: 'admin' }),
+      documentationService.getRequestDocuments(orderId, { authContext: 'admin' })
+    ]);
+    if (fullOrder) {
+      setSelectedOrder(fullOrder);
+      setOrderStatusDraft(fullOrder.status || 'IN_REVIEW');
+      setOrderMessageDraft(fullOrder.adminMessage || '');
+      setOrderAdminNotesDraft(fullOrder.adminNotes || '');
+      setOrders((prev) => prev.map((o) => ((o._id || o.id) === (fullOrder._id || fullOrder.id) ? fullOrder : o)));
+    }
+    setOrderDocs(Array.isArray(docs) ? docs : []);
+  };
+
+  const handleSaveOrderStatus = async (statusOverride = null) => {
     if (!selectedOrder) return;
+    const targetStatus = statusOverride || orderStatusDraft;
     setOrderActionLoading(true);
     setOrderActionErr('');
     setOrderActionMsg('');
     try {
       const updated = await documentationService.updateRequestStatus(
         selectedOrder._id || selectedOrder.id,
-        { status: orderStatusDraft, adminNotes: orderNotesDraft, adminMessage: orderNotesDraft },
+        {
+          status: targetStatus,
+          adminMessage: orderMessageDraft,
+          adminNotes: orderAdminNotesDraft
+        },
         { authContext: 'admin' }
       );
       setSelectedOrder(updated);
+      setOrderStatusDraft(updated.status);
+      setOrderMessageDraft(updated.adminMessage || '');
+      setOrderAdminNotesDraft(updated.adminNotes || '');
       setOrders((prev) => prev.map((o) => ((o._id || o.id) === (updated._id || updated.id) ? updated : o)));
-      setOrderActionMsg('Order status & remarks updated.');
+      setOrderActionMsg(`Order status updated to ${updated.status}.`);
     } catch (err) {
-      setOrderActionErr(err?.message || 'Unable to update order status.');
+      setOrderActionErr(err?.data?.message || err?.message || 'Unable to update order status.');
     } finally {
       setOrderActionLoading(false);
+    }
+  };
+
+  const handleReviewSingleDocument = async (doc, nextStatus) => {
+    const docId = doc?.documentId || doc?.id || doc?._id;
+    if (!docId || !selectedOrder) return;
+    const reviewNote = String(docReviewNotes[docId] || '').trim();
+    if (nextStatus === 'NEEDS_REUPLOAD' && !reviewNote) {
+      setDocReviewFeedback((prev) => ({
+        ...prev,
+        [docId]: { status: 'error', message: 'Add a short review note explaining why re-upload is needed.' }
+      }));
+      return;
+    }
+
+    setDocReviewBusyId(docId);
+    setDocReviewFeedback((prev) => ({ ...prev, [docId]: { status: 'loading', message: 'Saving review...' } }));
+    try {
+      await documentService.updateDocumentStatus(
+        docId,
+        {
+          status: nextStatus,
+          rejectionReason: nextStatus === 'NEEDS_REUPLOAD' ? reviewNote : '',
+          note: reviewNote
+        },
+        { authContext: 'admin' }
+      );
+      setDocReviewFeedback((prev) => ({
+        ...prev,
+        [docId]: {
+          status: 'success',
+          message: nextStatus === 'VERIFIED' ? 'Marked as Verified.' : 'Marked as Needs Re-upload.'
+        }
+      }));
+      await refreshSelectedOrderAndDocs(selectedOrder._id || selectedOrder.id);
+    } catch (err) {
+      setDocReviewFeedback((prev) => ({
+        ...prev,
+        [docId]: { status: 'error', message: err?.data?.message || err?.message || 'Failed to update document status.' }
+      }));
+    } finally {
+      setDocReviewBusyId(null);
     }
   };
 
@@ -224,20 +374,35 @@ export default function AdminDocumentationPage() {
     if (!selectedOrder || !correctionReason.trim()) return;
     setOrderActionLoading(true);
     setOrderActionErr('');
+    setOrderActionMsg('');
     try {
+      const payload = {
+        title: correctionTitle.trim() || 'Additional Information / Document',
+        documentType: correctionTitle.trim() || correctionReqKey || 'Supporting Document',
+        reason: correctionReason.trim(),
+        adminMessage: correctionReason.trim(),
+        ...(correctionReqKey ? { requirementKey: correctionReqKey } : {}),
+        ...(correctionTargetDocId ? { targetDocumentId: correctionTargetDocId } : {}),
+        ...(correctionAllowDuplicate ? { allowDuplicate: true } : {})
+      };
       const updated = await documentationService.requestCorrections(
         selectedOrder._id || selectedOrder.id,
-        { title: correctionTitle.trim() || 'Additional Document', reason: correctionReason.trim(), adminMessage: correctionReason.trim() },
+        payload,
         { authContext: 'admin' }
       );
       setSelectedOrder(updated);
       setOrderStatusDraft(updated.status);
+      setOrderMessageDraft(updated.adminMessage || '');
+      setOrderAdminNotesDraft(updated.adminNotes || '');
       setOrders((prev) => prev.map((o) => ((o._id || o.id) === (updated._id || updated.id) ? updated : o)));
       setCorrectionReason('');
       setCorrectionTitle('');
-      setOrderActionMsg('Correction request issued to customer.');
+      setCorrectionReqKey('');
+      setCorrectionTargetDocId('');
+      setCorrectionAllowDuplicate(false);
+      setOrderActionMsg('Targeted correction request issued to customer.');
     } catch (err) {
-      setOrderActionErr(err?.message || 'Failed to request corrections.');
+      setOrderActionErr(err?.data?.message || err?.message || 'Failed to request corrections.');
     } finally {
       setOrderActionLoading(false);
     }
@@ -247,20 +412,29 @@ export default function AdminDocumentationPage() {
     if (!selectedOrder || !file) return;
     setOrderActionLoading(true);
     setOrderActionErr('');
+    setOrderActionMsg('');
     try {
       const fd = new FormData();
       fd.append('file', file);
-      fd.append('documentName', `${selectedOrder.serviceTitle} Deliverable PDF`);
+      fd.append('documentName', deliverableNameDraft.trim() || `${selectedOrder.serviceTitle} Deliverable PDF`);
+      fd.append('markCompleted', completeAfterUpload ? 'true' : 'false');
       const res = await documentationService.uploadDeliverablePdf(selectedOrder._id || selectedOrder.id, fd, { authContext: 'admin' });
       const updated = res?.request || selectedOrder;
       setSelectedOrder(updated);
       setOrderStatusDraft(updated.status);
+      setOrderMessageDraft(updated.adminMessage || '');
+      setOrderAdminNotesDraft(updated.adminNotes || '');
       setOrders((prev) => prev.map((o) => ((o._id || o.id) === (updated._id || updated.id) ? updated : o)));
       const docs = await documentationService.getRequestDocuments(updated._id || updated.id, { authContext: 'admin' });
       setOrderDocs(Array.isArray(docs) ? docs : []);
-      setOrderActionMsg('Deliverable PDF uploaded and order marked completed.');
+      setDeliverableNameDraft(`${selectedOrder.serviceTitle || 'Documentation'} Deliverable PDF`);
+      setOrderActionMsg(
+        completeAfterUpload
+          ? 'Deliverable PDF uploaded and order marked completed.'
+          : 'Deliverable PDF uploaded. Upload additional files or click Complete Order when ready.'
+      );
     } catch (err) {
-      setOrderActionErr(err?.message || 'Failed to upload deliverable PDF.');
+      setOrderActionErr(err?.data?.message || err?.message || 'Failed to upload deliverable PDF.');
     } finally {
       setOrderActionLoading(false);
     }
@@ -555,8 +729,11 @@ export default function AdminDocumentationPage() {
                 <option value="PENDING_PAYMENT">PENDING_PAYMENT</option>
                 <option value="IN_REVIEW">IN_REVIEW</option>
                 <option value="ACTION_REQUIRED">ACTION_REQUIRED</option>
+                <option value="ADDITIONAL_INFORMATION_REQUIRED">ADDITIONAL_INFORMATION_REQUIRED</option>
                 <option value="PROCESSING">PROCESSING</option>
                 <option value="COMPLETED">COMPLETED</option>
+                <option value="REJECTED">REJECTED</option>
+                <option value="CANCELLED">CANCELLED</option>
                 <option value="PENDING">PENDING (Legacy)</option>
               </select>
               <button
@@ -1629,15 +1806,59 @@ export default function AdminDocumentationPage() {
       )}
 
       {/* ORDER REVIEW & DELIVERABLE MODAL */}
-      {selectedOrder && (
+      {selectedOrder && (() => {
+        const snapshotFields = Array.isArray(selectedOrder.requirementsSnapshot) ? selectedOrder.requirementsSnapshot : [];
+        const snapshotMetaMap = new Map(
+          snapshotFields.map((s) => [s.fieldId || s._id || s.title, s])
+        );
+        const embeddedSupersededIds = new Set(
+          (Array.isArray(selectedOrder.documents) ? selectedOrder.documents : [])
+            .filter((d) => d?.isSuperseded && d?.documentId)
+            .map((d) => String(d.documentId))
+        );
+
+        const canonicalDocs = Array.isArray(orderDocs) ? orderDocs : [];
+        const deliverableDocs = canonicalDocs.filter((d) => d.documentCategory === 'DELIVERABLE');
+        const customerDocs = canonicalDocs.filter((d) => d.documentCategory !== 'DELIVERABLE');
+        const activeCustomerDocs = customerDocs.filter(
+          (d) => !d.isSuperseded && !d.supersededBy && !embeddedSupersededIds.has(String(d.documentId || d.id))
+        );
+        const supersededCustomerDocs = customerDocs.filter(
+          (d) => d.isSuperseded || Boolean(d.supersededBy) || embeddedSupersededIds.has(String(d.documentId || d.id))
+        );
+
+        const allCorrections = Array.isArray(selectedOrder.correctionRequests) ? selectedOrder.correctionRequests : [];
+        const openCorrections = allCorrections.filter((c) => c && c.status === 'OPEN');
+        const pastCorrections = allCorrections.filter((c) => c && c.status !== 'OPEN');
+
+        const isTerminalOrder = ['CANCELLED', 'REJECTED'].includes(String(selectedOrder.status || '').toUpperCase());
+        const isPaidOrFree =
+          selectedOrder.paymentStatus === 'SUCCESS' ||
+          selectedOrder.paymentStatus === 'NO_PAYMENT_REQUIRED' ||
+          Number(selectedOrder.pricingSnapshot?.totalAmount ?? selectedOrder.totalAmount ?? selectedOrder.price ?? 0) === 0;
+        const canUploadDeliverable = !isTerminalOrder && isPaidOrFree;
+        const allowedNextStatuses = DOCUMENTATION_ALLOWED_TRANSITIONS[selectedOrder.status] || [];
+        const statusOptions = Array.from(new Set([selectedOrder.status, ...allowedNextStatuses].filter(Boolean)));
+        const canCompleteNow =
+          canUploadDeliverable &&
+          selectedOrder.status !== 'COMPLETED' &&
+          deliverableDocs.length > 0 &&
+          openCorrections.length === 0 &&
+          allowedNextStatuses.includes('COMPLETED');
+
+        const docNameById = new Map(
+          canonicalDocs.map((d) => [String(d.documentId || d.id), d.originalFilename || d.name || d.documentType])
+        );
+
+        return (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[92vh] overflow-y-auto shadow-xl border border-slate-200 p-6 space-y-5 text-xs">
+          <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[92vh] overflow-y-auto shadow-xl border border-slate-200 p-6 space-y-5 text-xs">
             <div className="flex items-start justify-between border-b border-slate-100 pb-3">
               <div>
                 <span className="font-mono font-bold text-[#2563EB]">{selectedOrder.requestId || selectedOrder.referenceNumber}</span>
                 <h3 className="text-base font-extrabold text-[#082B61]">{selectedOrder.serviceTitle}</h3>
               </div>
-              <button type="button" onClick={() => setSelectedOrder(null)} className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button type="button" onClick={closeOrderModal} className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer" aria-label="Close modal">
                 <X size={16} />
               </button>
             </div>
@@ -1660,141 +1881,552 @@ export default function AdminDocumentationPage() {
                   Legal Consent Recorded: Terms ({selectedOrder.legalConsent.termsVersion}), Privacy ({selectedOrder.legalConsent.privacyVersion}), Refund ({selectedOrder.legalConsent.refundVersion})
                 </span>
                 <span className="font-mono text-[10px]">
-                  {selectedOrder.legalConsent.acceptedAt ? new Date(selectedOrder.legalConsent.acceptedAt).toLocaleString() : ''}
+                  {formatDateTimeShort(selectedOrder.legalConsent.acceptedAt)}
                 </span>
               </div>
             )}
 
+            {/* PART D: Sensitive Customer Details (Masked by default with deliberate reveal) */}
             {(() => {
               const staffDetails = selectedOrder.detailsForStaff || selectedOrder.details || {};
-              const snapshotMap = new Map(
-                (Array.isArray(selectedOrder.requirementsSnapshot) ? selectedOrder.requirementsSnapshot : []).map((s) => [
-                  s.fieldId || s._id || s.title,
-                  s.title || s.fieldId
-                ])
-              );
+              const maskedFallback = selectedOrder.detailsMasked || {};
               const entries = Object.entries(staffDetails);
               if (entries.length === 0) return null;
 
-              const renderStaffValue = (val) => {
-                if (val === undefined || val === null || val === '') return '—';
-                if (Array.isArray(val)) return val.join(', ') || '—';
-                if (typeof val === 'object') {
-                  if (val.startDate || val.endDate) return `${val.startDate || '—'} to ${val.endDate || '—'}`;
-                  return Object.entries(val)
-                    .filter(([, subV]) => subV !== undefined && subV !== null && String(subV).trim() !== '')
-                    .map(([subK, subV]) => `${subK.replace(/_/g, ' ')}: ${subV}`)
-                    .join(' | ') || '—';
+              const renderStaffEntry = (fieldKey, val) => {
+                const meta = snapshotMetaMap.get(fieldKey);
+                const label = meta?.title || fieldKey.replace(/_/g, ' ');
+                const isGroup = val && typeof val === 'object' && !Array.isArray(val) && !(val.startDate || val.endDate);
+                const isSensitiveField = Boolean(meta?.isSensitive) || SENSITIVE_KEY_RE.test(fieldKey);
+                const isRevealed = Boolean(revealedSensitiveKeys[fieldKey]);
+
+                if (isGroup) {
+                  const subMetaMap = new Map((meta?.subFields || []).map((sf) => [sf.fieldId, sf]));
+                  return (
+                    <div key={fieldKey} className="text-[11px] bg-slate-50/70 p-2.5 rounded-lg border border-slate-100 sm:col-span-2 space-y-1.5">
+                      <span className="text-slate-500 block font-semibold">{label}</span>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {Object.entries(val).map(([subK, subV]) => {
+                          const subMeta = subMetaMap.get(subK);
+                          const subKeyPath = `${fieldKey}.${subK}`;
+                          const subSensitive = Boolean(subMeta?.isSensitive) || isSensitiveField || SENSITIVE_KEY_RE.test(subK);
+                          const subRevealed = Boolean(revealedSensitiveKeys[subKeyPath]);
+                          const maskedSub = maskedFallback?.[fieldKey]?.[subK] || maskValuePreview(subV);
+                          return (
+                            <div key={subK} className="flex items-center justify-between gap-2 bg-white px-2 py-1 rounded border border-slate-100">
+                              <div className="min-w-0">
+                                <span className="text-[10px] text-slate-400 block">{subMeta?.title || subK.replace(/_/g, ' ')}</span>
+                                <strong className="text-[#082B61] break-words">
+                                  {subSensitive && !subRevealed ? String(maskedSub) : String(subV ?? '—')}
+                                </strong>
+                              </div>
+                              {subSensitive && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRevealedSensitiveKeys((prev) => ({ ...prev, [subKeyPath]: !prev[subKeyPath] }))
+                                  }
+                                  className="inline-flex items-center gap-1 text-[10px] font-bold text-[#2563EB] hover:underline cursor-pointer shrink-0"
+                                >
+                                  {subRevealed ? <EyeOff size={11} /> : <Eye size={11} />}
+                                  <span>{subRevealed ? 'Hide' : 'Reveal'}</span>
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
                 }
-                return String(val);
+
+                const formatted = (() => {
+                  if (val === undefined || val === null || val === '') return '—';
+                  if (Array.isArray(val)) return val.join(', ') || '—';
+                  if (typeof val === 'object' && (val.startDate || val.endDate)) {
+                    return `${val.startDate || '—'} to ${val.endDate || '—'}`;
+                  }
+                  return String(val);
+                })();
+                const maskedVal = maskedFallback?.[fieldKey] || maskValuePreview(formatted);
+
+                return (
+                  <div key={fieldKey} className="text-[11px] bg-slate-50/70 p-2 rounded-lg border border-slate-100 flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-slate-500 block font-semibold">{label}</span>
+                      <strong className="text-[#082B61] break-words">
+                        {isSensitiveField && !isRevealed ? String(maskedVal) : formatted}
+                      </strong>
+                    </div>
+                    {isSensitiveField && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRevealedSensitiveKeys((prev) => ({ ...prev, [fieldKey]: !prev[fieldKey] }))
+                        }
+                        className="inline-flex items-center gap-1 text-[10px] font-bold text-[#2563EB] hover:underline cursor-pointer shrink-0"
+                      >
+                        {isRevealed ? <EyeOff size={11} /> : <Eye size={11} />}
+                        <span>{isRevealed ? 'Hide' : 'Reveal'}</span>
+                      </button>
+                    )}
+                  </div>
+                );
               };
 
               return (
                 <div className="p-3 rounded-xl border border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="font-bold text-[#082B61]">Submitted Details (Frozen Snapshot)</h4>
-                    {selectedOrder.detailsForStaff && (
-                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
-                        Decrypted for Staff Review
-                      </span>
-                    )}
+                    <span className="text-[10px] font-semibold text-slate-600 bg-slate-100 px-2 py-0.5 rounded">
+                      {selectedOrder.detailsForStaff ? 'Sensitive fields masked by default (Reveal on demand)' : 'Masked summary'}
+                    </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {entries.map(([k, v]) => (
-                      <div key={k} className="text-[11px] bg-slate-50/70 p-2 rounded-lg border border-slate-100">
-                        <span className="text-slate-500 block font-semibold">{snapshotMap.get(k) || k.replace(/_/g, ' ')}</span>
-                        <strong className="text-[#082B61] break-words">{renderStaffValue(v)}</strong>
-                      </div>
-                    ))}
+                    {entries.map(([k, v]) => renderStaffEntry(k, v))}
                   </div>
                 </div>
               );
             })()}
 
-            <div className="p-3 rounded-xl border border-slate-200 space-y-2">
-              <h4 className="font-bold text-[#082B61]">Documents & Deliverables ({orderDocs.length})</h4>
-              {orderDocs.length === 0 ? (
-                <p className="text-slate-400 italic">No linked R2 documents found.</p>
+            {/* PART A: Individual Canonical Customer Document Review */}
+            <div className="p-3.5 rounded-xl border border-slate-200 space-y-3">
+              <div className="flex items-center justify-between">
+                <h4 className="font-bold text-[#082B61]">
+                  Customer Documents — Authoritative Review ({activeCustomerDocs.length} active)
+                </h4>
+                {orderDocsLoading && <Loader2 size={14} className="animate-spin text-[#2563EB]" />}
+              </div>
+
+              {orderDocsLoading ? (
+                <p className="text-slate-400">Loading canonical document records...</p>
+              ) : activeCustomerDocs.length === 0 ? (
+                <p className="text-slate-400 italic">No active customer-uploaded documents found.</p>
+              ) : (
+                <div className="space-y-2.5">
+                  {activeCustomerDocs.map((d) => {
+                    const docId = d.documentId || d.id;
+                    const isBusy = docReviewBusyId === docId;
+                    const fb = docReviewFeedback[docId];
+                    const reqLabel = d.requirementKey ? (snapshotMetaMap.get(d.requirementKey)?.title || d.requirementKey) : d.documentType;
+                    return (
+                      <div key={docId} className="p-3 rounded-xl bg-slate-50/70 border border-slate-200 space-y-2">
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-bold text-[#082B61]">{d.name || d.originalFilename || 'Uploaded Document'}</span>
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${getDocStatusBadgeClasses(d.status)}`}>
+                                {d.status || 'PENDING'}
+                              </span>
+                            </div>
+                            <p className="text-[10.5px] text-slate-500">
+                              Requirement: <strong className="text-slate-700">{reqLabel || 'Supporting'}</strong> • Uploaded: {formatDateTimeShort(d.uploadedAt)}
+                              {d.verifiedAt ? ` • Reviewed: ${formatDateTimeShort(d.verifiedAt)}` : ''}
+                            </p>
+                            {(d.rejectionReason || d.note) && (
+                              <p className="text-[10.5px] text-slate-600">
+                                Review note: <em>{d.rejectionReason || d.note}</em>
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const url = await documentService.getDocumentPreviewUrl(d, '', { authContext: 'admin' });
+                                  if (url) window.open(url, '_blank', 'noopener,noreferrer');
+                                } catch (err) {
+                                  setOrderActionErr(err?.message || 'Unable to preview document.');
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[#2563EB] font-bold hover:border-[#2563EB] cursor-pointer"
+                            >
+                              <Eye size={12} /> Preview
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await documentService.downloadDocument(d, '', { authContext: 'admin' });
+                                } catch (err) {
+                                  setOrderActionErr(err?.message || 'Unable to download document.');
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-[#082B61] font-bold hover:border-[#082B61] cursor-pointer"
+                            >
+                              <Download size={12} /> Download
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                          <input
+                            type="text"
+                            value={docReviewNotes[docId] || ''}
+                            onChange={(e) => setDocReviewNotes((prev) => ({ ...prev, [docId]: e.target.value }))}
+                            placeholder="Review note / reason (required for Needs Re-upload)"
+                            className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px]"
+                          />
+                          <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleReviewSingleDocument(d, 'VERIFIED')}
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold disabled:opacity-50 cursor-pointer"
+                            >
+                              {isBusy ? 'Saving...' : 'Mark Verified'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleReviewSingleDocument(d, 'NEEDS_REUPLOAD')}
+                              className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold disabled:opacity-50 cursor-pointer"
+                            >
+                              Needs Re-upload
+                            </button>
+                            {canUploadDeliverable && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCorrectionTargetDocId(docId);
+                                  setCorrectionReqKey(d.requirementKey || '');
+                                  setCorrectionTitle(reqLabel || d.name || 'Replacement Document');
+                                  setCorrectionReason((prev) => prev || docReviewNotes[docId] || '');
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-800 text-[11px] font-bold cursor-pointer"
+                              >
+                                Request Correction
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {fb?.message && (
+                          <p className={`text-[11px] font-semibold ${
+                            fb.status === 'error' ? 'text-rose-600' : fb.status === 'success' ? 'text-emerald-700' : 'text-[#2563EB]'
+                          }`}>
+                            {fb.message}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {supersededCustomerDocs.length > 0 && (
+                <details className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                  <summary className="cursor-pointer font-bold text-slate-600">
+                    Previous Superseded Uploads ({supersededCustomerDocs.length})
+                  </summary>
+                  <div className="mt-2 space-y-1.5 pt-2 border-t border-slate-200">
+                    {supersededCustomerDocs.map((d) => {
+                      const docId = d.documentId || d.id;
+                      return (
+                        <div key={docId} className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                          <div>
+                            <span className="font-semibold text-slate-700">{d.originalFilename || d.name}</span>
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">Superseded</span>
+                            <span className="ml-2">Status: {d.status} • {formatDateTimeShort(d.uploadedAt)}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const url = await documentService.getDocumentPreviewUrl(d, '', { authContext: 'admin' });
+                              if (url) window.open(url, '_blank', 'noopener,noreferrer');
+                            }}
+                            className="text-[#2563EB] font-bold hover:underline cursor-pointer"
+                          >
+                            Preview Historical
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </details>
+              )}
+            </div>
+
+            {/* PART B & C: Targeted Correction Requests & Complete History */}
+            <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50/40 space-y-3">
+              <div className="flex items-center justify-between">
+                <h4 className="font-bold text-amber-900">Correction Requests &amp; History ({allCorrections.length})</h4>
+                <span className="text-[10px] font-semibold text-amber-800">
+                  {openCorrections.length} open • {pastCorrections.length} submitted/closed
+                </span>
+              </div>
+
+              {allCorrections.length > 0 && (
+                <div className="space-y-1.5">
+                  {allCorrections.map((corr, idx) => {
+                    const repName = corr.replacementDocumentId ? docNameById.get(String(corr.replacementDocumentId)) : '';
+                    return (
+                      <div key={corr.correctionId || idx} className="bg-white rounded-lg border border-amber-200/80 p-2.5 text-[11px] space-y-0.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-[#082B61]">
+                            {corr.title || corr.documentType || 'Correction Request'}
+                            {corr.requirementKey ? <span className="ml-1.5 font-mono text-[10px] text-slate-400">({corr.requirementKey})</span> : null}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            corr.status === 'OPEN' ? 'bg-amber-100 text-amber-900' : 'bg-blue-50 text-blue-700'
+                          }`}>
+                            {corr.status}
+                          </span>
+                        </div>
+                        <p className="text-slate-600">{corr.reason}</p>
+                        <p className="text-[10px] text-slate-400">
+                          Requested: {formatDateTimeShort(corr.requestedAt)}
+                          {corr.resolvedAt ? ` • Submitted: ${formatDateTimeShort(corr.resolvedAt)}` : ''}
+                          {repName ? ` • Replacement: ${repName}` : ''}
+                        </p>
+                        {corr.customerNote && (
+                          <p className="text-[10.5px] text-slate-600">Customer note: <em>{corr.customerNote}</em></p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {!isTerminalOrder && isPaidOrFree ? (
+                <div className="space-y-2 pt-2 border-t border-amber-200/70">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <select
+                      value={correctionTargetDocId ? `doc:${correctionTargetDocId}` : (correctionReqKey ? `req:${correctionReqKey}` : 'additional')}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === 'additional') {
+                          setCorrectionTargetDocId('');
+                          setCorrectionReqKey('');
+                        } else if (val.startsWith('doc:')) {
+                          const id = val.slice(4);
+                          const target = activeCustomerDocs.find((x) => String(x.documentId || x.id) === id);
+                          setCorrectionTargetDocId(id);
+                          setCorrectionReqKey(target?.requirementKey || '');
+                          setCorrectionTitle(target?.name || target?.documentType || 'Replacement Document');
+                        } else if (val.startsWith('req:')) {
+                          const rk = val.slice(4);
+                          const meta = snapshotMetaMap.get(rk);
+                          setCorrectionTargetDocId('');
+                          setCorrectionReqKey(rk);
+                          setCorrectionTitle(meta?.title || rk);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold"
+                    >
+                      <option value="additional">Additional info / new document (no existing file)</option>
+                      {activeCustomerDocs.map((d) => {
+                        const id = String(d.documentId || d.id);
+                        return (
+                          <option key={`opt-doc-${id}`} value={`doc:${id}`}>
+                            Replace uploaded: {d.name || d.originalFilename}
+                          </option>
+                        );
+                      })}
+                      {snapshotFields
+                        .filter((f) => f.fieldId && !activeCustomerDocs.some((d) => d.requirementKey === f.fieldId))
+                        .map((f) => (
+                          <option key={`opt-req-${f.fieldId}`} value={`req:${f.fieldId}`}>
+                            Requirement: {f.title || f.fieldId}
+                          </option>
+                        ))}
+                    </select>
+                    <input
+                      type="text"
+                      placeholder="Requested document / title"
+                      value={correctionTitle}
+                      onChange={(e) => setCorrectionTitle(e.target.value)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Customer-facing correction instructions *"
+                    value={correctionReason}
+                    onChange={(e) => setCorrectionReason(e.target.value)}
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-white"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={correctionAllowDuplicate}
+                        onChange={(e) => setCorrectionAllowDuplicate(e.target.checked)}
+                      />
+                      <span>Allow duplicate open correction for same requirement</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleSendOrderCorrection}
+                      disabled={orderActionLoading || !correctionReason.trim()}
+                      className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      Issue Correction Request
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[11px] text-amber-800/80">
+                  Correction requests are disabled until payment is confirmed and while order is not cancelled/rejected.
+                </p>
+              )}
+            </div>
+
+            {/* PART F: Multiple Deliverables & Explicit Completion */}
+            <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/30 space-y-3">
+              <div className="flex items-center justify-between">
+                <h4 className="font-bold text-emerald-900">Final Deliverables ({deliverableDocs.length})</h4>
+                {openCorrections.length > 0 && (
+                  <span className="text-[10.5px] font-bold text-amber-800">
+                    Resolve {openCorrections.length} open correction(s) before completing
+                  </span>
+                )}
+              </div>
+
+              {deliverableDocs.length === 0 ? (
+                <p className="text-slate-500 italic">No deliverable PDFs uploaded yet.</p>
               ) : (
                 <div className="space-y-1.5">
-                  {orderDocs.map((d) => (
-                    <div key={d.documentId || d.id} className="flex items-center justify-between bg-slate-50 px-3 py-2 rounded-lg">
-                      <div>
-                        <span className="font-bold text-[#082B61]">{d.name}</span>
-                        <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-white border border-slate-200">{d.documentCategory}</span>
+                  {deliverableDocs.map((d) => (
+                    <div key={d.documentId || d.id} className="flex flex-wrap items-center justify-between gap-2 bg-white border border-emerald-200/80 px-3 py-2 rounded-lg">
+                      <div className="min-w-0">
+                        <span className="font-bold text-[#082B61] block truncate">{d.name || d.originalFilename}</span>
+                        <span className="text-[10px] text-slate-400">
+                          {d.originalFilename} • Uploaded {formatDateTimeShort(d.uploadedAt)}
+                        </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const url = await documentService.getDocumentPreviewUrl(d, '', { authContext: 'admin' });
-                          if (url) window.open(url, '_blank', 'noopener,noreferrer');
-                        }}
-                        className="inline-flex items-center gap-1 text-[#2563EB] font-bold hover:underline cursor-pointer"
-                      >
-                        <Eye size={13} /> Preview
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const url = await documentService.getDocumentPreviewUrl(d, '', { authContext: 'admin' });
+                            if (url) window.open(url, '_blank', 'noopener,noreferrer');
+                          }}
+                          className="inline-flex items-center gap-1 text-[#2563EB] font-bold hover:underline cursor-pointer"
+                        >
+                          <Eye size={12} /> Preview
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await documentService.downloadDocument(d, '', { authContext: 'admin' });
+                          }}
+                          className="inline-flex items-center gap-1 text-[#082B61] font-bold hover:underline cursor-pointer"
+                        >
+                          <Download size={12} /> Download
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
               )}
 
-              <div className="pt-2">
-                <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer">
-                  <Upload size={13} />
-                  <span>{orderActionLoading ? 'Uploading...' : 'Upload Completed Deliverable PDF'}</span>
-                  <input
-                    type="file"
-                    accept="application/pdf"
-                    className="hidden"
-                    disabled={orderActionLoading}
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) handleUploadDeliverable(f);
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
-              </div>
+              {canUploadDeliverable ? (
+                <div className="space-y-2 pt-2 border-t border-emerald-200/70">
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <input
+                      type="text"
+                      value={deliverableNameDraft}
+                      onChange={(e) => setDeliverableNameDraft(e.target.value)}
+                      placeholder="Deliverable name (e.g. Signed Cover Letter PDF)"
+                      className="flex-1 px-3 py-1.5 rounded-lg border border-slate-200 bg-white"
+                    />
+                    <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer shrink-0">
+                      <Upload size={13} />
+                      <span>{orderActionLoading ? 'Uploading...' : 'Upload PDF Deliverable'}</span>
+                      <input
+                        type="file"
+                        accept="application/pdf"
+                        className="hidden"
+                        disabled={orderActionLoading}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) handleUploadDeliverable(f);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-emerald-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={completeAfterUpload}
+                        onChange={(e) => setCompleteAfterUpload(e.target.checked)}
+                      />
+                      <span>Mark order completed automatically after this upload</span>
+                    </label>
+                    {selectedOrder.status !== 'COMPLETED' && (
+                      <button
+                        type="button"
+                        disabled={orderActionLoading || !canCompleteNow}
+                        onClick={() => handleSaveOrderStatus('COMPLETED')}
+                        className="px-3 py-1.5 rounded-lg bg-[#082B61] hover:bg-[#123B7A] text-white font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        Complete Order
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500">
+                  {isTerminalOrder
+                    ? `Deliverable uploads are disabled because this order is ${selectedOrder.status}.`
+                    : 'Deliverable uploads require confirmed payment (no manual payment-success override).'}
+                </p>
+              )}
             </div>
 
-            <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/40 space-y-2">
-              <h4 className="font-bold text-amber-900">Request Document Corrections</h4>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input type="text" placeholder="Requested document name" value={correctionTitle} onChange={(e) => setCorrectionTitle(e.target.value)} className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white" />
-                <input type="text" placeholder="Correction reason for customer *" value={correctionReason} onChange={(e) => setCorrectionReason(e.target.value)} className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white" />
-              </div>
-              <button type="button" onClick={handleSendOrderCorrection} disabled={orderActionLoading || !correctionReason.trim()} className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-bold disabled:opacity-50 cursor-pointer">
-                Issue Correction Request
-              </button>
-            </div>
-
+            {/* PART E: Lifecycle Status & Separate Customer Message vs Private Admin Notes */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
               <div>
-                <label className="font-bold block mb-1">Status</label>
-                <select value={orderStatusDraft} onChange={(e) => setOrderStatusDraft(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200 font-bold">
-                  <option value="PENDING_PAYMENT">PENDING_PAYMENT</option>
-                  <option value="IN_REVIEW">IN_REVIEW</option>
-                  <option value="ACTION_REQUIRED">ACTION_REQUIRED</option>
-                  <option value="PROCESSING">PROCESSING</option>
-                  <option value="COMPLETED">COMPLETED</option>
-                  <option value="REJECTED">REJECTED</option>
+                <label className="font-bold block mb-1">Order Status (Allowed Transitions)</label>
+                <select
+                  value={orderStatusDraft}
+                  onChange={(e) => setOrderStatusDraft(e.target.value)}
+                  disabled={statusOptions.length <= 1}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 font-bold disabled:opacity-60"
+                >
+                  {statusOptions.map((st) => (
+                    <option key={st} value={st}>
+                      {st}{st === selectedOrder.status ? ' (current)' : ''}
+                    </option>
+                  ))}
                 </select>
               </div>
               <div>
-                <label className="font-bold block mb-1">Admin Message / Notes</label>
-                <input type="text" value={orderNotesDraft} onChange={(e) => setOrderNotesDraft(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-slate-200" />
+                <label className="font-bold block mb-1">Customer-Visible Message</label>
+                <input
+                  type="text"
+                  value={orderMessageDraft}
+                  onChange={(e) => setOrderMessageDraft(e.target.value)}
+                  placeholder="Shown to the customer in My Account"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="font-bold block mb-1">Private Admin Notes (Internal Only — Never Shown to Customer)</label>
+                <textarea
+                  rows={2}
+                  value={orderAdminNotesDraft}
+                  onChange={(e) => setOrderAdminNotesDraft(e.target.value)}
+                  placeholder="Internal staff remarks..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 resize-y"
+                />
               </div>
             </div>
 
             <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-              <button type="button" onClick={() => setSelectedOrder(null)} className="px-4 py-2 rounded-lg bg-slate-100 font-bold cursor-pointer">Close</button>
-              <button type="button" onClick={handleSaveOrderStatus} disabled={orderActionLoading} className="px-4 py-2 rounded-lg bg-[#2563EB] text-white font-bold cursor-pointer">
+              <button type="button" onClick={closeOrderModal} className="px-4 py-2 rounded-lg bg-slate-100 font-bold cursor-pointer">Close</button>
+              <button type="button" onClick={() => handleSaveOrderStatus()} disabled={orderActionLoading} className="px-4 py-2 rounded-lg bg-[#2563EB] text-white font-bold cursor-pointer">
                 {orderActionLoading ? 'Saving...' : 'Save Order Status'}
               </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* 6. DELETE CONFIRMATION MODAL */}
       <DeleteConfirmationModal

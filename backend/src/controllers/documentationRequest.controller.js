@@ -68,7 +68,8 @@ export const updateDocumentationRequestStatus = asyncHandler(async (req, res) =>
     req.user,
     req
   );
-  return ApiResponse.success(res, request, 'Documentation request status updated');
+  const serialized = typeof request?.toJSON === 'function' ? request.toJSON({ isAdmin: true }) : request;
+  return ApiResponse.success(res, serialized, 'Documentation request status updated');
 });
 
 export const requestDocumentationCorrections = asyncHandler(async (req, res) => {
@@ -78,7 +79,8 @@ export const requestDocumentationCorrections = asyncHandler(async (req, res) => 
     req.user,
     req
   );
-  return ApiResponse.success(res, request, 'Correction request issued to customer');
+  const serialized = typeof request?.toJSON === 'function' ? request.toJSON({ isAdmin: true }) : request;
+  return ApiResponse.success(res, serialized, 'Correction request issued to customer');
 });
 
 export const submitDocumentationCorrection = asyncHandler(async (req, res) => {
@@ -105,5 +107,8 @@ export const uploadDocumentationDeliverable = asyncHandler(async (req, res) => {
     req.user,
     req
   );
-  return ApiResponse.created(res, result, 'Deliverable PDF uploaded successfully');
+  const serialized = result && typeof result.request?.toJSON === 'function'
+    ? { ...result, request: result.request.toJSON({ isAdmin: true }) }
+    : result;
+  return ApiResponse.created(res, serialized, 'Deliverable PDF uploaded successfully');
 });

@@ -16,6 +16,7 @@ import { siteSettingsService } from './siteSettings.service.js';
 import {
   AUDIT_ACTIONS,
   AUDIT_ENTITIES,
+  DOCUMENT_STATUS,
   DOCUMENTATION_STATUS,
   PAYMENT_STATUS,
   PAYMENT_STAGE,
@@ -82,6 +83,30 @@ class DocumentationRequestService {
     if (typeof val === 'boolean') return val ? 'Yes' : '';
     if (val === undefined || val === null) return '';
     return String(val).trim();
+  }
+
+  _buildEmbeddedDocumentRecord(doc, { correctionRequestId = '', requirementKey = '' } = {}) {
+    return {
+      documentId: doc._id || doc.documentId || null,
+      requirementKey: requirementKey || doc.requirementKey || '',
+      correctionRequestId: correctionRequestId || doc.correctionRequestId || '',
+      documentType: doc.documentType,
+      name: doc.name,
+      originalFilename: doc.originalFilename,
+      storageKey: doc.storageKey,
+      mimeType: doc.mimeType,
+      fileSize: doc.fileSize,
+      status: doc.status || DOCUMENT_STATUS.PENDING,
+      isSuperseded: false,
+      supersededBy: null,
+      uploadedAt: doc.createdAt || new Date()
+    };
+  }
+
+  async _getAdminRequestPayload(id) {
+    const adminPayload = await this.getRequestById(id, { includeSensitiveForAdmin: true });
+    if (!adminPayload) return null;
+    return typeof adminPayload.toJSON === 'function' ? adminPayload.toJSON({ isAdmin: true }) : adminPayload;
   }
 
   _evaluateRequirementsAndDocs({ service, details = {}, documents = [] }) {
@@ -384,16 +409,23 @@ class DocumentationRequestService {
           items: cleanedDocuments
         });
 
-        createdRequest.documents = claimedDocs.map((doc) => ({
-          documentId: doc._id,
-          documentType: doc.documentType,
-          name: doc.name,
-          originalFilename: doc.originalFilename,
-          storageKey: doc.storageKey,
-          mimeType: doc.mimeType,
-          fileSize: doc.fileSize,
-          status: doc.status
-        }));
+        const seenClaimIds = new Set();
+        const embeddedDocs = [];
+        for (const doc of claimedDocs) {
+          const idKey = String(doc._id || doc.storageKey || '');
+          if (!idKey || seenClaimIds.has(idKey)) continue;
+          seenClaimIds.add(idKey);
+          const matchedInput = cleanedDocuments.find(
+            (item) => (item.storageKey && item.storageKey === doc.storageKey) ||
+              (item.documentId && String(item.documentId) === String(doc._id))
+          );
+          embeddedDocs.push(
+            this._buildEmbeddedDocumentRecord(doc, {
+              requirementKey: matchedInput?.requirementKey || doc.requirementKey || ''
+            })
+          );
+        }
+        createdRequest.documents = embeddedDocs;
         await createdRequest.save();
       }
 
@@ -579,19 +611,29 @@ class DocumentationRequestService {
   }
 
   /**
-   * Update request status & admin notes (Admin only with transition & completion gates)
+   * Update request status & admin notes (Admin only with transition, concurrency & completion gates)
    */
   async updateRequestStatus(id, { status, adminNotes, adminMessage }, adminUser = null, req = null) {
     const request = await this.getRequestById(id);
     if (!request) throw ApiError.notFound(`Documentation order '${id}' not found`);
 
     const previousStatus = request.status;
+    const setFields = {};
+    let timelineEntry = null;
+
     if (status && status !== previousStatus) {
       if (!canTransitionDocumentationStatus(previousStatus, status)) {
         throw ApiError.badRequest(`Invalid documentation order transition from '${previousStatus}' to '${status}'.`);
       }
 
       if (status === DOCUMENTATION_STATUS.COMPLETED || status === 'Ready') {
+        const openCorrectionCount = (Array.isArray(request.correctionRequests) ? request.correctionRequests : [])
+          .filter((c) => c && c.status === 'OPEN').length;
+        if (openCorrectionCount > 0) {
+          throw ApiError.badRequest(
+            `Resolve or review all ${openCorrectionCount} open correction request(s) before marking documentation order completed.`
+          );
+        }
         await assertPaymentSatisfiedWithRecord({
           PaymentModel: Payment,
           resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
@@ -609,33 +651,53 @@ class DocumentationRequestService {
         }
       }
 
-      request.status = status;
-      request.timeline = request.timeline || [];
-      request.timeline.push({
+      setFields.status = status;
+      timelineEntry = {
         status,
         note: adminMessage || adminNotes || `Status updated to ${status}`,
         updatedAt: new Date(),
         updatedBy: adminUser?.email || 'Admin'
-      });
+      };
     }
 
-    if (adminNotes !== undefined) request.adminNotes = adminNotes;
-    if (adminMessage !== undefined) request.adminMessage = adminMessage;
-    await request.save();
+    if (adminNotes !== undefined) setFields.adminNotes = adminNotes;
+    if (adminMessage !== undefined) setFields.adminMessage = adminMessage;
+
+    const updateFilter = { _id: request._id, isDeleted: false };
+    if (timelineEntry) {
+      updateFilter.status = previousStatus;
+    }
+
+    const updateOps = {};
+    if (Object.keys(setFields).length > 0) updateOps.$set = setFields;
+    if (timelineEntry) updateOps.$push = { timeline: timelineEntry };
+
+    let updated = request;
+    if (Object.keys(updateOps).length > 0) {
+      updated = await DocumentationRequest.findOneAndUpdate(updateFilter, updateOps, { new: true });
+      if (!updated) {
+        throw ApiError.conflict('Order status was modified concurrently. Please refresh and try again.');
+      }
+    }
 
     await auditService.log({
       action: AUDIT_ACTIONS.STATUS_CHANGE,
       entity: AUDIT_ENTITIES.DOCUMENTATION_REQUEST,
-      entityId: request._id,
+      entityId: updated._id,
       previousValues: { status: previousStatus },
-      newValues: { status: request.status, adminMessage: request.adminMessage },
+      newValues: { status: updated.status, adminMessage: updated.adminMessage },
       req
     });
 
-    return request;
+    return this._getAdminRequestPayload(updated._id);
   }
 
-  async requestCorrections(id, { title, documentType, reason, adminMessage }, adminUser = null, req = null) {
+  async requestCorrections(
+    id,
+    { title, documentType, requirementKey = '', targetDocumentId = '', allowDuplicate = false, reason, adminMessage },
+    adminUser = null,
+    req = null
+  ) {
     const request = await this.getRequestById(id);
     if (!request) throw ApiError.notFound(`Documentation order '${id}' not found`);
 
@@ -651,44 +713,88 @@ class DocumentationRequestService {
       throw ApiError.badRequest(`Cannot request corrections when order is '${request.status}'.`);
     }
 
+    const cleanReqKey = String(requirementKey || '').trim();
+    const cleanTargetDocId = String(targetDocumentId || '').trim();
+
+    if (!allowDuplicate && (cleanReqKey || cleanTargetDocId)) {
+      const existingOpen = (Array.isArray(request.correctionRequests) ? request.correctionRequests : []).find((c) => {
+        if (!c || c.status !== 'OPEN') return false;
+        if (cleanTargetDocId && c.targetDocumentId && String(c.targetDocumentId) === cleanTargetDocId) return true;
+        if (cleanReqKey && c.requirementKey && c.requirementKey.toLowerCase() === cleanReqKey.toLowerCase()) return true;
+        return false;
+      });
+      if (existingOpen) {
+        throw ApiError.conflict(
+          `An open correction request (${existingOpen.correctionId}) already exists for this requirement or document.`
+        );
+      }
+    }
+
+    const previousStatus = request.status;
+    if (!canTransitionDocumentationStatus(previousStatus, DOCUMENTATION_STATUS.ACTION_REQUIRED)) {
+      throw ApiError.badRequest(
+        `Invalid documentation order transition from '${previousStatus}' to '${DOCUMENTATION_STATUS.ACTION_REQUIRED}'.`
+      );
+    }
+
     const correctionId = `cor_${crypto.randomBytes(4).toString('hex')}`;
-    request.correctionRequests = request.correctionRequests || [];
-    request.correctionRequests.push({
+    const correctionEntry = {
       correctionId,
       title: title || documentType || 'Additional / Replacement Document',
       documentType: documentType || title || 'Supporting Document',
+      requirementKey: cleanReqKey,
+      targetDocumentId: cleanTargetDocId,
       reason,
       status: 'OPEN',
       requestedAt: new Date(),
       requestedBy: adminUser?.email || 'Admin'
-    });
-    request.requiredAction = 'UPLOAD_DOCUMENTS';
-    request.status = DOCUMENTATION_STATUS.ACTION_REQUIRED;
-    request.adminMessage = adminMessage || reason;
-    request.timeline = request.timeline || [];
-    request.timeline.push({
+    };
+
+    const timelineEntry = {
       status: DOCUMENTATION_STATUS.ACTION_REQUIRED,
       note: `Correction requested: ${reason}`,
       updatedAt: new Date(),
       updatedBy: adminUser?.email || 'Admin'
-    });
-    await request.save();
+    };
+
+    const updated = await DocumentationRequest.findOneAndUpdate(
+      { _id: request._id, status: previousStatus, isDeleted: false },
+      {
+        $set: {
+          requiredAction: 'UPLOAD_DOCUMENTS',
+          status: DOCUMENTATION_STATUS.ACTION_REQUIRED,
+          adminMessage: adminMessage || reason
+        },
+        $push: {
+          correctionRequests: correctionEntry,
+          timeline: timelineEntry
+        }
+      },
+      { new: true }
+    );
+    if (!updated) {
+      throw ApiError.conflict('Order status was modified concurrently. Please refresh and try again.');
+    }
 
     await auditService.log({
       action: AUDIT_ACTIONS.ACTION_REQUESTED,
       entity: AUDIT_ENTITIES.DOCUMENTATION_REQUEST,
-      entityId: request._id,
-      newValues: { correctionId, reason },
+      entityId: updated._id,
+      newValues: { correctionId, reason, requirementKey: correctionEntry.requirementKey },
       req
     });
 
-    return request;
+    return this._getAdminRequestPayload(updated._id);
   }
 
   async submitCustomerCorrection(id, payload, customerUser, req = null) {
     const request = await this.getRequestById(id);
     if (!request) throw ApiError.notFound(`Documentation order '${id}' not found`);
     this._assertCustomerOwnership(request, customerUser);
+
+    if ([DOCUMENTATION_STATUS.COMPLETED, DOCUMENTATION_STATUS.CANCELLED, DOCUMENTATION_STATUS.REJECTED].includes(request.status)) {
+      throw ApiError.badRequest(`Cannot submit corrections when order is '${request.status}'.`);
+    }
 
     await assertPaymentSatisfiedWithRecord({
       PaymentModel: Payment,
@@ -697,6 +803,43 @@ class DocumentationRequestService {
       stage: PAYMENT_STAGE.FULL_ORDER,
       message: 'Payment must be satisfied before submitting documentation corrections.'
     });
+
+    const previousStatus = request.status;
+    const previousUpdatedAt = request.updatedAt || null;
+    const allCorrections = Array.isArray(request.correctionRequests)
+      ? request.correctionRequests.map((c) => (typeof c?.toObject === 'function' ? c.toObject() : { ...c }))
+      : [];
+    const openCorrections = allCorrections.filter((c) => c && c.status === 'OPEN');
+
+    const requestedCorrectionId = String(payload.correctionId || '').trim();
+    const requestedReqKey = String(payload.requirementKey || '').trim();
+    const requestedDocType = String(payload.documentType || '').trim();
+
+    let matchedCorrection = null;
+    if (requestedCorrectionId) {
+      matchedCorrection = openCorrections.find((c) => c.correctionId === requestedCorrectionId) || null;
+      if (!matchedCorrection) {
+        throw ApiError.badRequest('Requested correction is not open or does not belong to this order.');
+      }
+    } else if (openCorrections.length === 1) {
+      matchedCorrection = openCorrections[0];
+    } else if (openCorrections.length > 1) {
+      const keyMatches = requestedReqKey
+        ? openCorrections.filter((c) => c.requirementKey && c.requirementKey.toLowerCase() === requestedReqKey.toLowerCase())
+        : [];
+      const typeMatches = requestedDocType
+        ? openCorrections.filter((c) => c.documentType && c.documentType.toLowerCase() === requestedDocType.toLowerCase())
+        : [];
+      if (keyMatches.length === 1) {
+        matchedCorrection = keyMatches[0];
+      } else if (typeMatches.length === 1) {
+        matchedCorrection = typeMatches[0];
+      } else {
+        throw ApiError.badRequest('Multiple correction requests are open. Please specify which correctionId you are fulfilling.');
+      }
+    }
+
+    const effectiveRequirementKey = requestedReqKey || matchedCorrection?.requirementKey || '';
 
     const claimed = await documentService.claimStagedDocumentsForResource({
       resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
@@ -708,59 +851,175 @@ class DocumentationRequestService {
         {
           documentId: payload.documentId,
           storageKey: payload.storageKey,
-          documentType: payload.documentType || 'Correction Upload',
+          requirementKey: effectiveRequirementKey,
+          documentType: requestedDocType || matchedCorrection?.documentType || 'Correction Upload',
           name: payload.name || payload.originalFilename || 'Corrected Document'
         }
       ]
     });
 
     const newDoc = claimed[0];
-    request.documents = request.documents || [];
-    request.documents.push({
-      documentId: newDoc._id,
-      documentType: newDoc.documentType,
-      name: newDoc.name,
-      originalFilename: newDoc.originalFilename,
-      storageKey: newDoc.storageKey,
-      mimeType: newDoc.mimeType,
-      fileSize: newDoc.fileSize,
-      status: 'PENDING'
+    const newDocIdStr = String(newDoc._id || '');
+    const targetDocIdStr = matchedCorrection?.targetDocumentId ? String(matchedCorrection.targetDocumentId) : '';
+    const wasAlreadyEmbedded = (Array.isArray(request.documents) ? request.documents : []).some(
+      (d) => (d?.documentId && String(d.documentId) === newDocIdStr) || (d?.storageKey && d.storageKey === newDoc.storageKey)
+    );
+
+    const updatedDocs = (Array.isArray(request.documents) ? request.documents : []).map((entry) => {
+      const plain = typeof entry?.toObject === 'function' ? entry.toObject() : { ...entry };
+      if (plain.isSuperseded) return plain;
+      const entryDocIdStr = plain.documentId ? String(plain.documentId) : '';
+      const entryKeyLower = String(plain.requirementKey || '').trim().toLowerCase();
+      const isSameDoc = entryDocIdStr && entryDocIdStr === newDocIdStr;
+      if (isSameDoc) return plain;
+
+      const replacesTarget = targetDocIdStr && entryDocIdStr && entryDocIdStr === targetDocIdStr;
+      const replacesSameRequirement =
+        Boolean(effectiveRequirementKey) &&
+        entryKeyLower === effectiveRequirementKey.toLowerCase() &&
+        Boolean(matchedCorrection);
+
+      if (replacesTarget || replacesSameRequirement) {
+        return {
+          ...plain,
+          isSuperseded: true,
+          supersededBy: newDoc._id
+        };
+      }
+      return plain;
     });
 
+    const alreadyRecorded = updatedDocs.some(
+      (d) => (d.documentId && String(d.documentId) === newDocIdStr) || (d.storageKey && d.storageKey === newDoc.storageKey)
+    );
+    if (!alreadyRecorded) {
+      updatedDocs.push(
+        this._buildEmbeddedDocumentRecord(newDoc, {
+          correctionRequestId: matchedCorrection?.correctionId || '',
+          requirementKey: effectiveRequirementKey
+        })
+      );
+    }
+
     let resolved = false;
-    for (const corr of request.correctionRequests || []) {
-      if (corr.status === 'OPEN' && (!payload.correctionId || corr.correctionId === payload.correctionId)) {
-        corr.status = 'SUBMITTED';
-        corr.resolvedAt = new Date();
-        corr.customerNote = payload.customerNote || '';
-        corr.replacementDocumentId = newDoc._id;
-        resolved = true;
+    if (matchedCorrection) {
+      matchedCorrection.status = 'SUBMITTED';
+      matchedCorrection.resolvedAt = new Date();
+      matchedCorrection.customerNote = payload.customerNote || '';
+      matchedCorrection.replacementDocumentId = newDoc._id;
+      resolved = true;
+    }
+
+    const stillOpen = allCorrections.some((c) => c && c.status === 'OPEN');
+    let nextStatus = previousStatus;
+    let nextRequiredAction = request.requiredAction;
+    if (!stillOpen && resolved) {
+      nextRequiredAction = 'NONE';
+      if (
+        previousStatus === DOCUMENTATION_STATUS.ACTION_REQUIRED ||
+        previousStatus === DOCUMENTATION_STATUS.ADDITIONAL_INFORMATION_REQUIRED
+      ) {
+        if (canTransitionDocumentationStatus(previousStatus, DOCUMENTATION_STATUS.IN_REVIEW)) {
+          nextStatus = DOCUMENTATION_STATUS.IN_REVIEW;
+        }
       }
     }
 
-    const stillOpen = (request.correctionRequests || []).some((c) => c.status === 'OPEN');
-    if (!stillOpen) {
-      request.requiredAction = 'NONE';
-      if (request.status === DOCUMENTATION_STATUS.ACTION_REQUIRED) {
-        request.status = DOCUMENTATION_STATUS.IN_REVIEW;
-      }
-    }
-
-    request.timeline = request.timeline || [];
-    request.timeline.push({
-      status: request.status,
+    const timelineEntry = {
+      status: nextStatus,
       note: resolved ? 'Customer submitted requested correction document' : 'Customer uploaded supporting document',
       updatedAt: new Date(),
       updatedBy: customerUser.name || customerUser.phone || 'Customer'
-    });
+    };
 
-    await request.save();
-    return request;
+    const updateFilter = {
+      _id: request._id,
+      status: previousStatus,
+      isDeleted: false,
+      ...(previousUpdatedAt ? { updatedAt: previousUpdatedAt } : {})
+    };
+
+    const compensateClaim = async () => {
+      if (wasAlreadyEmbedded || !newDoc?._id) return;
+      try {
+        await Document.findOneAndUpdate(
+          { _id: newDoc._id, documentationRequest: request._id, isDeleted: false },
+          {
+            $set: {
+              documentationRequest: null,
+              correctionRequestId: '',
+              stagingExpiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000)
+            }
+          }
+        );
+      } catch {
+        // Best-effort compensation; customer still owns the document record for safe retry.
+      }
+    };
+
+    let updated = null;
+    try {
+      updated = await DocumentationRequest.findOneAndUpdate(
+        updateFilter,
+        {
+          $set: {
+            documents: updatedDocs,
+            correctionRequests: allCorrections,
+            requiredAction: nextRequiredAction,
+            status: nextStatus
+          },
+          $push: {
+            timeline: timelineEntry
+          }
+        },
+        { new: true }
+      );
+    } catch (err) {
+      await compensateClaim();
+      throw err;
+    }
+
+    if (!updated) {
+      await compensateClaim();
+      throw ApiError.conflict('Order was updated concurrently. Your file is safe; please refresh and retry submitting this correction.');
+    }
+
+    return updated;
   }
 
   async uploadDeliverablePdf(id, file, { documentName = '', markCompleted = true }, adminUser = null, req = null) {
     const request = await this.getRequestById(id);
     if (!request) throw ApiError.notFound(`Documentation order '${id}' not found`);
+
+    const previousStatus = request.status;
+    if ([DOCUMENTATION_STATUS.CANCELLED, DOCUMENTATION_STATUS.REJECTED].includes(previousStatus)) {
+      throw ApiError.badRequest(`Cannot upload deliverable PDF when order is '${previousStatus}'.`);
+    }
+
+    // Validate payment & transition eligibility BEFORE creating any R2 object
+    await assertPaymentSatisfiedWithRecord({
+      PaymentModel: Payment,
+      resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
+      resourceDoc: request,
+      stage: PAYMENT_STAGE.FULL_ORDER,
+      message: 'Confirmed payment or valid authoritative zero-fee status is required before uploading completed service deliverables.'
+    });
+
+    const willComplete = Boolean(markCompleted && previousStatus !== DOCUMENTATION_STATUS.COMPLETED);
+    if (willComplete) {
+      const openCorrectionCount = (Array.isArray(request.correctionRequests) ? request.correctionRequests : [])
+        .filter((c) => c && c.status === 'OPEN').length;
+      if (openCorrectionCount > 0) {
+        throw ApiError.badRequest(
+          `Resolve or review all ${openCorrectionCount} open correction request(s) before completing the order with a deliverable.`
+        );
+      }
+    }
+    if (willComplete && !canTransitionDocumentationStatus(previousStatus, DOCUMENTATION_STATUS.COMPLETED)) {
+      throw ApiError.badRequest(
+        `Cannot mark order completed from current status '${previousStatus}'.`
+      );
+    }
 
     const doc = await documentService.uploadServiceDeliverable({
       resourceType: PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST,
@@ -771,31 +1030,82 @@ class DocumentationRequestService {
       req
     });
 
-    request.deliverables = request.deliverables || [];
-    request.deliverables.push({
+    const deliverableIdStr = String(doc._id || doc.documentId || '');
+    const existingDeliverables = Array.isArray(request.deliverables) ? request.deliverables : [];
+    const alreadyInList = deliverableIdStr && existingDeliverables.some((d) => String(d?.documentId || '') === deliverableIdStr);
+
+    const deliverableEntry = {
       documentId: doc._id || doc.documentId,
       name: doc.name,
       originalFilename: doc.originalFilename,
       mimeType: doc.mimeType,
       fileSize: doc.fileSize,
       uploadedAt: new Date()
-    });
+    };
 
-    if (markCompleted && request.status !== DOCUMENTATION_STATUS.COMPLETED) {
-      request.status = DOCUMENTATION_STATUS.COMPLETED;
-      request.requiredAction = 'VIEW_DELIVERABLE';
-      request.adminMessage = 'Your completed document is ready for download.';
-      request.timeline = request.timeline || [];
-      request.timeline.push({
-        status: DOCUMENTATION_STATUS.COMPLETED,
-        note: `Deliverable PDF uploaded (${doc.name})`,
-        updatedAt: new Date(),
-        updatedBy: adminUser?.email || 'Admin'
-      });
+    const updateOps = {};
+    if (!alreadyInList) {
+      updateOps.$push = { deliverables: deliverableEntry };
     }
 
-    await request.save();
-    return { request, deliverable: doc };
+    if (willComplete) {
+      updateOps.$set = {
+        status: DOCUMENTATION_STATUS.COMPLETED,
+        requiredAction: 'VIEW_DELIVERABLE',
+        adminMessage: 'Your completed document is ready for download.'
+      };
+      updateOps.$push = {
+        ...(updateOps.$push || {}),
+        timeline: {
+          status: DOCUMENTATION_STATUS.COMPLETED,
+          note: `Deliverable PDF uploaded (${doc.name})`,
+          updatedAt: new Date(),
+          updatedBy: adminUser?.email || 'Admin'
+        }
+      };
+    }
+
+    const filter = {
+      _id: request._id,
+      isDeleted: false,
+      status: willComplete
+        ? previousStatus
+        : { $nin: [DOCUMENTATION_STATUS.CANCELLED, DOCUMENTATION_STATUS.REJECTED] }
+    };
+
+    const updated = Object.keys(updateOps).length > 0
+      ? await DocumentationRequest.findOneAndUpdate(filter, updateOps, { new: true })
+      : request;
+
+    if (!updated) {
+      // Best-effort compensation when order transitioned to terminal CANCELLED/REJECTED concurrently.
+      // MongoDB and R2 are separate systems; if R2 cleanup fails, log for operational reconciliation.
+      const latest = await this.getRequestById(request._id);
+      const latestStatus = String(latest?.status || '').toUpperCase();
+      if (['CANCELLED', 'REJECTED'].includes(latestStatus) && doc?._id) {
+        await Document.findByIdAndUpdate(doc._id, {
+          $set: {
+            isDeleted: true,
+            note: `Compensated after concurrent order transition to ${latestStatus}`
+          }
+        }).catch(() => {});
+        if (doc.storageKey) {
+          try {
+            const { storageService } = await import('./storage.service.js');
+            await storageService.deleteFile(doc.storageKey);
+          } catch {
+            // Leave audit trail warning; do not mask the 409 conflict.
+          }
+        }
+        throw ApiError.conflict(
+          `Order transitioned to '${latestStatus}' concurrently while uploading deliverable. Upload was rolled back where possible; please verify storage reconciliation.`
+        );
+      }
+      throw ApiError.conflict('Order status changed concurrently while uploading deliverable. Deliverable was saved; please review order status.');
+    }
+
+    const adminRequest = await this._getAdminRequestPayload(updated._id);
+    return { request: adminRequest, deliverable: doc };
   }
 }
 

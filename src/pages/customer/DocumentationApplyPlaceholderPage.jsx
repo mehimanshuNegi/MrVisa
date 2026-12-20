@@ -40,19 +40,61 @@ const STEPS = [
   { id: 'review', number: 3, title: 'Review & Payment' }
 ];
 
-function createCheckoutSessionId() {
+const CHECKOUT_SID_STORAGE_PREFIX = 'nimufly_doc_checkout_sid:';
+
+function generateOpaqueCheckoutSessionId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `doc_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
   }
   return `doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function getCheckoutSessionStorageKey(slug, userId = '') {
+  const safeSlug = String(slug || 'default').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  const safeUser = String(userId || 'guest').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'guest';
+  return `${CHECKOUT_SID_STORAGE_PREFIX}${safeSlug}:${safeUser}`;
+}
+
+function loadOrCreateCheckoutSessionId(slug, userId = '') {
+  const storageKey = getCheckoutSessionStorageKey(slug, userId);
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const existing = window.sessionStorage.getItem(storageKey);
+      if (existing && /^doc_[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+        return existing;
+      }
+      const created = generateOpaqueCheckoutSessionId();
+      window.sessionStorage.setItem(storageKey, created);
+      return created;
+    }
+  } catch {
+    // Fallback to in-memory opaque session ID if sessionStorage is unavailable.
+  }
+  return generateOpaqueCheckoutSessionId();
+}
+
+function clearCheckoutSessionId(slug, userId = '') {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(getCheckoutSessionStorageKey(slug, userId));
+      // Also clear any guest-scoped key for this slug if the user authenticated during checkout.
+      window.sessionStorage.removeItem(getCheckoutSessionStorageKey(slug, 'guest'));
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
 export default function DocumentationApplyPlaceholderPage() {
   const { slug } = useParams();
   const navigate = useNavigate();
-  const { user, refreshUser } = useAuth();
+  const { user, refreshProfile } = useAuth();
+  const userScopeId = user?._id || user?.id || '';
 
-  const [checkoutSessionId] = useState(createCheckoutSessionId);
+  const [checkoutSessionId, setCheckoutSessionId] = useState(() =>
+    loadOrCreateCheckoutSessionId(slug, userScopeId)
+  );
+  const activeSlugRef = useRef(slug);
   const [service, setService] = useState(null);
   const [liveQuote, setLiveQuote] = useState(null);
   const [publicSettings, setPublicSettings] = useState(null);
@@ -65,6 +107,7 @@ export default function DocumentationApplyPlaceholderPage() {
   const [applicantErrors, setApplicantErrors] = useState({});
   const [details, setDetails] = useState({});
   const [fieldErrors, setFieldErrors] = useState({});
+  const [step1Error, setStep1Error] = useState('');
   const [uploadedDocs, setUploadedDocs] = useState({});
   const [step2Error, setStep2Error] = useState('');
 
@@ -105,6 +148,37 @@ export default function DocumentationApplyPlaceholderPage() {
     const t = setTimeout(() => setOtpCooldown((c) => Math.max(0, c - 1)), 1000);
     return () => clearTimeout(t);
   }, [otpCooldown]);
+
+  useEffect(() => {
+    if (!userScopeId || !checkoutSessionId || submissionSuccess) return;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        // Carry the opaque session ID across guest -> authenticated transition without storing any PII
+        window.sessionStorage.setItem(getCheckoutSessionStorageKey(slug, userScopeId), checkoutSessionId);
+      }
+    } catch {
+      // non-fatal
+    }
+  }, [slug, userScopeId, checkoutSessionId, submissionSuccess]);
+
+  useEffect(() => {
+    if (activeSlugRef.current === slug) return;
+    activeSlugRef.current = slug;
+    // Rotate checkout session and clear in-memory state when switching to a different service.
+    setCheckoutSessionId(loadOrCreateCheckoutSessionId(slug, userScopeId));
+    setCurrentStep(0);
+    setDetails({});
+    setFieldErrors({});
+    setStep1Error('');
+    setUploadedDocs({});
+    setStep2Error('');
+    setCreatedOrder(null);
+    setSubmissionSuccess(null);
+    setConfigOrPriceChangeNotice('');
+    setSubmitError('');
+    setVerifiedTokenState({ phone: '', token: '' });
+    setConsentState({ termsAccepted: false, dataProcessingAccepted: false });
+  }, [slug, userScopeId]);
 
   useEffect(() => {
     const dirty =
@@ -270,9 +344,23 @@ export default function DocumentationApplyPlaceholderPage() {
     if (!phoneCheck.isValid) appErrs.phone = phoneCheck.error || 'Please enter a valid 10-digit mobile number.';
     setApplicantErrors(appErrs);
 
-    const step1NonFileFields = normalizedFields.filter((f) => f.inputType !== 'file');
+    // Allow required text-or-file fields to proceed from Step 1 when text is empty so
+    // customers can satisfy them by uploading a supporting file in Step 2. Still validate
+    // format/length if the customer entered text. Final satisfaction is enforced in Step 2 & checkout.
+    const step1Fields = normalizedFields
+      .filter((f) => f.inputType !== 'file')
+      .map((f) => {
+        if (f.inputType !== 'text-or-file') return f;
+        return {
+          ...f,
+          required: false,
+          isRequired: false,
+          requiredRules: { logic: 'AND', rules: [] }
+        };
+      });
+
     const dynCheck = validateDynamicDetailsAndDocs({
-      fields: step1NonFileFields,
+      fields: step1Fields,
       details,
       documents: uploadedDocsList,
       validateEmailFn: validateEmail,
@@ -280,7 +368,13 @@ export default function DocumentationApplyPlaceholderPage() {
     });
     setFieldErrors(dynCheck.fieldErrors);
 
-    return Object.keys(appErrs).length === 0 && Object.keys(dynCheck.fieldErrors).length === 0;
+    const hasErrors = Object.keys(appErrs).length > 0 || Object.keys(dynCheck.fieldErrors).length > 0;
+    if (hasErrors) {
+      setStep1Error('Please fix the highlighted fields before continuing to Supporting Documents.');
+    } else {
+      setStep1Error('');
+    }
+    return !hasErrors;
   };
 
   const validateStep2 = () => {
@@ -294,7 +388,11 @@ export default function DocumentationApplyPlaceholderPage() {
     });
     if (dynCheck.missingDocs.length > 0 || dynCheck.missingFields.length > 0) {
       const names = [...dynCheck.missingDocs, ...dynCheck.missingFields];
-      setStep2Error(`Please upload the required document(s): ${names.join(', ')}.`);
+      setStep2Error(`Please provide details or upload the required document(s): ${names.join(', ')}.`);
+      return false;
+    }
+    if (Object.keys(dynCheck.fieldErrors || {}).length > 0) {
+      setStep2Error(Object.values(dynCheck.fieldErrors)[0]);
       return false;
     }
     setStep2Error('');
@@ -347,6 +445,7 @@ export default function DocumentationApplyPlaceholderPage() {
   const openPaymentCheckout = async (order) => {
     const orderIdRef = order._id || order.id || order.requestId;
     if (order.paymentStatus === 'NO_PAYMENT_REQUIRED' || order.paymentStatus === 'SUCCESS' || totalPayableAmount === 0) {
+      clearCheckoutSessionId(slug, userScopeId);
       setSubmissionSuccess(order);
       return;
     }
@@ -359,6 +458,7 @@ export default function DocumentationApplyPlaceholderPage() {
     });
 
     if (paymentInit?.noPaymentRequired) {
+      clearCheckoutSessionId(slug, userScopeId);
       setSubmissionSuccess(order);
       return;
     }
@@ -371,6 +471,7 @@ export default function DocumentationApplyPlaceholderPage() {
         resourceType: 'DOCUMENTATION_REQUEST',
         resourceId: orderIdRef
       });
+      clearCheckoutSessionId(slug, userScopeId);
       setSubmissionSuccess(verifyRes?.order ? { ...order, ...verifyRes.order } : order);
       return;
     }
@@ -402,6 +503,7 @@ export default function DocumentationApplyPlaceholderPage() {
               resourceType: 'DOCUMENTATION_REQUEST',
               resourceId: orderIdRef
             });
+            clearCheckoutSessionId(slug, userScopeId);
             setSubmissionSuccess(verifyRes?.order ? { ...order, ...verifyRes.order } : { ...order, paymentStatus: 'SUCCESS' });
             resolve();
           } catch (vErr) {
@@ -471,6 +573,7 @@ export default function DocumentationApplyPlaceholderPage() {
 
       const order = await documentationService.submitRequest(payload);
       setCreatedOrder(order);
+      clearCheckoutSessionId(slug, userScopeId);
       await openPaymentCheckout(order);
     } catch (err) {
       const apiErrors = err?.errors || err?.response?.data?.errors;
@@ -547,7 +650,7 @@ export default function DocumentationApplyPlaceholderPage() {
       if (!token) throw new Error('Verification token was not returned.');
       setVerifiedTokenState({ phone: applicant.phone.trim(), token });
       setOtpModalOpen(false);
-      await refreshUser?.();
+      await refreshProfile?.();
       await finalizeOrderAndPay(token);
     } catch (err) {
       setOtpError(err?.message || 'Invalid or expired verification code.');
@@ -665,7 +768,7 @@ export default function DocumentationApplyPlaceholderPage() {
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
             <button
               type="button"
-              onClick={() => navigate('/account')}
+              onClick={() => navigate('/account?tab=documentation')}
               className="px-6 py-2.5 rounded-full bg-[#2563EB] hover:bg-blue-700 text-white text-sm font-bold cursor-pointer"
             >
               Track in My Account
@@ -759,6 +862,13 @@ export default function DocumentationApplyPlaceholderPage() {
               <div className="p-3.5 rounded-xl bg-blue-50/60 border border-blue-200/80 flex items-start gap-2.5 text-xs text-[#082B61]">
                 <ShieldCheck size={16} className="text-[#2563EB] shrink-0 mt-0.5" />
                 <span>{service.sensitiveDataNotice}</span>
+              </div>
+            )}
+
+            {step1Error && (
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-sm text-red-700" role="alert">
+                <AlertCircle size={17} className="shrink-0 mt-0.5" />
+                <span>{step1Error}</span>
               </div>
             )}
 

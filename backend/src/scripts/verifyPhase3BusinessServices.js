@@ -879,6 +879,48 @@ try {
   check(corrIssue.status === 200 && corrIssue.json?.data?.status === 'ACTION_REQUIRED',
     'Admin can request document corrections -> ACTION_REQUIRED');
 
+  const blockedOpenCorrDelivForm = makeMultipart({
+    filename: 'premature.pdf',
+    mimeType: 'application/pdf',
+    contentBuffer: pdfMagic,
+    fields: { documentName: 'Premature Deliverable PDF' }
+  });
+  const blockedOpenCorrDeliv = await apiReq(`/documentation-services/requests/${iecOrderId}/deliverable`, {
+    method: 'POST',
+    token: adminToken,
+    headers: blockedOpenCorrDelivForm.headers,
+    body: blockedOpenCorrDelivForm.body
+  });
+  check(blockedOpenCorrDeliv.status === 400,
+    'Admin cannot complete documentation order via deliverable upload while correction is OPEN (400)');
+
+  const corrId = corrIssue.json?.data?.correctionRequests?.[0]?.correctionId || '';
+  const corrUploadForm = makeMultipart({
+    filename: 'electricity-bill.pdf',
+    mimeType: 'application/pdf',
+    contentBuffer: pdfMagic,
+    fields: { serviceType: 'DOCUMENTATION', documentCategory: 'SUPPORTING', documentType: 'Address Proof' }
+  });
+  const corrUploaded = await apiReq('/documents/upload', {
+    method: 'POST',
+    token: custToken,
+    headers: corrUploadForm.headers,
+    body: corrUploadForm.body
+  });
+  const corrSubmitted = await apiReq(`/documentation-services/requests/${iecOrderId}/corrections`, {
+    method: 'POST',
+    token: custToken,
+    body: {
+      correctionId: corrId,
+      documentId: corrUploaded.json?.data?.documentId || corrUploaded.json?.data?.id,
+      storageKey: corrUploaded.json?.data?.storageKey,
+      documentType: 'Address Proof',
+      name: 'electricity-bill.pdf'
+    }
+  });
+  check(corrSubmitted.status === 200 && corrSubmitted.json?.data?.status === 'IN_REVIEW',
+    'Customer correction submission returns ACTION_REQUIRED order to IN_REVIEW');
+
   const delivForm = makeMultipart({
     filename: 'iec-certificate.pdf',
     mimeType: 'application/pdf',

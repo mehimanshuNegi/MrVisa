@@ -165,7 +165,16 @@ export default function DynamicFieldRenderer({
       return String(allDetails.departure_date);
     }
     if (field.minDate === 'today') {
-      return new Date().toISOString().split('T')[0];
+      try {
+        return new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Kolkata',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit'
+        }).format(new Date());
+      } catch {
+        return new Date().toISOString().split('T')[0];
+      }
     }
     return undefined;
   }, [field.fieldId, field.minDate, allDetails?.departure_date]);

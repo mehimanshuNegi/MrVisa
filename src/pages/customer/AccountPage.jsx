@@ -70,7 +70,10 @@ export default function AccountPage({ defaultTab = 'overview' }) {
   const [serviceActionErr, setServiceActionErr] = useState('');
   const [payingOrderId, setPayingOrderId] = useState(null);
   const [orderDocsMap, setOrderDocsMap] = useState({});
-  const [uploadingCorrectionId, setUploadingCorrectionId] = useState(null);
+  const [loadingDeliverablesOrderId, setLoadingDeliverablesOrderId] = useState(null);
+  const [downloadingDeliverableKey, setDownloadingDeliverableKey] = useState(null);
+  const [docCorrectionFeedback, setDocCorrectionFeedback] = useState({});
+  const inFlightDocCorrRef = useRef({});
 
   // Modal / details states
   const [selectedApp, setSelectedApp] = useState(null);
@@ -291,6 +294,129 @@ export default function AccountPage({ defaultTab = 'overview' }) {
       }
     }
   }, [isAuthLoading, isAuthenticated, authLogout]);
+
+  const DOC_CORRECTION_ALLOWED_EXTS = ['PDF', 'JPG', 'JPEG', 'PNG', 'WEBP'];
+  const DOC_CORRECTION_MAX_MB = 25;
+
+  const handleLoadOrderDeliverables = async (oId) => {
+    setLoadingDeliverablesOrderId(oId);
+    setServiceActionErr('');
+    try {
+      const docs = await documentationService.getRequestDocuments(oId);
+      const list = Array.isArray(docs) ? docs : [];
+      setOrderDocsMap((prev) => ({ ...prev, [oId]: list }));
+      return list;
+    } catch (err) {
+      setServiceActionErr(err?.message || 'Unable to load deliverables right now.');
+      return [];
+    } finally {
+      setLoadingDeliverablesOrderId(null);
+    }
+  };
+
+  const handleDownloadOrderDeliverable = async (oId, deliverableItem) => {
+    const delivId = String(deliverableItem?.documentId || deliverableItem?.id || deliverableItem?._id || '').trim();
+    const downloadKey = `${oId}:${delivId || deliverableItem?.name || 'file'}`;
+    if (downloadingDeliverableKey === downloadKey) return;
+
+    setDownloadingDeliverableKey(downloadKey);
+    setServiceActionErr('');
+    try {
+      let docs = orderDocsMap[oId];
+      if (!Array.isArray(docs) || docs.length === 0) {
+        docs = await handleLoadOrderDeliverables(oId);
+      }
+      const delivs = (docs || []).filter((d) => d.documentCategory === 'DELIVERABLE');
+      const matched = delivId
+        ? delivs.find((d) => String(d.documentId || d.id || d._id || '') === delivId)
+        : delivs[0];
+      if (!matched) {
+        setServiceActionErr('This deliverable file is no longer available. Please refresh your orders.');
+        return;
+      }
+      if (matched.downloadLocked || matched.locked) {
+        setServiceActionErr(matched.lockReason || 'Download is locked until payment and order completion are verified.');
+        return;
+      }
+      await documentService.downloadDocument(matched, '', { authContext: 'customer' });
+    } catch (err) {
+      setServiceActionErr(err?.message || 'Download blocked or unavailable.');
+    } finally {
+      setDownloadingDeliverableKey(null);
+    }
+  };
+
+  const handleDocCorrectionUpload = async (oId, corr, file) => {
+    const corrId = String(corr?.correctionId || '').trim();
+    const fbKey = `${oId}:${corrId}`;
+    if (!corrId || !file || inFlightDocCorrRef.current[fbKey]) return;
+
+    if (file.size === 0) {
+      setDocCorrectionFeedback((prev) => ({
+        ...prev,
+        [fbKey]: { status: 'error', message: 'The selected file is empty. Please choose a valid document.' }
+      }));
+      return;
+    }
+    if (file.size > DOC_CORRECTION_MAX_MB * 1024 * 1024) {
+      setDocCorrectionFeedback((prev) => ({
+        ...prev,
+        [fbKey]: { status: 'error', message: `File exceeds the ${DOC_CORRECTION_MAX_MB} MB maximum size limit.` }
+      }));
+      return;
+    }
+    const ext = String(file.name || '').split('.').pop()?.toUpperCase() || '';
+    const mimeOk = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'].includes(String(file.type || '').toLowerCase());
+    if (!DOC_CORRECTION_ALLOWED_EXTS.includes(ext) && !mimeOk) {
+      setDocCorrectionFeedback((prev) => ({
+        ...prev,
+        [fbKey]: { status: 'error', message: 'Unsupported format. Please upload PDF, JPG, PNG, or WEBP.' }
+      }));
+      return;
+    }
+
+    inFlightDocCorrRef.current[fbKey] = true;
+    setDocCorrectionFeedback((prev) => ({
+      ...prev,
+      [fbKey]: { status: 'uploading', message: 'Uploading correction document...' }
+    }));
+    setServiceActionErr('');
+
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('documentType', corr.documentType || corr.title || 'Correction Document');
+      if (corr.requirementKey) fd.append('requirementKey', corr.requirementKey);
+      fd.append('correctionRequestId', corrId);
+      fd.append('documentCategory', 'SUPPORTING');
+      fd.append('serviceType', 'DOCUMENTATION');
+
+      const up = await documentService.uploadDocumentDirect(fd);
+      await documentationService.submitCorrection(oId, {
+        correctionId: corrId,
+        ...(corr.requirementKey ? { requirementKey: corr.requirementKey } : {}),
+        documentId: up.documentId || up.id,
+        storageKey: up.storageKey,
+        documentType: corr.documentType || up.documentType,
+        name: up.name || up.originalFilename || corr.title || 'Corrected Document'
+      });
+
+      setDocCorrectionFeedback((prev) => ({
+        ...prev,
+        [fbKey]: { status: 'success', message: 'Submitted for specialist review.' }
+      }));
+      setServiceActionMsg(`Correction submitted for "${corr.title || corr.documentType || 'requested document'}".`);
+      await loadAccountData();
+    } catch (err) {
+      const msg = err?.data?.message || err?.message || 'Failed to upload correction document. Please retry.';
+      setDocCorrectionFeedback((prev) => ({
+        ...prev,
+        [fbKey]: { status: 'error', message: msg }
+      }));
+    } finally {
+      inFlightDocCorrRef.current[fbKey] = false;
+    }
+  };
 
   const handleLogout = async () => {
     activeRequestIdRef.current += 1;
@@ -1441,8 +1567,16 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                     const amount = order.pricingSnapshot?.totalAmount ?? order.totalAmount ?? order.price ?? 0;
                     const needsPay = order.paymentStatus === 'PENDING' && amount > 0;
                     const isReady = ['COMPLETED', 'Ready'].includes(order.status) && (order.paymentStatus === 'SUCCESS' || order.paymentStatus === 'NO_PAYMENT_REQUIRED' || amount === 0);
-                    const loadedDeliverables = orderDocsMap[oId];
-                    const openCorrections = (order.correctionRequests || []).filter((c) => c.status === 'OPEN');
+                    const loadedDeliverables = Array.isArray(orderDocsMap[oId])
+                      ? orderDocsMap[oId].filter((d) => d.documentCategory === 'DELIVERABLE')
+                      : null;
+                    const deliverableEntries = loadedDeliverables
+                      ? loadedDeliverables
+                      : (Array.isArray(order.deliverables) ? order.deliverables : []);
+                    const allCorrections = Array.isArray(order.correctionRequests) ? order.correctionRequests : [];
+                    const openCorrections = allCorrections.filter((c) => c && c.status === 'OPEN');
+                    const pastCorrections = allCorrections.filter((c) => c && c.status !== 'OPEN');
+                    const supersededDocs = (Array.isArray(order.documents) ? order.documents : []).filter((d) => d?.isSuperseded);
 
                     return (
                       <div key={oId} className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs space-y-3">
@@ -1465,60 +1599,168 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                           </div>
                         </div>
 
-                        {(order.adminMessage || order.adminNotes) && (
+                        {order.adminMessage && (
                           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700">
-                            <strong className="text-[#082B61]">Specialist Note:</strong> {order.adminMessage || order.adminNotes}
+                            <strong className="text-[#082B61]">Specialist Note:</strong> {order.adminMessage}
                           </div>
                         )}
 
                         {openCorrections.length > 0 && (
-                          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
-                            <p className="text-xs font-bold text-amber-900">Action Required: Upload requested replacement/supporting document</p>
-                            {openCorrections.map((corr) => (
-                              <div key={corr.correctionId} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                                <span className="text-amber-800">{corr.title}: {corr.reason}</span>
-                                <label className="px-3 py-1.5 rounded-lg bg-[#082B61] text-white font-bold cursor-pointer inline-flex items-center gap-1.5 self-start">
-                                  <span>{uploadingCorrectionId === corr.correctionId ? 'Uploading...' : 'Upload Document'}</span>
-                                  <input
-                                    type="file"
-                                    className="hidden"
-                                    disabled={uploadingCorrectionId === corr.correctionId}
-                                    onChange={async (e) => {
-                                      const f = e.target.files?.[0];
-                                      if (!f) return;
-                                      setUploadingCorrectionId(corr.correctionId);
-                                      setServiceActionErr('');
-                                      try {
-                                        const fd = new FormData();
-                                        fd.append('file', f);
-                                        fd.append('documentType', corr.documentType || corr.title || 'Correction Document');
-                                        fd.append('documentCategory', 'SUPPORTING');
-                                        fd.append('serviceType', 'DOCUMENTATION');
-                                        const up = await documentService.uploadDocumentDirect(fd);
-                                        await documentationService.submitCorrection(oId, {
-                                          correctionId: corr.correctionId,
-                                          documentId: up.documentId || up.id,
-                                          storageKey: up.storageKey,
-                                          documentType: corr.documentType || up.documentType,
-                                          name: up.name
-                                        });
-                                        setServiceActionMsg('Correction document submitted for specialist review.');
-                                        await loadAccountData();
-                                      } catch (err) {
-                                        setServiceActionErr(err?.message || 'Failed to upload correction.');
-                                      } finally {
-                                        setUploadingCorrectionId(null);
-                                      }
-                                    }}
-                                  />
-                                </label>
-                              </div>
-                            ))}
+                          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-3">
+                            <div>
+                              <p className="text-xs font-bold text-amber-900">
+                                Action Required ({openCorrections.length} {openCorrections.length === 1 ? 'item' : 'items'})
+                              </p>
+                              <p className="text-[11px] text-amber-800/90 mt-0.5">
+                                Upload each requested document separately. Accepted formats: PDF, JPG, PNG, WEBP (max {DOC_CORRECTION_MAX_MB} MB).
+                              </p>
+                            </div>
+                            <div className="space-y-2.5">
+                              {openCorrections.map((corr) => {
+                                const fbKey = `${oId}:${corr.correctionId}`;
+                                const fb = docCorrectionFeedback[fbKey];
+                                const isUploading = fb?.status === 'uploading';
+                                return (
+                                  <div key={corr.correctionId} className="p-3 rounded-lg bg-white border border-amber-200/80 space-y-2">
+                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                                      <div className="min-w-0 space-y-0.5">
+                                        <p className="font-bold text-[#082B61]">
+                                          {corr.title || corr.documentType || 'Requested Document'}
+                                        </p>
+                                        <p className="text-slate-600">{corr.reason}</p>
+                                        {corr.requirementKey && (
+                                          <p className="text-[10.5px] text-slate-400">Field: {corr.requirementKey}</p>
+                                        )}
+                                      </div>
+                                      <label
+                                        className={`px-3 py-1.5 rounded-lg text-white font-bold inline-flex items-center gap-1.5 self-start shrink-0 ${
+                                          isUploading ? 'bg-slate-400 cursor-not-allowed' : 'bg-[#082B61] hover:bg-[#123B7A] cursor-pointer'
+                                        }`}
+                                      >
+                                        {isUploading && <Loader2 size={12} className="animate-spin" />}
+                                        <span>{isUploading ? 'Uploading...' : 'Upload Document'}</span>
+                                        <input
+                                          type="file"
+                                          accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp"
+                                          className="hidden"
+                                          disabled={isUploading}
+                                          onChange={async (e) => {
+                                            const f = e.target.files?.[0];
+                                            e.target.value = '';
+                                            if (f) await handleDocCorrectionUpload(oId, corr, f);
+                                          }}
+                                        />
+                                      </label>
+                                    </div>
+                                    {fb?.message && (
+                                      <p
+                                        className={`text-[11px] font-semibold ${
+                                          fb.status === 'error'
+                                            ? 'text-rose-600'
+                                            : fb.status === 'success'
+                                              ? 'text-emerald-700'
+                                              : 'text-[#2563EB]'
+                                        }`}
+                                      >
+                                        {fb.message}
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
                         )}
 
-                        <div className="flex items-center gap-2 flex-wrap pt-1">
-                          {needsPay && (
+                        {(pastCorrections.length > 0 || supersededDocs.length > 0) && (
+                          <details className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-600">
+                            <summary className="cursor-pointer font-semibold text-[#082B61]">
+                              Correction &amp; Upload History ({pastCorrections.length + supersededDocs.length})
+                            </summary>
+                            <div className="mt-2 space-y-1.5 pt-2 border-t border-slate-200/80">
+                              {pastCorrections.map((corr, idx) => (
+                                <div key={corr.correctionId || idx} className="flex flex-wrap items-center justify-between gap-2">
+                                  <span>
+                                    <strong className="text-slate-700">{corr.title || corr.documentType || 'Correction'}:</strong>{' '}
+                                    {corr.reason}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200/80 text-slate-700">
+                                    {corr.status}
+                                  </span>
+                                </div>
+                              ))}
+                              {supersededDocs.map((docItem, idx) => (
+                                <div key={docItem.documentId || idx} className="flex flex-wrap items-center justify-between gap-2 text-slate-500">
+                                  <span>Previous upload: {docItem.originalFilename || docItem.name || docItem.documentType}</span>
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200/80">
+                                    Superseded
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
+
+                        {isReady && (
+                          <div className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200/80 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-emerald-900">
+                                Completed Deliverables ({deliverableEntries.length})
+                              </span>
+                              <button
+                                type="button"
+                                disabled={loadingDeliverablesOrderId === oId}
+                                onClick={() => handleLoadOrderDeliverables(oId)}
+                                className="text-[11px] font-bold text-emerald-800 hover:underline cursor-pointer disabled:opacity-50"
+                              >
+                                {loadingDeliverablesOrderId === oId ? 'Refreshing...' : loadedDeliverables ? 'Refresh List' : 'Verify & Load Files'}
+                              </button>
+                            </div>
+                            {deliverableEntries.length === 0 ? (
+                              <p className="text-[11.5px] text-emerald-800/80">
+                                No unlocked deliverable files available yet. Click Verify &amp; Load Files to check.
+                              </p>
+                            ) : (
+                              <div className="space-y-1.5">
+                                {deliverableEntries.map((deliv, idx) => {
+                                  const dId = String(deliv?.documentId || deliv?.id || deliv?._id || '').trim();
+                                  const dKey = `${oId}:${dId || deliv?.name || idx}`;
+                                  const isLocked = Boolean(deliv?.downloadLocked || deliv?.locked);
+                                  const label = deliv?.name || deliv?.originalFilename || `Deliverable ${idx + 1}`;
+                                  return (
+                                    <div key={dKey} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white border border-emerald-200/70 rounded-lg px-3 py-2">
+                                      <div className="min-w-0">
+                                        <p className="text-xs font-bold text-[#082B61] truncate">{label}</p>
+                                        {deliv?.originalFilename && deliv.originalFilename !== label && (
+                                          <p className="text-[10.5px] text-slate-400 truncate">{deliv.originalFilename}</p>
+                                        )}
+                                        {isLocked && (
+                                          <p className="text-[10.5px] text-amber-700">{deliv.lockReason || 'Locked pending verification'}</p>
+                                        )}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        disabled={isLocked || downloadingDeliverableKey === dKey}
+                                        onClick={() => handleDownloadOrderDeliverable(oId, deliv)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white text-xs font-bold cursor-pointer self-start sm:self-center shrink-0"
+                                      >
+                                        {downloadingDeliverableKey === dKey ? (
+                                          <Loader2 size={12} className="animate-spin" />
+                                        ) : (
+                                          <Download size={12} />
+                                        )}
+                                        <span>{downloadingDeliverableKey === dKey ? 'Preparing...' : 'Download'}</span>
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {needsPay && (
+                          <div className="flex items-center gap-2 flex-wrap pt-1">
                             <button
                               type="button"
                               disabled={payingOrderId === oId}
@@ -1585,32 +1827,8 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                               <CreditCard size={13} />
                               <span>{payingOrderId === oId ? 'Opening Payment...' : `Complete Payment (₹${Number(amount).toLocaleString('en-IN')})`}</span>
                             </button>
-                          )}
-
-                          {isReady && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                try {
-                                  const docs = loadedDeliverables || await documentationService.getRequestDocuments(oId);
-                                  setOrderDocsMap((prev) => ({ ...prev, [oId]: docs }));
-                                  const delivs = (docs || []).filter((d) => d.documentCategory === 'DELIVERABLE' && !d.downloadLocked && !d.locked);
-                                  if (delivs.length === 0) {
-                                    setServiceActionErr('No unlocked deliverable files available yet.');
-                                    return;
-                                  }
-                                  await documentService.downloadDocument(delivs[0], '', { authContext: 'customer' });
-                                } catch (err) {
-                                  setServiceActionErr(err?.message || 'Download blocked or unavailable.');
-                                }
-                              }}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
-                            >
-                              <Download size={13} />
-                              <span>Download Deliverable PDF</span>
-                            </button>
-                          )}
-                        </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}

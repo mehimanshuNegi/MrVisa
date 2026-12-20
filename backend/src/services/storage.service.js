@@ -25,6 +25,7 @@ class StorageService {
   async uploadFile({ buffer, originalFilename, mimeType, folder = 'documents' }) {
     // Cryptographically inspect magic bytes and sanitize mime type
     const { verifiedMime, ext } = validateFilePayload(buffer, originalFilename, mimeType);
+    const resolvedMimeType = verifiedMime || mimeType;
     const uniqueId = crypto.randomBytes(16).toString('hex');
     const storageKey = `${folder}/${Date.now()}-${uniqueId}${ext}`;
 
@@ -36,7 +37,7 @@ class StorageService {
         Bucket: env.STORAGE_BUCKET,
         Key: storageKey,
         Body: buffer,
-        ContentType: mimeType,
+        ContentType: resolvedMimeType,
         Metadata: {
           originalName: encodeURIComponent(originalFilename || '')
         }
@@ -44,7 +45,7 @@ class StorageService {
 
       await s3Client.send(command);
       logger.info(`Uploaded file to cloud storage: ${storageKey}`);
-      return { storageKey, originalFilename, mimeType, fileSize: buffer.length };
+      return { storageKey, originalFilename, mimeType: resolvedMimeType, fileSize: buffer.length };
     }
 
     // In production, system MUST NOT silently store customer documents on ephemeral local disk
@@ -61,7 +62,7 @@ class StorageService {
 
     await fs.promises.writeFile(destinationPath, buffer);
     logger.info(`Uploaded file to local disk storage: ${storageKey}`);
-    return { storageKey, originalFilename, mimeType, fileSize: buffer.length };
+    return { storageKey, originalFilename, mimeType: resolvedMimeType, fileSize: buffer.length };
   }
 
   /**

@@ -938,23 +938,6 @@ export default function CountryDetailPage() {
           <aside ref={pricingCardRef} className="w-full order-1 lg:order-2 lg:col-span-5 xl:col-span-4 space-y-5 lg:sticky lg:top-[148px] lg:max-h-[calc(100vh-164px)] lg:overflow-y-auto lg:pr-0.5">
             
             <div className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/90 shadow-[0_8px_30px_rgba(8,43,97,0.06)]">
-              
-              {/* Estimated Processing Time Pill */}
-              <div className="p-3.5 rounded-2xl bg-[#F5F9FF] border border-[#2563EB]/25 mb-6 flex items-start gap-3">
-                <Clock size={18} className="text-[#2563EB] flex-shrink-0 mt-0.5" />
-                <div>
-                  <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
-                    Estimated Processing Time
-                  </div>
-                  <div className="text-sm font-black text-[#082B61]">
-                    {processingTimeDisplay}
-                  </div>
-                  <div className="text-[11px] font-medium text-slate-500 mt-0.5">
-                    {VISA_PROCESSING_DISCLAIMER}
-                  </div>
-                </div>
-              </div>
-
               {/* Destination & Visa Type Header in Card */}
               <div className="flex items-center justify-between pb-5 border-b border-slate-100 mb-5">
                 <div>

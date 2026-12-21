@@ -11,6 +11,7 @@ import dummyTicketRoutes from './dummyTicket.routes.js';
 import hotelRoutes from './hotel.routes.js';
 import contactRoutes from './contact.routes.js';
 import settingsRoutes from './settings.routes.js';
+import notificationRoutes from './notification.routes.js';
 import { getHealth, getOcrDiagnostics } from '../controllers/health.controller.js';
 import { servePublicMedia } from '../controllers/media.controller.js';
 import { authenticate, authorize } from '../middleware/auth.middleware.js';
@@ -42,5 +43,6 @@ apiV1Router.use('/dummy-tickets', dummyTicketRoutes); // Alias for clean URL acc
 apiV1Router.use('/hotel-services', hotelRoutes);
 apiV1Router.use('/support', contactRoutes);
 apiV1Router.use('/settings', settingsRoutes);
+apiV1Router.use('/admin/notifications', notificationRoutes);
 
 export default apiV1Router;

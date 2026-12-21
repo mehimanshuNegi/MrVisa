@@ -11,11 +11,34 @@ class SmsService {
   }
 
   _detectProvider() {
+    const preferred = String(process.env.SMS_PROVIDER || '').trim().toLowerCase();
+    const isHostedTestMode = String(process.env.HOSTED_TEST_MODE || '').trim().toLowerCase() === 'true';
+
+    // Preserve hosted-testing OTP simulation even if MSG91 credentials are staged on the host
+    if (isHostedTestMode && preferred === 'msg91') {
+      return 'none';
+    }
+
+    const hasMsg91Auth = Boolean(String(process.env.MSG91_AUTH_KEY || '').trim());
+    const hasMsg91Sender = Boolean(String(process.env.MSG91_SENDER_ID || '').trim());
+    const hasMsg91OtpTpl = Boolean(
+      String(process.env.MSG91_OTP_TEMPLATE_ID || '').trim() ||
+      String(process.env.MSG91_AUTH_OTP_TEMPLATE_ID || '').trim() ||
+      String(process.env.MSG91_CHECKOUT_OTP_TEMPLATE_ID || '').trim()
+    );
+    const msg91Ready = hasMsg91Auth && hasMsg91Sender && hasMsg91OtpTpl && !isHostedTestMode;
+
+    if (preferred === 'msg91') {
+      return msg91Ready ? 'msg91' : 'none';
+    }
     if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER) {
       return 'twilio';
     }
     if (process.env.FAST2SMS_API_KEY) {
       return 'fast2sms';
+    }
+    if (msg91Ready) {
+      return 'msg91';
     }
     // Never fall back to simulated OTP delivery in production regardless of flags
     if (process.env.NODE_ENV === 'production') {
@@ -27,15 +50,49 @@ class SmsService {
     return 'none';
   }
 
+  _resolveMsg91OtpTemplateId(purpose = '') {
+    const cleanPurpose = String(purpose || '').trim().toUpperCase();
+    if (cleanPurpose === 'CHECKOUT_OTP') {
+      return String(
+        process.env.MSG91_CHECKOUT_OTP_TEMPLATE_ID ||
+        process.env.MSG91_OTP_TEMPLATE_ID ||
+        ''
+      ).trim();
+    }
+    return String(
+      process.env.MSG91_AUTH_OTP_TEMPLATE_ID ||
+      process.env.MSG91_OTP_TEMPLATE_ID ||
+      ''
+    ).trim();
+  }
+
+  getProviderStatus() {
+    const active = this._detectProvider();
+    return {
+      provider: active,
+      configured: active !== 'none',
+      msg91Configured: Boolean(
+        String(process.env.MSG91_AUTH_KEY || '').trim() &&
+        String(process.env.MSG91_SENDER_ID || '').trim()
+      ),
+      msg91AuthTemplateConfigured: Boolean(
+        String(process.env.MSG91_AUTH_OTP_TEMPLATE_ID || process.env.MSG91_OTP_TEMPLATE_ID || '').trim()
+      ),
+      msg91CheckoutTemplateConfigured: Boolean(
+        String(process.env.MSG91_CHECKOUT_OTP_TEMPLATE_ID || process.env.MSG91_OTP_TEMPLATE_ID || '').trim()
+      )
+    };
+  }
+
   isConfigured() {
     return this._detectProvider() !== 'none';
   }
 
   /**
-   * Dispatches OTP via configured SMS provider.
+   * Dispatches backend-generated OTP via configured SMS provider.
    * If unconfigured, clearly returns error so backend never displays false success.
    */
-  async sendOtpSms({ phone, code }) {
+  async sendOtpSms({ phone, code, purpose = '' }) {
     const provider = this._detectProvider();
     if (provider === 'none') {
       logger.warn(`[SmsService] Attempted to send SMS OTP to ${phone}, but no SMS provider is configured in environment.`);
@@ -110,6 +167,62 @@ class SmsService {
         }
 
         return { delivered: true, provider: 'fast2sms' };
+      }
+
+      if (provider === 'msg91') {
+        if (String(process.env.HOSTED_TEST_MODE || '').trim().toLowerCase() === 'true') {
+          return {
+            delivered: false,
+            unconfigured: true,
+            error: 'Live MSG91 OTP delivery is blocked while HOSTED_TEST_MODE is enabled.'
+          };
+        }
+        const authKey = String(process.env.MSG91_AUTH_KEY || '').trim();
+        const senderId = String(process.env.MSG91_SENDER_ID || '').trim();
+        const templateId = this._resolveMsg91OtpTemplateId(purpose);
+        if (!authKey || !senderId || !templateId) {
+          return {
+            delivered: false,
+            unconfigured: true,
+            error: 'MSG91 OTP configuration incomplete (requires MSG91_AUTH_KEY, MSG91_SENDER_ID, and approved OTP DLT template ID).'
+          };
+        }
+
+        // Normalize mobile for MSG91 Flow API (country code + digits, e.g. 919876543210)
+        const digitsOnly = String(phone || '').replace(/\D/g, '');
+        const normalizedMobile = digitsOnly.length === 10 ? `91${digitsOnly}` : digitsOnly;
+        if (!/^\d{11,15}$/.test(normalizedMobile)) {
+          return { delivered: false, error: 'MSG91 OTP delivery requires a valid mobile number with country code.' };
+        }
+
+        // Uses MSG91 Flow API (NOT /api/v5/otp) so our backend remains the sole OTP generator & verifier.
+        const otpVarName = String(process.env.MSG91_OTP_VAR_NAME || 'OTP').trim() || 'OTP';
+        const res = await fetch('https://control.msg91.com/api/v5/flow/', {
+          method: 'POST',
+          headers: {
+            authkey: authKey,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            template_id: templateId,
+            sender: senderId,
+            short_url: '0',
+            recipients: [
+              {
+                mobiles: normalizedMobile,
+                [otpVarName]: String(code || '')
+              }
+            ]
+          }),
+          signal: AbortSignal.timeout(8000)
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || String(data?.type || '').toLowerCase() === 'error') {
+          throw new Error(data?.message || `MSG91 Flow HTTP error ${res.status}`);
+        }
+
+        return { delivered: true, provider: 'msg91' };
       }
 
       return { delivered: false, error: 'Unknown SMS provider configuration.' };

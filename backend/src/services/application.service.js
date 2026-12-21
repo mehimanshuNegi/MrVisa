@@ -9,6 +9,8 @@ import { Feedback } from '../models/Feedback.js';
 import { User } from '../models/User.js';
 import { ApiError } from '../utils/apiError.js';
 import { siteSettingsService } from './siteSettings.service.js';
+import { notificationService } from './notification.service.js';
+import { NOTIFICATION_EVENTS } from '../constants/notifications.js';
 import {
   APPLICATION_STATUS,
   REQUIRED_ACTION,
@@ -1035,6 +1037,24 @@ class ApplicationService {
       guestToken: req?.cookies?.nimufly_draft_token || ''
     });
 
+    notificationService.dispatchEventSafely({
+      event: NOTIFICATION_EVENTS.APPLICATION_RECEIVED,
+      serviceType: 'VISA',
+      resourceType: 'APPLICATION',
+      resourceId: String(application._id),
+      applicationRef: application.referenceNumber,
+      recipientEmail: application.applicantEmail || customerUser.email || '',
+      recipientPhone: application.applicantPhone || customerUser.phone || '',
+      variables: {
+        customerName: application.applicantName || customerUser.name || 'Traveller',
+        applicationId: application.referenceNumber,
+        destination: visa?.countryName || application.countryId || 'Destination',
+        serviceName: visa?.visaType ? `${visa.countryName || ''} ${visa.visaType}`.trim() : 'Visa Application',
+        applicationStatus: initialStatus
+      },
+      contextKey: 'created'
+    });
+
     return this.getApplicationById(application._id, customerUser);
   }
 
@@ -1474,6 +1494,37 @@ class ApplicationService {
       req
     });
 
+    if (statusChanged) {
+      const statusEventMap = {
+        [APPLICATION_STATUS.DOCUMENTS_UNDER_REVIEW]: NOTIFICATION_EVENTS.DOCUMENTS_UNDER_REVIEW,
+        [APPLICATION_STATUS.ADDITIONAL_INFORMATION_REQUIRED]: NOTIFICATION_EVENTS.ADDITIONAL_INFO_REQUIRED,
+        [APPLICATION_STATUS.PROCESSING]: NOTIFICATION_EVENTS.APPLICATION_PROCESSING_STARTED,
+        [APPLICATION_STATUS.APPROVED]: NOTIFICATION_EVENTS.VISA_APPROVED,
+        [APPLICATION_STATUS.REJECTED]: NOTIFICATION_EVENTS.VISA_REJECTED,
+        [APPLICATION_STATUS.COMPLETED]: NOTIFICATION_EVENTS.APPLICATION_COMPLETED
+      };
+      const mappedEvent = statusEventMap[application.status];
+      if (mappedEvent) {
+        notificationService.dispatchEventSafely({
+          event: mappedEvent,
+          serviceType: 'VISA',
+          resourceType: 'APPLICATION',
+          resourceId: String(application._id),
+          applicationRef: application.referenceNumber,
+          recipientEmail: application.applicantEmail || '',
+          recipientPhone: application.applicantPhone || '',
+          variables: {
+            customerName: application.applicantName || 'Traveller',
+            applicationId: application.referenceNumber,
+            destination: application.country?.displayName || application.country?.name || application.countryId || 'Destination',
+            serviceName: 'Visa Application',
+            applicationStatus: application.status
+          },
+          contextKey: `${application.status}:${Array.isArray(application.timeline) ? application.timeline.length : 0}`
+        });
+      }
+    }
+
     return this.getApplicationById(application._id, currentUser);
   }
 
@@ -1697,6 +1748,24 @@ class ApplicationService {
       req
     });
 
+    notificationService.dispatchEventSafely({
+      event: NOTIFICATION_EVENTS.ADDITIONAL_INFO_REQUIRED,
+      serviceType: 'VISA',
+      resourceType: 'APPLICATION',
+      resourceId: String(application._id),
+      applicationRef: application.referenceNumber,
+      recipientEmail: application.applicantEmail || '',
+      recipientPhone: application.applicantPhone || '',
+      variables: {
+        customerName: application.applicantName || 'Traveller',
+        applicationId: application.referenceNumber,
+        destination: application.country?.displayName || application.country?.name || 'Destination',
+        serviceName: 'Visa Application',
+        applicationStatus: application.status
+      },
+      contextKey: `corr:${createdItems.map((c) => c.requestId || c.id || '').filter(Boolean).sort().join('_') || `count_${(application.correctionRequests || []).length}`}`
+    });
+
     return this.getApplicationById(application._id, resolvedAdmin);
   }
 
@@ -1891,6 +1960,24 @@ class ApplicationService {
       previousValues: previous,
       newValues: { status: application.status, visaDetails: application.visaDetails, servicePaymentStatus: application.servicePaymentStatus },
       req
+    });
+
+    notificationService.dispatchEventSafely({
+      event: NOTIFICATION_EVENTS.VISA_ISSUED,
+      serviceType: 'VISA',
+      resourceType: 'APPLICATION',
+      resourceId: String(application._id),
+      applicationRef: application.referenceNumber,
+      recipientEmail: application.applicantEmail || '',
+      recipientPhone: application.applicantPhone || '',
+      variables: {
+        customerName: application.applicantName || 'Traveller',
+        applicationId: application.referenceNumber,
+        destination: application.country?.displayName || application.country?.name || 'Destination',
+        serviceName: 'Visa Application',
+        applicationStatus: application.status
+      },
+      contextKey: 'issued'
     });
 
     return this.getApplicationById(application._id, resolvedAdmin);

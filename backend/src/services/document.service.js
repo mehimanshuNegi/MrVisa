@@ -31,6 +31,8 @@ import { ROLES } from '../constants/roles.js';
 import { logger } from '../utils/logger.js';
 import { env } from '../config/environment.js';
 import { validateBufferMagicBytes } from '../middleware/upload.middleware.js';
+import { notificationService } from './notification.service.js';
+import { NOTIFICATION_EVENTS } from '../constants/notifications.js';
 
 export const STAGED_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -1986,6 +1988,65 @@ class DocumentService {
       newValues: document.toJSON(),
       req
     });
+
+    if (status === DOCUMENT_STATUS.NEEDS_REUPLOAD) {
+      Promise.resolve().then(async () => {
+        let resourceType = '';
+        let resourceId = '';
+        let serviceType = 'VISA';
+        let applicationRef = '';
+        let recipientEmail = '';
+        let recipientPhone = '';
+        let customerName = 'Traveller';
+
+        if (document.application) {
+          const app = await Application.findById(document.application).select('referenceNumber applicantName applicantEmail applicantPhone').lean();
+          if (app) {
+            resourceType = 'APPLICATION';
+            resourceId = String(app._id);
+            applicationRef = app.referenceNumber;
+            customerName = app.applicantName || customerName;
+            recipientEmail = app.applicantEmail || '';
+            recipientPhone = app.applicantPhone || '';
+          }
+        } else if (document.documentationRequest) {
+          const dReq = await DocumentationRequest.findById(document.documentationRequest).select('requestId serviceTitle applicant').lean();
+          if (dReq) {
+            resourceType = 'DOCUMENTATION_REQUEST';
+            resourceId = String(dReq._id);
+            serviceType = 'DOCUMENTATION';
+            applicationRef = dReq.requestId;
+            customerName = dReq.applicant?.name || customerName;
+            recipientEmail = dReq.applicant?.email || '';
+            recipientPhone = dReq.applicant?.phone || '';
+          }
+        } else if (document.dummyTicketRequest) {
+          const dt = await DummyTicketRequest.findById(document.dummyTicketRequest).select('requestId contact').lean();
+          if (dt) {
+            resourceType = 'DUMMY_TICKET_REQUEST';
+            resourceId = String(dt._id);
+            serviceType = 'DUMMY_TICKET';
+            applicationRef = dt.requestId;
+            recipientEmail = dt.contact?.email || '';
+            recipientPhone = dt.contact?.phone || '';
+          }
+        }
+
+        if (resourceId) {
+          await notificationService.dispatchEvent({
+            event: NOTIFICATION_EVENTS.DOCUMENT_REUPLOAD_REQUIRED,
+            serviceType,
+            resourceType,
+            resourceId,
+            applicationRef,
+            recipientEmail,
+            recipientPhone,
+            variables: { customerName, applicationId: applicationRef, serviceName: serviceType === 'DOCUMENTATION' ? 'Documentation Service' : serviceType === 'DUMMY_TICKET' ? 'Flight Reservation' : 'Visa Application', applicationStatus: 'NEEDS_REUPLOAD' },
+            contextKey: `reupload:${document._id}`
+          });
+        }
+      }).catch(() => {});
+    }
 
     return document;
   }

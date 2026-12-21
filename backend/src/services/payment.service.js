@@ -27,6 +27,8 @@ import { auditService } from './audit.service.js';
 import { evaluateVisaIssuanceAccess } from '../utils/sanitize.js';
 import { logger } from '../utils/logger.js';
 import { getAuthoritativeStageAmount, verifyPaymentSatisfactionWithRecord } from '../constants/paymentPolicy.js';
+import { notificationService } from './notification.service.js';
+import { NOTIFICATION_EVENTS } from '../constants/notifications.js';
 
 const ORDER_LOCK_STALE_MS = 30 * 1000;
 const UNCERTAIN_ORDER_RETRY_COOLDOWN_MS = 20 * 1000;
@@ -1237,6 +1239,31 @@ class PaymentService {
         },
         req
       });
+
+      const serviceType = cfg.resourceType === PAYMENT_RESOURCE_TYPE.DOCUMENTATION_REQUEST
+        ? 'DOCUMENTATION'
+        : cfg.resourceType === PAYMENT_RESOURCE_TYPE.DUMMY_TICKET_REQUEST
+          ? 'DUMMY_TICKET'
+          : 'HOTEL';
+      if (serviceType !== 'HOTEL') {
+        notificationService.dispatchEventSafely({
+          event: NOTIFICATION_EVENTS.PAYMENT_SUCCESSFUL,
+          serviceType,
+          resourceType: cfg.resourceType,
+          resourceId: String(currentRecord._id),
+          applicationRef: currentRecord.referenceNumber || currentRecord.requestId || String(currentRecord._id),
+          recipientEmail: currentRecord.applicant?.email || currentRecord.contact?.email || '',
+          recipientPhone: currentRecord.applicant?.phone || currentRecord.contact?.phone || '',
+          variables: {
+            customerName: currentRecord.applicant?.name || currentRecord.travellers?.[0]?.firstName || 'Traveller',
+            applicationId: currentRecord.referenceNumber || currentRecord.requestId || '',
+            serviceName: currentRecord.serviceTitle || cfg.label,
+            destination: currentRecord.serviceTitle || cfg.label,
+            applicationStatus: currentRecord.status
+          },
+          contextKey: `pay:${String(effectivePayment._id)}`
+        });
+      }
     }
 
     return {
@@ -1591,6 +1618,26 @@ class PaymentService {
         },
         req
       });
+
+      if (isFirstTimePaymentSuccess) {
+        notificationService.dispatchEventSafely({
+          event: NOTIFICATION_EVENTS.PAYMENT_SUCCESSFUL,
+          serviceType: 'VISA',
+          resourceType: 'APPLICATION',
+          resourceId: String(currentApp._id),
+          applicationRef: currentApp.referenceNumber,
+          recipientEmail: currentApp.applicantEmail || '',
+          recipientPhone: currentApp.applicantPhone || '',
+          variables: {
+            customerName: currentApp.applicantName || 'Traveller',
+            applicationId: currentApp.referenceNumber,
+            serviceName: 'Visa Application',
+            destination: currentApp.countryId || 'Destination',
+            applicationStatus: currentApp.status
+          },
+          contextKey: `pay:${payment.paymentStage}:${String(effectivePayment._id)}`
+        });
+      }
     }
 
     return {

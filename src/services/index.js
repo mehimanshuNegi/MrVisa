@@ -18,5 +18,6 @@ export { documentService, detectDocumentFormat, getSensibleFilename } from './do
 export { adminService } from './adminService';
 export { paymentService, loadRazorpayScript } from './paymentService';
 export { settingsService } from './settingsService';
+export { notificationService } from './notificationService';
 export { api } from './api';
 

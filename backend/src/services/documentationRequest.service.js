@@ -14,6 +14,8 @@ import { verificationService } from './verification.service.js';
 import { documentService, resolveUploadSessionToken } from './document.service.js';
 import { siteSettingsService } from './siteSettings.service.js';
 import { applicationDraftService, DRAFT_COOKIE_NAME } from './applicationDraft.service.js';
+import { notificationService } from './notification.service.js';
+import { NOTIFICATION_EVENTS } from '../constants/notifications.js';
 import {
   AUDIT_ACTIONS,
   AUDIT_ENTITIES,
@@ -484,6 +486,24 @@ class DocumentationRequestService {
       // non-blocking
     }
 
+    notificationService.dispatchEventSafely({
+      event: NOTIFICATION_EVENTS.APPLICATION_RECEIVED,
+      serviceType: 'DOCUMENTATION',
+      resourceType: 'DOCUMENTATION_REQUEST',
+      resourceId: String(createdRequest._id),
+      applicationRef: createdRequest.requestId,
+      recipientEmail: createdRequest.applicant?.email || '',
+      recipientPhone: createdRequest.applicant?.phone || '',
+      variables: {
+        customerName: createdRequest.applicant?.name || 'Customer',
+        applicationId: createdRequest.requestId,
+        serviceName: service.title || 'Documentation Service',
+        destination: service.title || 'Documentation Service',
+        applicationStatus: createdRequest.status
+      },
+      contextKey: 'created'
+    });
+
     return createdRequest;
   }
 
@@ -699,6 +719,36 @@ class DocumentationRequestService {
       req
     });
 
+    if (status && status !== previousStatus) {
+      const docEventMap = {
+        [DOCUMENTATION_STATUS.IN_REVIEW]: NOTIFICATION_EVENTS.DOCUMENTS_UNDER_REVIEW,
+        [DOCUMENTATION_STATUS.ACTION_REQUIRED]: NOTIFICATION_EVENTS.ADDITIONAL_INFO_REQUIRED,
+        [DOCUMENTATION_STATUS.ADDITIONAL_INFORMATION_REQUIRED]: NOTIFICATION_EVENTS.ADDITIONAL_INFO_REQUIRED,
+        [DOCUMENTATION_STATUS.PROCESSING]: NOTIFICATION_EVENTS.APPLICATION_PROCESSING_STARTED,
+        [DOCUMENTATION_STATUS.COMPLETED]: NOTIFICATION_EVENTS.APPLICATION_COMPLETED
+      };
+      const mappedEvent = docEventMap[updated.status];
+      if (mappedEvent) {
+        notificationService.dispatchEventSafely({
+          event: mappedEvent,
+          serviceType: 'DOCUMENTATION',
+          resourceType: 'DOCUMENTATION_REQUEST',
+          resourceId: String(updated._id),
+          applicationRef: updated.requestId,
+          recipientEmail: updated.applicant?.email || '',
+          recipientPhone: updated.applicant?.phone || '',
+          variables: {
+            customerName: updated.applicant?.name || 'Customer',
+            applicationId: updated.requestId,
+            serviceName: updated.serviceTitle || 'Documentation Service',
+            destination: updated.serviceTitle || 'Documentation Service',
+            applicationStatus: updated.status
+          },
+          contextKey: `${updated.status}:${Array.isArray(updated.timeline) ? updated.timeline.length : 0}`
+        });
+      }
+    }
+
     return this._getAdminRequestPayload(updated._id);
   }
 
@@ -793,6 +843,24 @@ class DocumentationRequestService {
       entityId: updated._id,
       newValues: { correctionId, reason, requirementKey: correctionEntry.requirementKey },
       req
+    });
+
+    notificationService.dispatchEventSafely({
+      event: NOTIFICATION_EVENTS.ADDITIONAL_INFO_REQUIRED,
+      serviceType: 'DOCUMENTATION',
+      resourceType: 'DOCUMENTATION_REQUEST',
+      resourceId: String(updated._id),
+      applicationRef: updated.requestId,
+      recipientEmail: updated.applicant?.email || '',
+      recipientPhone: updated.applicant?.phone || '',
+      variables: {
+        customerName: updated.applicant?.name || 'Customer',
+        applicationId: updated.requestId,
+        serviceName: updated.serviceTitle || 'Documentation Service',
+        destination: updated.serviceTitle || 'Documentation Service',
+        applicationStatus: updated.status
+      },
+      contextKey: `corr:${correctionId}`
     });
 
     return this._getAdminRequestPayload(updated._id);
@@ -1118,6 +1186,25 @@ class DocumentationRequestService {
     }
 
     const adminRequest = await this._getAdminRequestPayload(updated._id);
+    if (willComplete || updated.status === DOCUMENTATION_STATUS.COMPLETED) {
+      notificationService.dispatchEventSafely({
+        event: NOTIFICATION_EVENTS.SERVICE_DELIVERABLE_AVAILABLE,
+        serviceType: 'DOCUMENTATION',
+        resourceType: 'DOCUMENTATION_REQUEST',
+        resourceId: String(updated._id),
+        applicationRef: updated.requestId,
+        recipientEmail: updated.applicant?.email || '',
+        recipientPhone: updated.applicant?.phone || '',
+        variables: {
+          customerName: updated.applicant?.name || 'Customer',
+          applicationId: updated.requestId,
+          serviceName: updated.serviceTitle || 'Documentation Service',
+          destination: updated.serviceTitle || 'Documentation Service',
+          applicationStatus: updated.status
+        },
+        contextKey: `deliv:${String(doc?._id || doc?.documentId || 'ready')}`
+      });
+    }
     return { request: adminRequest, deliverable: doc };
   }
 }

@@ -14,6 +14,8 @@ import { verificationService } from './verification.service.js';
 import { documentService, resolveUploadSessionToken } from './document.service.js';
 import { siteSettingsService } from './siteSettings.service.js';
 import { applicationDraftService, DRAFT_COOKIE_NAME } from './applicationDraft.service.js';
+import { notificationService } from './notification.service.js';
+import { NOTIFICATION_EVENTS } from '../constants/notifications.js';
 import {
   AUDIT_ACTIONS,
   AUDIT_ENTITIES,
@@ -409,6 +411,24 @@ class DummyTicketRequestService {
       // non-blocking
     }
 
+    notificationService.dispatchEventSafely({
+      event: NOTIFICATION_EVENTS.APPLICATION_RECEIVED,
+      serviceType: 'DUMMY_TICKET',
+      resourceType: 'DUMMY_TICKET_REQUEST',
+      resourceId: String(request._id),
+      applicationRef: request.requestId,
+      recipientEmail: request.contact?.email || '',
+      recipientPhone: request.contact?.phone || '',
+      variables: {
+        customerName: request.travellers?.[0]?.firstName || 'Traveller',
+        applicationId: request.requestId,
+        serviceName: request.serviceTitle || 'Flight Reservation',
+        destination: request.flight?.to || 'Destination',
+        applicationStatus: request.status
+      },
+      contextKey: 'created'
+    });
+
     return request;
   }
 
@@ -588,6 +608,38 @@ class DummyTicketRequestService {
       req
     });
 
+    if (status && status !== prevStatus) {
+      const dtEventMap = {
+        [DUMMY_TICKET_STATUS.IN_PROGRESS]: NOTIFICATION_EVENTS.APPLICATION_PROCESSING_STARTED,
+        [DUMMY_TICKET_STATUS.UNDER_REVIEW]: NOTIFICATION_EVENTS.DOCUMENTS_UNDER_REVIEW,
+        [DUMMY_TICKET_STATUS.ACTION_REQUIRED]: NOTIFICATION_EVENTS.ADDITIONAL_INFO_REQUIRED,
+        [DUMMY_TICKET_STATUS.ADDITIONAL_INFORMATION_REQUIRED]: NOTIFICATION_EVENTS.ADDITIONAL_INFO_REQUIRED,
+        [DUMMY_TICKET_STATUS.PROCESSING]: NOTIFICATION_EVENTS.APPLICATION_PROCESSING_STARTED,
+        [DUMMY_TICKET_STATUS.COMPLETED]: NOTIFICATION_EVENTS.APPLICATION_COMPLETED,
+        COMPLETED: NOTIFICATION_EVENTS.APPLICATION_COMPLETED
+      };
+      const mappedEvent = dtEventMap[request.status];
+      if (mappedEvent) {
+        notificationService.dispatchEventSafely({
+          event: mappedEvent,
+          serviceType: 'DUMMY_TICKET',
+          resourceType: 'DUMMY_TICKET_REQUEST',
+          resourceId: String(request._id),
+          applicationRef: request.requestId,
+          recipientEmail: request.contact?.email || '',
+          recipientPhone: request.contact?.phone || '',
+          variables: {
+            customerName: request.travellers?.[0]?.firstName || 'Traveller',
+            applicationId: request.requestId,
+            serviceName: request.serviceTitle || 'Flight Reservation',
+            destination: request.flight?.to || 'Destination',
+            applicationStatus: request.status
+          },
+          contextKey: `${request.status}:${Array.isArray(request.timeline) ? request.timeline.length : 0}`
+        });
+      }
+    }
+
     return request;
   }
 
@@ -637,6 +689,24 @@ class DummyTicketRequestService {
       entityId: request._id,
       newValues: { correctionId, reason },
       req
+    });
+
+    notificationService.dispatchEventSafely({
+      event: NOTIFICATION_EVENTS.ADDITIONAL_INFO_REQUIRED,
+      serviceType: 'DUMMY_TICKET',
+      resourceType: 'DUMMY_TICKET_REQUEST',
+      resourceId: String(request._id),
+      applicationRef: request.requestId,
+      recipientEmail: request.contact?.email || '',
+      recipientPhone: request.contact?.phone || '',
+      variables: {
+        customerName: request.travellers?.[0]?.firstName || 'Traveller',
+        applicationId: request.requestId,
+        serviceName: request.serviceTitle || 'Flight Reservation',
+        destination: request.flight?.to || 'Destination',
+        applicationStatus: request.status
+      },
+      contextKey: `corr:${correctionId}`
     });
 
     return request;
@@ -748,6 +818,25 @@ class DummyTicketRequestService {
     }
 
     await request.save();
+    if (markCompleted) {
+      notificationService.dispatchEventSafely({
+        event: NOTIFICATION_EVENTS.SERVICE_DELIVERABLE_AVAILABLE,
+        serviceType: 'DUMMY_TICKET',
+        resourceType: 'DUMMY_TICKET_REQUEST',
+        resourceId: String(request._id),
+        applicationRef: request.requestId,
+        recipientEmail: request.contact?.email || '',
+        recipientPhone: request.contact?.phone || '',
+        variables: {
+          customerName: request.travellers?.[0]?.firstName || 'Traveller',
+          applicationId: request.requestId,
+          serviceName: request.serviceTitle || 'Flight Reservation',
+          destination: request.flight?.to || 'Destination',
+          applicationStatus: request.status
+        },
+        contextKey: `deliv:${String(doc?._id || doc?.documentId || 'ready')}`
+      });
+    }
     return { request, deliverable: doc };
   }
 

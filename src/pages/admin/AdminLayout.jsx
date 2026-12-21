@@ -15,7 +15,8 @@ import {
   AlertCircle,
   Menu,
   X,
-  ShieldCheck
+  ShieldCheck,
+  Bell
 } from 'lucide-react';
 import {
   adminTokenStore,
@@ -38,6 +39,7 @@ export default function AdminLayout() {
   const isDummyTicketsActive = location.pathname.includes('/admin/dummy-tickets');
   const isHotelActive = location.pathname.includes('/admin/hotel');
   const isSupportActive = location.pathname.includes('/admin/support');
+  const isNotificationsActive = location.pathname.includes('/admin/notifications');
   const isSettingsActive = location.pathname.includes('/admin/settings');
 
   // Admin authentication and RBAC state (Strictly in-memory access token + HttpOnly cookie refresh)
@@ -169,6 +171,7 @@ export default function AdminLayout() {
     { name: 'Dummy Tickets', path: '/admin/dummy-tickets', active: isDummyTicketsActive, icon: Plane },
     { name: 'Hotels', path: '/admin/hotel', active: isHotelActive, icon: MapPin },
     { name: 'Support', path: '/admin/support', active: isSupportActive, icon: AlertCircle },
+    { name: 'Notifications', path: '/admin/notifications', active: isNotificationsActive, icon: Bell },
     { name: 'Legal & Business', path: '/admin/settings', active: isSettingsActive, icon: ShieldCheck }
   ];
 

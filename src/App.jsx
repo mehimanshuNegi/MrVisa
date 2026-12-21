@@ -83,6 +83,7 @@ const AdminDocumentationPage = lazyWithRetry(() => import('./pages/admin/AdminDo
 const AdminDummyTicketsPage = lazyWithRetry(() => import('./pages/admin/AdminDummyTicketsPage'));
 const AdminHotelPage = lazyWithRetry(() => import('./pages/admin/AdminHotelPage'));
 const AdminSupportPage = lazyWithRetry(() => import('./pages/admin/AdminSupportPage'));
+const AdminNotificationsPage = lazyWithRetry(() => import('./pages/admin/AdminNotificationsPage'));
 const AdminSettingsPage = lazyWithRetry(() => import('./pages/admin/AdminSettingsPage'));
 
 function RoutePageFallback() {
@@ -179,6 +180,7 @@ function AppContent() {
                 <Route path="dummy-tickets" element={<AdminDummyTicketsPage />} />
                 <Route path="hotel" element={<AdminHotelPage />} />
                 <Route path="support" element={<AdminSupportPage />} />
+                <Route path="notifications" element={<AdminNotificationsPage />} />
                 <Route path="settings" element={<AdminSettingsPage />} />
               </Route>
 

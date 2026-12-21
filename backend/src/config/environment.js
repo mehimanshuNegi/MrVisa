@@ -129,7 +129,12 @@ export const env = {
     : !isProd,
   OCR_MODE: process.env.OCR_MODE || 'subprocess', // 'subprocess' | 'disabled'
   OCR_MEMORY_BUDGET_MB: parseInt(process.env.OCR_MEMORY_BUDGET_MB || '512', 10),
-  OCR_CHILD_RESERVE_MB: parseInt(process.env.OCR_CHILD_RESERVE_MB || '260', 10)
+  OCR_CHILD_RESERVE_MB: parseInt(process.env.OCR_CHILD_RESERVE_MB || '260', 10),
+
+  // Centralized Notification System (keeps SIMULATION mode by default; live requires explicit env auth + !HOSTED_TEST_MODE)
+  NOTIFICATION_DELIVERY_MODE: String(process.env.NOTIFICATION_DELIVERY_MODE || 'SIMULATION').trim().toUpperCase(),
+  NOTIFICATION_ALLOW_LIVE_DELIVERY: String(process.env.NOTIFICATION_ALLOW_LIVE_DELIVERY || '').trim().toLowerCase() === 'true',
+  MSG91_ROUTE: String(process.env.MSG91_ROUTE || '').trim()
 };
 
 export const isProduction = env.NODE_ENV === 'production';

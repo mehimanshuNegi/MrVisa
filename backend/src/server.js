@@ -2,6 +2,7 @@ import { createApp } from './app.js';
 import { connectDatabase, disconnectDatabase } from './config/database.js';
 import { env } from './config/environment.js';
 import { logger } from './utils/logger.js';
+import { notificationService } from './services/notification.service.js';
 
 let server = null;
 
@@ -9,6 +10,9 @@ async function startServer() {
   try {
     // 1. Connect to MongoDB
     await connectDatabase();
+
+    // 1.1 Start lightweight MongoDB-backed notification retry worker (zero Redis / extra servers)
+    notificationService.startRetryWorker();
 
     // 2. Initialize Express application
     const app = createApp();
@@ -31,6 +35,7 @@ async function startServer() {
 // Graceful Shutdown Handler
 async function gracefulShutdown(signal) {
   logger.info(`Received ${signal}. Shutting down gracefully...`);
+  notificationService.stopRetryWorker();
   if (server) {
     server.close(async () => {
       logger.info('HTTP server closed.');

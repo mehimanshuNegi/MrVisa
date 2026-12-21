@@ -292,7 +292,7 @@ class VerificationService {
       isSimulatedDelivery = true;
       isHostedSimulated = true;
     } else {
-      const dispatch = await smsService.sendOtpSms({ phone: target, code });
+      const dispatch = await smsService.sendOtpSms({ phone: target, code, purpose });
       if (!dispatch.delivered) {
         try {
           await VerificationCode.findByIdAndUpdate(storedRecord?._id, {

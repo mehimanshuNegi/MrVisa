@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import {
   UserPlus,
@@ -53,7 +53,7 @@ export default function RegisterPage() {
     }
   }, [isAuthenticated, isLoading, navigate, from]);
 
-  const handleGoogleSuccess = async (credential) => {
+  const handleGoogleSuccess = useCallback(async (credential) => {
     setError('');
     setGoogleSubmitting(true);
 
@@ -75,12 +75,28 @@ export default function RegisterPage() {
     } finally {
       setGoogleSubmitting(false);
     }
-  };
+  }, [loginWithGoogle, navigate, from]);
 
-  const handleGoogleError = (err) => {
+  const handleGoogleError = useCallback((err) => {
     console.warn('Google Sign-Up interaction error:', err);
     setError(err?.message || 'Google sign-up was interrupted. Please try again.');
-  };
+  }, []);
+
+  const handleEmailVerified = useCallback(({ verificationToken }) => {
+    setIsEmailVerified(true);
+    setEmailVerificationToken(verificationToken);
+    setEmailValid(true);
+    setFieldErrors((prev) => {
+      const next = { ...prev };
+      delete next.email;
+      return next;
+    });
+  }, []);
+
+  const handleEmailInvalidate = useCallback(() => {
+    setIsEmailVerified(false);
+    setEmailVerificationToken('');
+  }, []);
 
   const handleChange = (field, value) => {
     setFormData((prev) => ({ ...prev, [field]: value }));
@@ -270,20 +286,8 @@ export default function RegisterPage() {
                   type="EMAIL"
                   purpose="REGISTER_OTP"
                   isVerified={isEmailVerified}
-                  onVerified={({ verificationToken }) => {
-                    setIsEmailVerified(true);
-                    setEmailVerificationToken(verificationToken);
-                    setEmailValid(true);
-                    setFieldErrors((prev) => {
-                      const next = { ...prev };
-                      delete next.email;
-                      return next;
-                    });
-                  }}
-                  onInvalidate={() => {
-                    setIsEmailVerified(false);
-                    setEmailVerificationToken('');
-                  }}
+                  onVerified={handleEmailVerified}
+                  onInvalidate={handleEmailInvalidate}
                 />
               )}
             </div>

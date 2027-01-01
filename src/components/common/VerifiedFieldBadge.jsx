@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
-import { Check, CheckCircle2, ShieldCheck, Loader2, RefreshCw, X, AlertCircle } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Check, CheckCircle2, ShieldCheck, Loader2, X, AlertCircle } from 'lucide-react';
 import { authService } from '../../services';
 
-export default function VerifiedFieldBadge({
+function VerifiedFieldBadge({
   target = '',
   type = 'EMAIL',
   purpose = 'PROFILE_VERIFY',
@@ -19,6 +19,7 @@ export default function VerifiedFieldBadge({
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [cooldown, setCooldown] = useState(0);
+  const inFlightRef = useRef(false);
 
   // Format validation
   const isValidFormat = React.useMemo(() => {
@@ -51,10 +52,13 @@ export default function VerifiedFieldBadge({
   }, [cooldown]);
 
   const handleSendOtp = async () => {
-    if (!isValidFormat || disabled) return;
+    if (!isValidFormat || disabled || inFlightRef.current) return;
+    inFlightRef.current = true;
     setIsSending(true);
     setErrorMsg('');
     setSuccessMsg('');
+    // Show immediate modal feedback instead of leaving the user waiting on the inline badge
+    setShowModal(true);
 
     try {
       const res = await authService.sendVerificationOtp({
@@ -64,7 +68,6 @@ export default function VerifiedFieldBadge({
       });
       setSuccessMsg(res.message || 'Verification code sent!');
       setCooldown(res.cooldownSeconds || 60);
-      setShowModal(true);
     } catch (err) {
       const msg =
         err?.response?.data?.message ||
@@ -72,19 +75,22 @@ export default function VerifiedFieldBadge({
         err?.message ||
         'Failed to send verification code. Please try again.';
       setErrorMsg(msg);
-      setShowModal(true);
     } finally {
+      inFlightRef.current = false;
       setIsSending(false);
     }
   };
 
   const handleVerifyOtp = async (e) => {
     if (e) e.preventDefault();
-    if (!otp.trim() || otp.trim().length < 4) {
+    if (inFlightRef.current) return;
+    const cleanOtp = otp.replace(/\D/g, '').trim();
+    if (cleanOtp.length !== 6) {
       setErrorMsg('Please enter the 6-digit verification code.');
       return;
     }
 
+    inFlightRef.current = true;
     setIsVerifying(true);
     setErrorMsg('');
 
@@ -93,7 +99,7 @@ export default function VerifiedFieldBadge({
         target: target.trim(),
         type,
         purpose,
-        code: otp.trim()
+        code: cleanOtp
       });
 
       if (res.isVerified) {
@@ -114,6 +120,7 @@ export default function VerifiedFieldBadge({
         'Verification failed. Please check the code.';
       setErrorMsg(msg);
     } finally {
+      inFlightRef.current = false;
       setIsVerifying(false);
     }
   };
@@ -139,7 +146,7 @@ export default function VerifiedFieldBadge({
         type="button"
         disabled={disabled || isSending}
         onClick={handleSendOtp}
-        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-50 hover:bg-blue-100 text-[#2563EB] border border-blue-200/80 text-[11px] font-bold transition-all cursor-pointer shadow-2xs hover:scale-102 ${className}`}
+        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-50 hover:bg-blue-100 text-[#2563EB] border border-blue-200/80 text-[11px] font-bold transition-colors cursor-pointer ${className}`}
         title={`Verify ${type === 'EMAIL' ? 'Email' : 'Phone'}`}
       >
         {isSending ? (
@@ -181,7 +188,14 @@ export default function VerifiedFieldBadge({
               Enter the 6-digit code sent to <strong className="text-[#082B61]">{target}</strong>.
             </p>
 
-            {successMsg && !errorMsg && (
+            {isSending && !errorMsg && (
+              <div className="mt-3 p-2.5 rounded-xl bg-blue-50 text-blue-700 text-xs font-semibold border border-blue-100 flex items-center gap-2">
+                <Loader2 size={14} className="animate-spin flex-shrink-0" />
+                <span>Sending 6-digit verification code...</span>
+              </div>
+            )}
+
+            {!isSending && successMsg && !errorMsg && (
               <div className="mt-3 p-2.5 rounded-xl bg-blue-50 text-blue-700 text-xs font-semibold border border-blue-100 flex items-center gap-2">
                 <CheckCircle2 size={14} className="flex-shrink-0" />
                 <span>{successMsg}</span>
@@ -202,12 +216,15 @@ export default function VerifiedFieldBadge({
                 </label>
                 <input
                   type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
                   maxLength={6}
+                  disabled={isVerifying}
                   value={otp}
-                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
                   placeholder="123456"
                   autoFocus
-                  className="w-full h-12 text-center text-xl font-black tracking-widest bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-[#2563EB] focus:ring-2 focus:ring-blue-100 outline-none text-[#082B61] transition"
+                  className="w-full h-12 text-center text-xl font-black tracking-widest bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-[#2563EB] focus:ring-2 focus:ring-blue-100 outline-none text-[#082B61] transition-colors disabled:opacity-60"
                 />
               </div>
 
@@ -236,7 +253,7 @@ export default function VerifiedFieldBadge({
                 </button>
                 <button
                   type="submit"
-                  disabled={isVerifying || otp.length < 4}
+                  disabled={isVerifying || isSending || otp.length !== 6}
                   className="flex-1 py-2.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
                 >
                   {isVerifying ? (
@@ -256,3 +273,5 @@ export default function VerifiedFieldBadge({
     </>
   );
 }
+
+export default React.memo(VerifiedFieldBadge);

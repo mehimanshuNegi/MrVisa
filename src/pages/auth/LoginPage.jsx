@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import {
   LogIn,
@@ -18,6 +18,46 @@ import { useAuth } from '../../context/AuthContext';
 import GoogleSignInButton from '../../components/auth/GoogleSignInButton';
 import { validateEmail } from '../../utils/emailValidator';
 
+/**
+ * Isolated 1-second OTP resend countdown so interval ticks never re-render LoginPage or GoogleSignInButton.
+ */
+const OtpResendControl = React.memo(function OtpResendControl({ initialSeconds = 60, resetKey = 0, disabled = false, onResend }) {
+  const [remaining, setRemaining] = useState(initialSeconds);
+
+  useEffect(() => {
+    setRemaining(initialSeconds);
+  }, [initialSeconds, resetKey]);
+
+  useEffect(() => {
+    if (remaining <= 0) return undefined;
+    const timer = setInterval(() => {
+      setRemaining((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [remaining > 0]);
+
+  return (
+    <button
+      type="button"
+      disabled={remaining > 0 || disabled}
+      onClick={onResend}
+      className={`text-[11px] font-bold ${
+        remaining > 0
+          ? 'text-slate-400 cursor-not-allowed'
+          : 'text-[#2563EB] hover:underline cursor-pointer'
+      }`}
+    >
+      {remaining > 0 ? (
+        <span className="inline-flex items-center gap-1 tabular-nums">
+          <Clock size={11} /> Resend in {remaining}s
+        </span>
+      ) : (
+        'Resend Code'
+      )}
+    </button>
+  );
+});
+
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -31,12 +71,14 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [otpCode, setOtpCode] = useState('');
   const [otpSent, setOtpSent] = useState(false);
-  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [otpCooldownDuration, setOtpCooldownDuration] = useState(60);
+  const [otpCooldownResetKey, setOtpCooldownResetKey] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [successNotice, setSuccessNotice] = useState('');
   const [accountLinkingState, setAccountLinkingState] = useState(null);
+  const otpInFlightRef = useRef(false);
 
   // Redirect already authenticated users away from login screen
   useEffect(() => {
@@ -57,16 +99,9 @@ export default function LoginPage() {
     }
   }, [location.search]);
 
-  useEffect(() => {
-    if (otpCooldown <= 0) return undefined;
-    const timer = setInterval(() => {
-      setOtpCooldown((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [otpCooldown]);
-
   const handleRequestEmailOtp = async (e) => {
     if (e) e.preventDefault();
+    if (otpInFlightRef.current) return;
     setError('');
     setSuccessNotice('');
 
@@ -76,21 +111,25 @@ export default function LoginPage() {
       return;
     }
 
+    otpInFlightRef.current = true;
     setSubmitting(true);
     try {
       const res = await requestLoginOtp(email.trim());
       setOtpSent(true);
-      setOtpCooldown(res.cooldownSeconds || 60);
+      setOtpCooldownDuration(res.cooldownSeconds || 60);
+      setOtpCooldownResetKey((k) => k + 1);
       setSuccessNotice(res.message || 'A 6-digit sign-in code has been sent to your email address.');
     } catch (err) {
       setError(err.message || 'Unable to send verification code right now. Please try again.');
     } finally {
+      otpInFlightRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleVerifyEmailOtp = async (e) => {
     e.preventDefault();
+    if (otpInFlightRef.current) return;
     setError('');
     setSuccessNotice('');
 
@@ -100,6 +139,7 @@ export default function LoginPage() {
       return;
     }
 
+    otpInFlightRef.current = true;
     setSubmitting(true);
     try {
       await verifyLoginOtp({ email: email.trim(), code: cleanCode });
@@ -107,12 +147,13 @@ export default function LoginPage() {
     } catch (err) {
       setError(err.message || 'Invalid or expired verification code. Please try again.');
     } finally {
+      otpInFlightRef.current = false;
       setSubmitting(false);
     }
   };
 
-  // Handle Google Sign-In response
-  const handleGoogleSuccess = async (credential) => {
+  // Stable Google Sign-In handlers so GoogleSignInButton never re-initializes on input or state changes
+  const handleGoogleSuccess = useCallback(async (credential) => {
     setError('');
     setSuccessNotice('');
     setGoogleSubmitting(true);
@@ -138,12 +179,12 @@ export default function LoginPage() {
     } finally {
       setGoogleSubmitting(false);
     }
-  };
+  }, [loginWithGoogle, navigate, from]);
 
-  const handleGoogleError = (err) => {
+  const handleGoogleError = useCallback((err) => {
     console.warn('Google Sign-In interaction error:', err);
     setError(err?.message || 'Google sign-in was interrupted. Please try again.');
-  };
+  }, []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -315,36 +356,27 @@ export default function LoginPage() {
                   <label className="text-xs font-bold text-[#082B61]">
                     6-Digit Verification Code
                   </label>
-                  <button
-                    type="button"
-                    disabled={otpCooldown > 0 || submitting}
-                    onClick={handleRequestEmailOtp}
-                    className={`text-[11px] font-bold ${
-                      otpCooldown > 0
-                        ? 'text-slate-400 cursor-not-allowed'
-                        : 'text-[#2563EB] hover:underline cursor-pointer'
-                    }`}
-                  >
-                    {otpCooldown > 0 ? (
-                      <span className="inline-flex items-center gap-1">
-                        <Clock size={11} /> Resend in {otpCooldown}s
-                      </span>
-                    ) : (
-                      'Resend Code'
-                    )}
-                  </button>
+                  <OtpResendControl
+                    initialSeconds={otpCooldownDuration}
+                    resetKey={otpCooldownResetKey}
+                    disabled={submitting}
+                    onResend={handleRequestEmailOtp}
+                  />
                 </div>
                 <input
                   type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
                   maxLength={6}
                   autoFocus
+                  disabled={submitting}
                   value={otpCode}
                   onChange={(e) => {
                     setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
                     if (error) setError('');
                   }}
                   placeholder="• • • • • •"
-                  className="w-full text-center tracking-[0.45em] text-base font-mono font-black py-2.5 px-3 rounded-xl border border-slate-200 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 outline-none text-[#082B61]"
+                  className="w-full text-center tracking-[0.45em] text-base font-mono font-black py-2.5 px-3 rounded-xl border border-slate-200 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 outline-none text-[#082B61] disabled:bg-slate-50 disabled:text-slate-400"
                 />
               </div>
             )}

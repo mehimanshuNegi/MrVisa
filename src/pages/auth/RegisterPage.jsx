@@ -4,7 +4,6 @@ import {
   UserPlus,
   ArrowRight,
   AlertCircle,
-  Loader2,
   ShieldCheck,
   Mail,
   Lock,
@@ -16,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import GoogleSignInButton from '../../components/auth/GoogleSignInButton';
+import { AuthButtonSpinner, SlowRequestNotice, useSlowRequestNotice } from '../../components/auth/AuthLoadingIndicator';
 import VerifiedFieldBadge from '../../components/common/VerifiedFieldBadge';
 import { validateName } from '../../utils/nameValidator';
 import { validateEmail } from '../../utils/emailValidator';
@@ -43,6 +43,7 @@ export default function RegisterPage() {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
+  const isSlowRequest = useSlowRequestNotice(submitting, 3000);
   const [error, setError] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
 
@@ -439,13 +440,18 @@ export default function RegisterPage() {
           <div className="pt-2">
             <button
               type="submit"
-              disabled={submitting}
-              className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs sm:text-sm font-extrabold shadow-sm hover:shadow transition-all disabled:opacity-50 cursor-pointer"
+              aria-busy={submitting}
+              disabled={submitting || googleSubmitting}
+              className={`w-full min-h-[46px] flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#2563EB] text-white text-xs sm:text-sm font-extrabold shadow-sm transition-colors ${
+                submitting
+                  ? 'cursor-wait'
+                  : 'hover:bg-[#1d4ed8] hover:shadow disabled:opacity-50 cursor-pointer'
+              }`}
             >
               {submitting ? (
                 <>
-                  <Loader2 size={16} className="animate-spin" />
-                  <span>Creating Account...</span>
+                  <AuthButtonSpinner className="w-4 h-4" />
+                  <span>Creating your account...</span>
                 </>
               ) : (
                 <>
@@ -454,6 +460,7 @@ export default function RegisterPage() {
                 </>
               )}
             </button>
+            <SlowRequestNotice show={isSlowRequest} />
           </div>
         </form>
 

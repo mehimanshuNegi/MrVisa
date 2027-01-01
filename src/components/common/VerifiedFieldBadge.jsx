@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Check, CheckCircle2, ShieldCheck, Loader2, X, AlertCircle } from 'lucide-react';
+import { Check, CheckCircle2, ShieldCheck, X, AlertCircle } from 'lucide-react';
 import { authService } from '../../services';
+import { AuthButtonSpinner, SlowRequestNotice, useSlowRequestNotice } from '../auth/AuthLoadingIndicator';
 
 function VerifiedFieldBadge({
   target = '',
@@ -20,6 +21,7 @@ function VerifiedFieldBadge({
   const [successMsg, setSuccessMsg] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const inFlightRef = useRef(false);
+  const isSlowRequest = useSlowRequestNotice(isSending || isVerifying, 3000);
 
   // Format validation
   const isValidFormat = React.useMemo(() => {
@@ -144,15 +146,20 @@ function VerifiedFieldBadge({
     <>
       <button
         type="button"
+        aria-busy={isSending}
         disabled={disabled || isSending}
         onClick={handleSendOtp}
-        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-50 hover:bg-blue-100 text-[#2563EB] border border-blue-200/80 text-[11px] font-bold transition-colors cursor-pointer ${className}`}
+        className={`inline-flex items-center justify-center gap-1 min-w-[78px] px-2.5 py-0.5 rounded-full border text-[11px] font-bold transition-colors ${
+          isSending
+            ? 'bg-[#2563EB] text-white border-[#2563EB] cursor-wait'
+            : 'bg-blue-50 hover:bg-blue-100 text-[#2563EB] border-blue-200/80 cursor-pointer disabled:opacity-50'
+        } ${className}`}
         title={`Verify ${type === 'EMAIL' ? 'Email' : 'Phone'}`}
       >
         {isSending ? (
           <>
-            <Loader2 size={11} className="animate-spin" />
-            <span>Sending...</span>
+            <AuthButtonSpinner className="w-3 h-3" />
+            <span>Sending code...</span>
           </>
         ) : (
           <>
@@ -189,9 +196,9 @@ function VerifiedFieldBadge({
             </p>
 
             {isSending && !errorMsg && (
-              <div className="mt-3 p-2.5 rounded-xl bg-blue-50 text-blue-700 text-xs font-semibold border border-blue-100 flex items-center gap-2">
-                <Loader2 size={14} className="animate-spin flex-shrink-0" />
-                <span>Sending 6-digit verification code...</span>
+              <div className="mt-3 p-2.5 rounded-xl bg-blue-50 text-[#2563EB] text-xs font-semibold border border-blue-100 flex items-center gap-2">
+                <AuthButtonSpinner className="w-3.5 h-3.5" tone="brand" />
+                <span>Sending code...</span>
               </div>
             )}
 
@@ -246,26 +253,33 @@ function VerifiedFieldBadge({
               <div className="flex items-center gap-2 pt-1">
                 <button
                   type="button"
+                  disabled={isVerifying}
                   onClick={() => setShowModal(false)}
-                  className="flex-1 py-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 transition cursor-pointer"
+                  className="flex-1 min-h-[38px] py-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
+                  aria-busy={isVerifying}
                   disabled={isVerifying || isSending || otp.length !== 6}
-                  className="flex-1 py-2.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                  className={`flex-1 min-h-[38px] py-2.5 rounded-xl bg-[#2563EB] text-white text-xs font-bold transition-colors flex items-center justify-center gap-1.5 shadow-sm ${
+                    isVerifying
+                      ? 'cursor-wait'
+                      : 'hover:bg-[#1D4ED8] disabled:opacity-50 cursor-pointer'
+                  }`}
                 >
                   {isVerifying ? (
                     <>
-                      <Loader2 size={13} className="animate-spin" />
-                      <span>Verifying...</span>
+                      <AuthButtonSpinner className="w-3.5 h-3.5" />
+                      <span>Verifying email...</span>
                     </>
                   ) : (
                     <span>Confirm & Verify</span>
                   )}
                 </button>
               </div>
+              <SlowRequestNotice show={isSlowRequest} />
             </form>
           </div>
         </div>

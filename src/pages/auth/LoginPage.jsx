@@ -4,7 +4,6 @@ import {
   LogIn,
   ArrowRight,
   AlertCircle,
-  Loader2,
   ShieldCheck,
   Mail,
   Lock,
@@ -16,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import GoogleSignInButton from '../../components/auth/GoogleSignInButton';
+import { AuthButtonSpinner, SlowRequestNotice, useSlowRequestNotice } from '../../components/auth/AuthLoadingIndicator';
 import { validateEmail } from '../../utils/emailValidator';
 
 /**
@@ -79,6 +79,7 @@ export default function LoginPage() {
   const [successNotice, setSuccessNotice] = useState('');
   const [accountLinkingState, setAccountLinkingState] = useState(null);
   const otpInFlightRef = useRef(false);
+  const isSlowRequest = useSlowRequestNotice(submitting, 3000);
 
   // Redirect already authenticated users away from login screen
   useEffect(() => {
@@ -384,13 +385,18 @@ export default function LoginPage() {
             <div className="pt-2">
               <button
                 type="submit"
+                aria-busy={submitting}
                 disabled={submitting || googleSubmitting || (otpSent && otpCode.length !== 6)}
-                className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs sm:text-sm font-extrabold shadow-sm hover:shadow transition-all disabled:opacity-50 cursor-pointer"
+                className={`w-full min-h-[46px] flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#2563EB] text-white text-xs sm:text-sm font-extrabold shadow-sm transition-colors ${
+                  submitting
+                    ? 'cursor-wait'
+                    : 'hover:bg-[#1d4ed8] hover:shadow disabled:opacity-50 cursor-pointer'
+                }`}
               >
                 {submitting ? (
                   <>
-                    <Loader2 size={16} className="animate-spin" />
-                    <span>{otpSent ? 'Verifying Code...' : 'Sending Code...'}</span>
+                    <AuthButtonSpinner className="w-4 h-4" />
+                    <span>{otpSent ? 'Verifying email...' : 'Sending code...'}</span>
                   </>
                 ) : (
                   <>
@@ -399,6 +405,7 @@ export default function LoginPage() {
                   </>
                 )}
               </button>
+              <SlowRequestNotice show={isSlowRequest} />
             </div>
           </form>
         ) : (
@@ -464,13 +471,18 @@ export default function LoginPage() {
           <div className="pt-2">
             <button
               type="submit"
+              aria-busy={submitting}
               disabled={submitting || googleSubmitting}
-              className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#2563EB] hover:bg-[#1d4ed8] text-white text-xs sm:text-sm font-extrabold shadow-sm hover:shadow transition-all disabled:opacity-50 cursor-pointer"
+              className={`w-full min-h-[46px] flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#2563EB] text-white text-xs sm:text-sm font-extrabold shadow-sm transition-colors ${
+                submitting
+                  ? 'cursor-wait'
+                  : 'hover:bg-[#1d4ed8] hover:shadow disabled:opacity-50 cursor-pointer'
+              }`}
             >
               {submitting ? (
                 <>
-                  <Loader2 size={16} className="animate-spin" />
-                  <span>Signing In...</span>
+                  <AuthButtonSpinner className="w-4 h-4" />
+                  <span>Signing you in...</span>
                 </>
               ) : (
                 <>
@@ -479,6 +491,7 @@ export default function LoginPage() {
                 </>
               )}
             </button>
+            <SlowRequestNotice show={isSlowRequest} />
           </div>
         </form>
         )}

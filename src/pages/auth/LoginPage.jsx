@@ -12,13 +12,11 @@ import {
   EyeOff,
   CheckCircle2,
   Link2,
-  Smartphone,
   Clock
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import GoogleSignInButton from '../../components/auth/GoogleSignInButton';
 import { validateEmail } from '../../utils/emailValidator';
-import { validatePhone } from '../../utils/phoneValidator';
 
 export default function LoginPage() {
   const navigate = useNavigate();
@@ -31,7 +29,6 @@ export default function LoginPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [phone, setPhone] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpSent, setOtpSent] = useState(false);
   const [otpCooldown, setOtpCooldown] = useState(0);
@@ -68,47 +65,47 @@ export default function LoginPage() {
     return () => clearInterval(timer);
   }, [otpCooldown]);
 
-  const handleRequestMobileOtp = async (e) => {
+  const handleRequestEmailOtp = async (e) => {
     if (e) e.preventDefault();
     setError('');
     setSuccessNotice('');
 
-    const phoneCheck = validatePhone(phone);
-    if (!phoneCheck.isValid) {
-      setError(phoneCheck.error || 'Enter a valid 10-digit mobile number.');
+    const emailCheck = validateEmail(email);
+    if (!emailCheck.isValid) {
+      setError(emailCheck.error || 'Enter a valid email address.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const res = await requestLoginOtp(phone.trim());
+      const res = await requestLoginOtp(email.trim());
       setOtpSent(true);
       setOtpCooldown(res.cooldownSeconds || 60);
-      setSuccessNotice(res.message || 'Verification OTP sent to your mobile number.');
+      setSuccessNotice(res.message || 'A 6-digit sign-in code has been sent to your email address.');
     } catch (err) {
-      setError(err.message || 'Unable to send OTP right now. Please try again.');
+      setError(err.message || 'Unable to send verification code right now. Please try again.');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleVerifyMobileOtp = async (e) => {
+  const handleVerifyEmailOtp = async (e) => {
     e.preventDefault();
     setError('');
     setSuccessNotice('');
 
     const cleanCode = otpCode.replace(/\D/g, '');
     if (cleanCode.length !== 6) {
-      setError('Please enter the 6-digit OTP code.');
+      setError('Please enter the 6-digit verification code sent to your email.');
       return;
     }
 
     setSubmitting(true);
     try {
-      await verifyLoginOtp({ phone: phone.trim(), code: cleanCode });
+      await verifyLoginOtp({ email: email.trim(), code: cleanCode });
       navigate(from, { replace: true });
     } catch (err) {
-      setError(err.message || 'Invalid or expired OTP code. Please try again.');
+      setError(err.message || 'Invalid or expired verification code. Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -245,7 +242,7 @@ export default function LoginPage() {
           dividerText="or sign in with"
         />
 
-        {/* Method Tabs: Email vs Mobile OTP */}
+        {/* Method Tabs: Password vs Email OTP */}
         <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl">
           <button
             type="button"
@@ -275,40 +272,40 @@ export default function LoginPage() {
                 : 'text-slate-500 hover:text-[#082B61]'
             }`}
           >
-            <Smartphone size={13} />
-            <span>Continue with OTP</span>
+            <Mail size={13} />
+            <span>Email OTP</span>
           </button>
         </div>
 
         {/* Form */}
         {authMode === 'otp' ? (
-          <form onSubmit={otpSent ? handleVerifyMobileOtp : handleRequestMobileOtp} className="space-y-4">
+          <form onSubmit={otpSent ? handleVerifyEmailOtp : handleRequestEmailOtp} className="space-y-4">
             <div>
               <label className="block text-xs font-bold text-[#082B61] mb-1.5">
-                Mobile Number
+                Email Address
               </label>
               <div className="relative">
                 <input
-                  type="tel"
+                  type="email"
                   required
-                  maxLength={14}
+                  autoComplete="email"
                   disabled={otpSent && submitting}
-                  value={phone}
+                  value={email}
                   onChange={(e) => {
-                    setPhone(e.target.value);
+                    setEmail(e.target.value);
                     if (otpSent) {
                       setOtpSent(false);
                       setOtpCode('');
                     }
                     if (error) setError('');
                   }}
-                  placeholder="9876543210 or +91 9876543210"
+                  placeholder="name@example.com"
                   className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 hover:border-slate-300 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 outline-none text-xs sm:text-sm font-medium transition-all"
                 />
-                <Smartphone size={16} className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Mail size={16} className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               </div>
               <p className="text-[11px] text-slate-400 font-medium mt-1">
-                Sign in seamlessly with the verified mobile number used during checkout.
+                We will send a one-time 6-digit verification code to your email address.
               </p>
             </div>
 
@@ -316,12 +313,12 @@ export default function LoginPage() {
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-bold text-[#082B61]">
-                    6-Digit OTP
+                    6-Digit Verification Code
                   </label>
                   <button
                     type="button"
                     disabled={otpCooldown > 0 || submitting}
-                    onClick={handleRequestMobileOtp}
+                    onClick={handleRequestEmailOtp}
                     className={`text-[11px] font-bold ${
                       otpCooldown > 0
                         ? 'text-slate-400 cursor-not-allowed'
@@ -333,7 +330,7 @@ export default function LoginPage() {
                         <Clock size={11} /> Resend in {otpCooldown}s
                       </span>
                     ) : (
-                      'Resend OTP'
+                      'Resend Code'
                     )}
                   </button>
                 </div>
@@ -361,11 +358,11 @@ export default function LoginPage() {
                 {submitting ? (
                   <>
                     <Loader2 size={16} className="animate-spin" />
-                    <span>{otpSent ? 'Verifying OTP...' : 'Sending OTP...'}</span>
+                    <span>{otpSent ? 'Verifying Code...' : 'Sending Code...'}</span>
                   </>
                 ) : (
                   <>
-                    <span>{otpSent ? 'Verify & Sign In' : 'Continue with OTP'}</span>
+                    <span>{otpSent ? 'Verify & Sign In' : 'Send Email Code'}</span>
                     <ArrowRight size={15} />
                   </>
                 )}

@@ -91,17 +91,4 @@ export const uploadLimiter = rateLimit({
   }
 });
 
-// Dedicated limiter for private hosted testing unlock endpoint
-export const hostedTestUnlockLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 mins
-  max: 10, // 10 attempts per 15 mins per IP
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: {
-    success: false,
-    message: 'Too many testing access attempts. Please wait 15 minutes before trying again.',
-    errors: []
-  }
-});
-
-export default { standardLimiter, authLimiter, refreshLimiter, claimLimiter, paymentLimiter, otpLimiter, uploadLimiter, hostedTestUnlockLimiter };
+export default { standardLimiter, authLimiter, refreshLimiter, claimLimiter, paymentLimiter, otpLimiter, uploadLimiter };

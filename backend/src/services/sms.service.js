@@ -10,14 +10,18 @@ class SmsService {
     }
   }
 
-  _detectProvider() {
-    const preferred = String(process.env.SMS_PROVIDER || '').trim().toLowerCase();
-    const isHostedTestMode = String(process.env.HOSTED_TEST_MODE || '').trim().toLowerCase() === 'true';
+  _isSmsEnabled() {
+    return String(process.env.SMS_ENABLED || '').trim().toLowerCase() === 'true';
+  }
 
-    // Preserve hosted-testing OTP simulation even if MSG91 credentials are staged on the host
-    if (isHostedTestMode && preferred === 'msg91') {
+  _detectProvider() {
+    // SMS infrastructure is intentionally disabled in production until the client enables SMS/DLT.
+    // Adapters (MSG91, Fast2SMS, Twilio) remain intact for future activation via SMS_ENABLED=true.
+    if (!this._isSmsEnabled()) {
       return 'none';
     }
+
+    const preferred = String(process.env.SMS_PROVIDER || '').trim().toLowerCase();
 
     const hasMsg91Auth = Boolean(String(process.env.MSG91_AUTH_KEY || '').trim());
     const hasMsg91Sender = Boolean(String(process.env.MSG91_SENDER_ID || '').trim());
@@ -26,7 +30,7 @@ class SmsService {
       String(process.env.MSG91_AUTH_OTP_TEMPLATE_ID || '').trim() ||
       String(process.env.MSG91_CHECKOUT_OTP_TEMPLATE_ID || '').trim()
     );
-    const msg91Ready = hasMsg91Auth && hasMsg91Sender && hasMsg91OtpTpl && !isHostedTestMode;
+    const msg91Ready = hasMsg91Auth && hasMsg91Sender && hasMsg91OtpTpl;
 
     if (preferred === 'msg91') {
       return msg91Ready ? 'msg91' : 'none';
@@ -39,13 +43,6 @@ class SmsService {
     }
     if (msg91Ready) {
       return 'msg91';
-    }
-    // Never fall back to simulated OTP delivery in production regardless of flags
-    if (process.env.NODE_ENV === 'production') {
-      return 'none';
-    }
-    if (process.env.NODE_ENV !== 'production' || process.env.ALLOW_SMS_SIMULATION === 'true') {
-      return 'simulation';
     }
     return 'none';
   }
@@ -67,8 +64,11 @@ class SmsService {
   }
 
   getProviderStatus() {
+    const enabled = this._isSmsEnabled();
     const active = this._detectProvider();
     return {
+      enabled,
+      futureScope: true,
       provider: active,
       configured: active !== 'none',
       msg91Configured: Boolean(
@@ -90,29 +90,26 @@ class SmsService {
 
   /**
    * Dispatches backend-generated OTP via configured SMS provider.
-   * If unconfigured, clearly returns error so backend never displays false success.
+   * Disabled by default; SMS adapters remain intact for future scope.
    */
   async sendOtpSms({ phone, code, purpose = '' }) {
+    if (!this._isSmsEnabled()) {
+      return {
+        delivered: false,
+        disabled: true,
+        unconfigured: true,
+        error: 'SMS verification is disabled. Please verify using your email address.'
+      };
+    }
+
     const provider = this._detectProvider();
     if (provider === 'none') {
-      logger.warn(`[SmsService] Attempted to send SMS OTP to ${phone}, but no SMS provider is configured in environment.`);
+      logger.warn('[SmsService] Attempted to send SMS OTP, but no live SMS provider is configured.');
       return {
         delivered: false,
         unconfigured: true,
         error: 'SMS service configuration is required in deployment environment to dispatch live SMS.'
       };
-    }
-
-    if (provider === 'simulation') {
-      if (process.env.NODE_ENV === 'production') {
-        return {
-          delivered: false,
-          unconfigured: true,
-          error: 'Simulated SMS delivery is disabled in production.'
-        };
-      }
-      logger.info(`[SmsService:SIMULATED] SMS OTP dispatched to ${phone}`);
-      return { delivered: true, provider: 'simulation', simulated: true };
     }
 
     try {
@@ -170,13 +167,6 @@ class SmsService {
       }
 
       if (provider === 'msg91') {
-        if (String(process.env.HOSTED_TEST_MODE || '').trim().toLowerCase() === 'true') {
-          return {
-            delivered: false,
-            unconfigured: true,
-            error: 'Live MSG91 OTP delivery is blocked while HOSTED_TEST_MODE is enabled.'
-          };
-        }
         const authKey = String(process.env.MSG91_AUTH_KEY || '').trim();
         const senderId = String(process.env.MSG91_SENDER_ID || '').trim();
         const templateId = this._resolveMsg91OtpTemplateId(purpose);

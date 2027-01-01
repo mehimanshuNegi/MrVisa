@@ -4,7 +4,6 @@ import { User } from '../models/User.js';
 import { authService } from './auth.service.js';
 import { emailService } from './email.service.js';
 import { smsService } from './sms.service.js';
-import { hostedTestingService } from './hostedTesting.service.js';
 import { ApiError } from '../utils/apiError.js';
 import { env } from '../config/environment.js';
 import { logger } from '../utils/logger.js';
@@ -16,6 +15,27 @@ export const FINALIZING_LOCK_STALE_MS = 60 * 1000;
 export const OTP_TARGET_WINDOW_MS = 15 * 60 * 1000;
 export const OTP_TARGET_MAX_PER_WINDOW = 8;
 export const OTP_RESEND_COOLDOWN_SECONDS = 60;
+
+export const ALLOWED_OTP_PURPOSES = Object.freeze([
+  'GENERAL',
+  'REGISTER_OTP',
+  'LOGIN_OTP',
+  'CHECKOUT_OTP',
+  'EMAIL_CHANGE_OTP',
+  'EMAIL_CHANGE_CURRENT_OTP',
+  'PROFILE_VERIFY',
+  'CLAIM_OTP'
+]);
+
+const STRICT_PURPOSE_SET = new Set([
+  'REGISTER_OTP',
+  'LOGIN_OTP',
+  'CHECKOUT_OTP',
+  'EMAIL_CHANGE_OTP',
+  'EMAIL_CHANGE_CURRENT_OTP',
+  'PROFILE_VERIFY',
+  'CLAIM_OTP'
+]);
 
 class VerificationService {
   _normalizeTarget(target, type) {
@@ -39,11 +59,10 @@ class VerificationService {
       }
     }
     const baseSecret = String(env.JWT_ACCESS_SECRET || env.JWT_REFRESH_SECRET || process.pid);
-    // Domain-separated key derivation for OTP protection (never hardcoded literal)
     return crypto.createHmac('sha256', baseSecret).update('nimufly-otp-subkey-v1').digest('hex');
   }
 
-  _hashOtp(code, target, { type = 'PHONE', purpose = 'GENERAL', checkoutSessionId = '', salt = '' } = {}) {
+  _hashOtp(code, target, { type = 'EMAIL', purpose = 'GENERAL', checkoutSessionId = '', salt = '' } = {}) {
     const recordSalt = salt || crypto.randomBytes(16).toString('hex');
     const key = this._getOtpHmacKey();
     const scopedId = purpose === 'CHECKOUT_OTP' ? String(checkoutSessionId || '').trim() : '';
@@ -68,45 +87,20 @@ class VerificationService {
     return crypto.timingSafeEqual(a, b);
   }
 
-  _isLocalDevelopmentIp(rawIp = '') {
-    const clean = String(rawIp || '').trim().toLowerCase();
-    if (!clean) return true;
-    return ['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost'].includes(clean);
-  }
-
   /**
-   * Resolves a configured local-only simulation OTP code for challenge generation.
-   * Never bypasses OTP creation, hashing, expiry, cooldown, attempts, or binding.
+   * Generates and dispatches a 6-digit verification OTP via Resend (email-first).
+   * SMS OTP is disabled unless SMS_ENABLED=true (retained for future scope).
+   * Never generates simulated/fixed OTPs and never exposes codes in responses or logs.
    */
-  _resolveDevSimulationOtpCode({ type, purpose, ip = '', remoteAddress = '' }) {
-    if (process.env.NODE_ENV !== 'development' || env.NODE_ENV !== 'development') return '';
-    if (String(process.env.ALLOW_SMS_SIMULATION || '').trim().toLowerCase() !== 'true') return '';
-    if (type !== 'PHONE') return '';
-    if (smsService._detectProvider() !== 'simulation') return '';
-
-    const boundHost = String(process.env.HOST || env.HOST || '127.0.0.1').trim().toLowerCase();
-    if (!['127.0.0.1', '::1', 'localhost'].includes(boundHost)) return '';
-
-    if (!this._isLocalDevelopmentIp(ip)) return '';
-    if (remoteAddress && !this._isLocalDevelopmentIp(remoteAddress)) return '';
-
-    if (['LOGIN_OTP', 'PROFILE_VERIFY', 'GENERAL'].includes(purpose)) {
-      const code = String(process.env.DEV_AUTH_OTP_CODE || '').trim();
-      return /^\d{6}$/.test(code) ? code : '';
-    }
-    if (purpose === 'CHECKOUT_OTP') {
-      const code = String(process.env.DEV_CHECKOUT_OTP_CODE || '').trim();
-      return /^\d{6}$/.test(code) ? code : '';
-    }
-    return '';
-  }
-
-  /**
-   * Generates and dispatches a 6-digit verification OTP.
-   * Enforces 60-second cooldown and rate limiting.
-   */
-  async sendOtp({ target: rawTarget, type: rawType, purpose: rawPurpose = 'GENERAL', checkoutSessionId = '', serviceType: rawServiceType = '', ip = '', remoteAddress = '', hostedTestAuthorized = false }) {
-    const type = String(rawType || '').toUpperCase();
+  async sendOtp({
+    target: rawTarget,
+    type: rawType = 'EMAIL',
+    purpose: rawPurpose = 'GENERAL',
+    checkoutSessionId = '',
+    serviceType: rawServiceType = '',
+    currentUser = null
+  }) {
+    const type = String(rawType || 'EMAIL').toUpperCase();
     const purpose = String(rawPurpose || 'GENERAL').toUpperCase();
     const cleanCheckoutSessionId = String(checkoutSessionId || '').trim();
     const serviceType = String(rawServiceType || '').trim().toUpperCase();
@@ -114,7 +108,7 @@ class VerificationService {
     if (!['EMAIL', 'PHONE'].includes(type)) {
       throw ApiError.badRequest('Invalid verification type. Must be EMAIL or PHONE.');
     }
-    if (!['GENERAL', 'CHECKOUT_OTP', 'LOGIN_OTP', 'PROFILE_VERIFY'].includes(purpose)) {
+    if (!ALLOWED_OTP_PURPOSES.includes(purpose)) {
       throw ApiError.badRequest('Invalid verification purpose.');
     }
     if (!['', 'VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL'].includes(serviceType)) {
@@ -122,6 +116,13 @@ class VerificationService {
     }
     if (purpose === 'CHECKOUT_OTP' && !cleanCheckoutSessionId) {
       throw ApiError.badRequest('Checkout session context is required for checkout OTP verification.');
+    }
+
+    // Active platform authentication and checkout verification use Email OTP via Resend.
+    if (type === 'PHONE' && !env.SMS_ENABLED) {
+      throw ApiError.badRequest(
+        'Mobile SMS verification is currently unavailable. Please verify using your email address.'
+      );
     }
 
     if (type === 'EMAIL') {
@@ -141,13 +142,56 @@ class VerificationService {
       throw ApiError.badRequest(`${type === 'EMAIL' ? 'Email address' : 'Phone number'} is required.`);
     }
 
-    const scopedCheckoutId = purpose === 'CHECKOUT_OTP' ? cleanCheckoutSessionId : '';
+    // Pre-flight guardrails for purpose-specific email requests (prevent wasting Resend quota)
+    if (type === 'EMAIL') {
+      if (purpose === 'REGISTER_OTP') {
+        const existingAccount = await User.findOne({ email: target });
+        if (existingAccount) {
+          throw ApiError.conflict('An account with this email address already exists. Please sign in instead.');
+        }
+      }
+      if (purpose === 'EMAIL_CHANGE_CURRENT_OTP') {
+        if (!currentUser) {
+          throw ApiError.unauthorized('Please sign in to confirm your current email address.');
+        }
+        const currentEmail = String(currentUser.email || '').trim().toLowerCase();
+        if (!currentEmail || currentEmail !== target) {
+          throw ApiError.forbidden('Verification code can only be sent to your current account email address.');
+        }
+      }
+      if (purpose === 'EMAIL_CHANGE_OTP') {
+        if (!currentUser) {
+          throw ApiError.unauthorized('Please sign in to change your email address.');
+        }
+        if (String(currentUser.email || '').toLowerCase() === target) {
+          throw ApiError.badRequest('New email address must be different from your current email.');
+        }
+        const existingOwner = await User.findOne({ email: target });
+        if (existingOwner && existingOwner._id.toString() !== currentUser._id.toString()) {
+          throw ApiError.conflict('This email address is already registered to another account.');
+        }
+      }
+      if (purpose === 'CHECKOUT_OTP' && currentUser) {
+        const accountEmail = String(currentUser.email || '').trim().toLowerCase();
+        if (accountEmail && accountEmail !== target) {
+          throw ApiError.badRequest(
+            'Please use your signed-in account email address for checkout verification.'
+          );
+        }
+      }
+      if (purpose === 'LOGIN_OTP') {
+        const existingOwner = await User.findOne({ email: target });
+        if (existingOwner && [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(existingOwner.role)) {
+          throw ApiError.forbidden('Administrative accounts must sign in with email and password.');
+        }
+      }
+    }
 
+    const scopedCheckoutId = purpose === 'CHECKOUT_OTP' ? cleanCheckoutSessionId : '';
     const now = new Date();
     const cooldownCutoff = new Date(now.getTime() - OTP_RESEND_COOLDOWN_SECONDS * 1000);
     const windowCutoff = new Date(now.getTime() - OTP_TARGET_WINDOW_MS);
 
-    // Check 60-second cooldown and persistent target-level 15-minute window limit
     const existing = await VerificationCode.findOne({ target, type }).sort({ lastSentAt: -1, createdAt: -1 });
     if (existing && existing.lastSentAt) {
       const elapsedSeconds = Math.floor((now.getTime() - new Date(existing.lastSentAt).getTime()) / 1000);
@@ -165,54 +209,19 @@ class VerificationService {
       : 0;
     if (currentWindowCount >= OTP_TARGET_MAX_PER_WINDOW) {
       throw ApiError.tooManyRequests(
-        'Too many verification codes sent to this mobile number or email recently. Please wait 15 minutes before requesting another code.'
+        'Too many verification codes were sent recently. Please wait 15 minutes before requesting another code.'
       );
     }
 
-    // Generate 6-digit numeric OTP (local dev OR restricted hosted-test simulation only when all guards pass)
-    const devSimCode = this._resolveDevSimulationOtpCode({ type, purpose, ip, remoteAddress });
-    let hostedSimCode = '';
-    if (!devSimCode && type === 'PHONE' && hostedTestingService.isFlagEnabled()) {
-      if (!hostedTestingService.isProperlyConfigured()) {
-        throw ApiError.serviceUnavailable('Hosted testing mode is active with incomplete configuration.');
-      }
-      if (!hostedTestAuthorized) {
-        throw ApiError.forbidden('Authorized hosted testing session is required.');
-      }
-      const isAllowlisted = hostedTestingService.isPhoneAllowlisted(target);
-      if (!isAllowlisted) {
-        if (smsService._detectProvider() === 'none') {
-          throw ApiError.forbidden('This mobile number is not allowlisted for restricted hosted OTP testing.');
-        }
-      } else {
-        const candidates = typeof authService._buildPhoneLookupCandidates === 'function'
-          ? authService._buildPhoneLookupCandidates(target)
-          : [target];
-        const existingOwner = await User.findOne({
-          $or: [{ canonicalPhone: target }, { phone: { $in: candidates } }]
-        });
-        if (existingOwner && (existingOwner.role !== ROLES.CUSTOMER || !existingOwner.isHostedTestAccount)) {
-          throw ApiError.forbidden(
-            'Hosted testing OTP simulation is strictly prohibited for admin and existing non-test customer accounts.'
-          );
-        }
-        hostedSimCode = hostedTestingService.resolveOtpCodeForAuthorizedTester({
-          type,
-          purpose,
-          target,
-          isAuthorizedTester: hostedTestAuthorized
-        });
-      }
-    }
-    const code = devSimCode || hostedSimCode || crypto.randomInt(100000, 1000000).toString();
+    const code = crypto.randomInt(100000, 1000000).toString();
     const codeHash = this._hashOtp(code, target, {
       type,
       purpose,
       checkoutSessionId: scopedCheckoutId
     });
-    const expiresAt = new Date(now.getTime() + 10 * 60 * 1000); // 10 minutes
+    const expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
 
-    // Expire any stale active OTPs whose TTL already elapsed so they cannot block new requests
+    // Expire any stale active OTPs whose TTL already elapsed
     await VerificationCode.updateMany(
       {
         target,
@@ -223,7 +232,6 @@ class VerificationService {
       { $set: { status: 'EXPIRED', finalizingAt: null, finalizingOwnerToken: '' } }
     );
 
-    // Store in DB atomically guarding against concurrent cooldown bypass
     let storedRecord;
     try {
       storedRecord = await VerificationCode.findOneAndUpdate(
@@ -248,7 +256,7 @@ class VerificationService {
           status: 'PENDING',
           attempts: 0,
           verificationToken: '',
-          hostedTestSimulated: Boolean(hostedSimCode),
+          hostedTestSimulated: false,
           lastSentAt: now,
           windowStartedAt,
           sendCountInWindow: currentWindowCount + 1,
@@ -266,11 +274,9 @@ class VerificationService {
       throw upsertErr;
     }
 
-    // Dispatch via configured provider
-    let isSimulatedDelivery = false;
-    let isHostedSimulated = false;
+    // Dispatch via real provider (fails closed when unconfigured or rate-limited)
     if (type === 'EMAIL') {
-      const dispatch = await emailService.sendVerificationOtpEmail({ email: target, code });
+      const dispatch = await emailService.sendVerificationOtpEmail({ email: target, code, purpose });
       if (!dispatch.delivered) {
         try {
           await VerificationCode.findByIdAndUpdate(storedRecord?._id, {
@@ -279,18 +285,20 @@ class VerificationService {
         } catch {
           // ignore cleanup notice
         }
-        if (dispatch.unconfigured) {
-          throw ApiError.badRequest(
-            'Email delivery provider is currently unconfigured in this environment. Please contact administrator.'
+        if (dispatch.rateLimited) {
+          throw ApiError.tooManyRequests(
+            'Email verification is temporarily busy. Please wait a minute and try again.'
           );
         }
-        throw ApiError.badRequest(dispatch.error || 'Failed to dispatch verification email. Please try again.');
+        if (dispatch.unconfigured) {
+          throw ApiError.serviceUnavailable(
+            'Email verification is temporarily unavailable. Please try again shortly.'
+          );
+        }
+        throw ApiError.serviceUnavailable(
+          'Unable to send verification email right now. Please try again shortly.'
+        );
       }
-      isSimulatedDelivery = Boolean(dispatch?.simulated);
-    } else if (hostedSimCode && smsService._detectProvider() === 'none') {
-      hostedTestingService.logSafeSimulationNotice(target, purpose);
-      isSimulatedDelivery = true;
-      isHostedSimulated = true;
     } else {
       const dispatch = await smsService.sendOtpSms({ phone: target, code, purpose });
       if (!dispatch.delivered) {
@@ -302,60 +310,53 @@ class VerificationService {
           // ignore cleanup notice
         }
         if (dispatch.unconfigured) {
-          throw ApiError.badRequest(
-            'SMS provider is currently not configured in this deployment environment. Phone verification via live SMS is unavailable.'
+          throw ApiError.serviceUnavailable(
+            'SMS verification is unavailable. Please verify using your email address.'
           );
         }
-        throw ApiError.badRequest(dispatch.error || 'Failed to dispatch verification SMS. Please try again.');
+        throw ApiError.badRequest(dispatch.error || 'Failed to send verification SMS.');
       }
-      isSimulatedDelivery = Boolean(dispatch?.simulated);
     }
 
     return {
       success: true,
-      ...(isSimulatedDelivery
-        ? {
-            simulated: true,
-            ...(isHostedSimulated ? { hostedTestSimulation: true } : {}),
-            deliveryMode: isHostedSimulated ? 'HOSTED_TEST_SIMULATION' : 'SIMULATION'
-          }
-        : {}),
-      message: isHostedSimulated
-        ? 'Verification code generated in restricted hosted testing mode (no SMS dispatched).'
-        : isSimulatedDelivery
-          ? 'Verification code generated in simulation mode (no SMS dispatched).'
-          : `Verification code sent successfully to ${type === 'EMAIL' ? 'your email' : 'your phone'}.`,
-      cooldownSeconds: 60
+      message: `A 6-digit verification code has been sent to ${type === 'EMAIL' ? 'your email address' : 'your mobile number'}.`,
+      cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS
     };
   }
 
   /**
    * Verifies the provided OTP code atomically against a PENDING record,
-   * prevents OTP replay, binds purpose/checkout context, and establishes
-   * a customer session for CHECKOUT_OTP / LOGIN_OTP flows.
+   * prevents OTP replay, enforces purpose/service/session binding,
+   * and establishes a customer session for CHECKOUT_OTP / LOGIN_OTP email flows.
    */
   async verifyOtp({
     target: rawTarget,
-    type: rawType,
+    type: rawType = 'EMAIL',
     code: rawCode,
     purpose: rawPurpose = '',
     checkoutSessionId = '',
     serviceType: rawServiceType = '',
     applicantName = '',
     contactName = '',
-    applicantEmail = '',
+    applicantPhone = '',
     isThirdPartyBooking = false,
     currentUser = null,
-    hostedTestAuthorized = false,
     req = null
   }) {
-    const type = String(rawType || '').toUpperCase();
+    const type = String(rawType || 'EMAIL').toUpperCase();
     const requestedPurpose = rawPurpose ? String(rawPurpose).toUpperCase() : '';
     const cleanCheckoutSessionId = String(checkoutSessionId || '').trim();
     const requestedServiceType = String(rawServiceType || '').trim().toUpperCase();
 
     if (!['EMAIL', 'PHONE'].includes(type)) {
       throw ApiError.badRequest('Invalid verification type.');
+    }
+
+    if (type === 'PHONE' && !env.SMS_ENABLED) {
+      throw ApiError.badRequest(
+        'Mobile SMS verification is currently unavailable. Please verify using your email address.'
+      );
     }
 
     const target = this._normalizeTarget(rawTarget, type);
@@ -375,11 +376,16 @@ class VerificationService {
 
     let record = await VerificationCode.findOne(lookupQuery).sort({ createdAt: -1 });
     if (!record && requestedPurpose) {
-      // Fall back to latest PENDING OTP for this target+type so cross-purpose rejection message triggers explicitly
       record = await VerificationCode.findOne({ target, type, status: 'PENDING' }).sort({ createdAt: -1 });
     }
     if (!record) {
       throw ApiError.badRequest('No active verification code found. Please request a new code.');
+    }
+
+    // Historical simulated OTP records can NEVER be redeemed in active production operations
+    if (record.hostedTestSimulated) {
+      await VerificationCode.findByIdAndUpdate(record._id, { $set: { status: 'EXPIRED' } });
+      throw ApiError.badRequest('Verification code has expired. Please request a new code.');
     }
 
     if (new Date() > new Date(record.expiresAt)) {
@@ -392,13 +398,12 @@ class VerificationService {
       throw ApiError.badRequest('Too many incorrect attempts. Please request a new verification code.');
     }
 
-    // Enforce strict purpose binding: GENERAL OTP can NEVER be redeemed for CHECKOUT_OTP, LOGIN_OTP, or PROFILE_VERIFY
     const recordPurpose = record.purpose || 'GENERAL';
     const effectivePurpose = requestedPurpose || recordPurpose;
     if (requestedPurpose && recordPurpose !== requestedPurpose) {
       throw ApiError.badRequest('Verification code was issued for a different action. Please request a new code.');
     }
-    if (!requestedPurpose && ['CHECKOUT_OTP', 'LOGIN_OTP', 'PROFILE_VERIFY'].includes(recordPurpose)) {
+    if (!requestedPurpose && STRICT_PURPOSE_SET.has(recordPurpose)) {
       throw ApiError.badRequest('Verification purpose must match the issued verification code.');
     }
     if (effectivePurpose === 'CHECKOUT_OTP') {
@@ -438,22 +443,15 @@ class VerificationService {
       );
     }
 
-    // Enforce customer boundary before consuming the OTP if authenticating
-    if (currentUser && [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(currentUser.role) && ['CHECKOUT_OTP', 'LOGIN_OTP'].includes(effectivePurpose)) {
-      throw ApiError.forbidden('Administrative accounts cannot authenticate through customer mobile OTP.');
+    if (
+      currentUser &&
+      [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(currentUser.role) &&
+      ['CHECKOUT_OTP', 'LOGIN_OTP'].includes(effectivePurpose)
+    ) {
+      throw ApiError.forbidden('Administrative accounts cannot authenticate through customer OTP.');
     }
 
-    if (record.hostedTestSimulated) {
-      if (
-        !hostedTestingService.isProperlyConfigured() ||
-        !hostedTestAuthorized ||
-        !hostedTestingService.isPhoneAllowlisted(target)
-      ) {
-        throw ApiError.forbidden('Hosted testing simulation session or allowlist verification failed.');
-      }
-    }
-
-    // Atomic PENDING -> VERIFIED transition so concurrent requests cannot replay this OTP
+    // Atomic PENDING -> VERIFIED transition
     const verificationToken = crypto.randomBytes(32).toString('hex');
     const verifiedRecord = await VerificationCode.findOneAndUpdate(
       {
@@ -476,23 +474,23 @@ class VerificationService {
       throw ApiError.badRequest('Verification code has already been used or expired. Please request a new code.');
     }
 
-    // Establish / preserve customer authentication session for PHONE OTP checkout and login flows
+    // Establish / preserve customer authentication session for EMAIL OTP login & checkout flows
     let session = null;
-    if (type === 'PHONE' && (effectivePurpose === 'CHECKOUT_OTP' || effectivePurpose === 'LOGIN_OTP')) {
+    if (type === 'EMAIL' && (effectivePurpose === 'CHECKOUT_OTP' || effectivePurpose === 'LOGIN_OTP')) {
       try {
         if (currentUser) {
           if (!currentUser.isActive) {
             throw ApiError.forbidden('Your account has been deactivated. Please contact customer support.');
           }
-          // Preserve already authenticated customer without switching or replacing verified phone during family bookings
-          const currentNormalizedPhone = currentUser.phone ? canonicalizeVerifiedPhone(currentUser.phone) : '';
-          if (currentNormalizedPhone && currentNormalizedPhone === target && !currentUser.isPhoneVerified) {
+          const currentEmail = String(currentUser.email || '').trim().toLowerCase();
+          if (currentEmail && currentEmail !== target) {
+            throw ApiError.forbidden('Checkout email must match your signed-in account email address.');
+          }
+          if (currentEmail === target && !currentUser.isEmailVerified) {
             await User.findByIdAndUpdate(currentUser._id, {
               $set: {
-                phone: currentNormalizedPhone,
-                isPhoneVerified: true,
-                phoneVerifiedAt: new Date(),
-                canonicalPhone: currentNormalizedPhone
+                isEmailVerified: true,
+                emailVerifiedAt: new Date()
               }
             });
           }
@@ -503,20 +501,17 @@ class VerificationService {
             preservedExistingSession: true
           };
         } else {
-          session = await authService.authenticateOrRegisterPhoneCustomer({
-            phone: target,
+          session = await authService.authenticateOrRegisterEmailCustomer({
+            email: target,
             purpose: effectivePurpose,
             applicantName,
             contactName,
-            applicantEmail,
+            applicantPhone,
             isThirdPartyBooking,
-            hostedTestSimulation: Boolean(verifiedRecord.hostedTestSimulated),
             req
           });
         }
       } catch (sessionErr) {
-        // Compensate on transient user/token issuance failure so OTP is not stranded in VERIFIED state
-        // without an issued session; intentional policy errors (403/404) remain failed without rollback
         const statusCode = sessionErr?.statusCode || 500;
         if (![403, 404].includes(statusCode)) {
           try {
@@ -530,27 +525,18 @@ class VerificationService {
         }
         throw sessionErr;
       }
-    } else if (currentUser) {
+    } else if (currentUser && type === 'EMAIL' && effectivePurpose === 'PROFILE_VERIFY') {
       try {
-        const update = {};
-        if (type === 'EMAIL' && currentUser.email?.toLowerCase() === target) {
-          update.isEmailVerified = true;
-          update.emailVerifiedAt = new Date();
-        }
-        if (type === 'PHONE' && currentUser.phone && canonicalizeVerifiedPhone(currentUser.phone) === target) {
-          update.phone = target;
-          update.isPhoneVerified = true;
-          update.phoneVerifiedAt = new Date();
-          update.canonicalPhone = target;
-        }
-        if (Object.keys(update).length > 0) {
-          await User.findByIdAndUpdate(currentUser._id, { $set: update });
+        if (String(currentUser.email || '').toLowerCase() === target) {
+          await User.findByIdAndUpdate(currentUser._id, {
+            $set: {
+              isEmailVerified: true,
+              emailVerifiedAt: new Date()
+            }
+          });
         }
       } catch (err) {
-        if (err?.code === 11000) {
-          throw ApiError.conflict('This verified mobile number is already registered to another NimuFly account.');
-        }
-        logger.warn('User verification profile update notice:', err?.message);
+        logger.warn('User email verification profile update notice:', err?.message);
       }
     }
 
@@ -563,15 +549,15 @@ class VerificationService {
       serviceType: verifiedRecord.serviceType || requestedServiceType || '',
       verificationToken,
       ...(session ? { session } : {}),
-      message: `${type === 'EMAIL' ? 'Email' : 'Phone'} verified successfully.`
+      message: `${type === 'EMAIL' ? 'Email address' : 'Phone number'} verified successfully.`
     };
   }
 
   /**
-   * Confirms whether a target holds a valid, active verification proof WITHOUT leaking verification tokens.
+   * Confirms whether a target holds a valid, active verification proof WITHOUT leaking tokens.
    */
-  async checkVerificationStatus({ target: rawTarget, type: rawType, verificationToken = '' }) {
-    const type = String(rawType || '').toUpperCase();
+  async checkVerificationStatus({ target: rawTarget, type: rawType = 'EMAIL', verificationToken = '' }) {
+    const type = String(rawType || 'EMAIL').toUpperCase();
     const target = this._normalizeTarget(rawTarget, type);
     const token = String(verificationToken || '').trim();
     if (!target || !token) return { isVerified: false };
@@ -581,6 +567,7 @@ class VerificationService {
       type,
       verificationToken: token,
       status: 'VERIFIED',
+      hostedTestSimulated: { $ne: true },
       expiresAt: { $gt: new Date() }
     }).sort({ verifiedAt: -1 });
 
@@ -589,19 +576,15 @@ class VerificationService {
     };
   }
 
-  /**
-   * Acquires an exclusive in-flight finalization lock (VERIFIED -> FINALIZING) with an
-   * atomic per-attempt owner token so an expired lock can never leave split-brain ownership.
-   */
   async acquireVerificationTokenLock({
     target: rawTarget,
-    type: rawType,
+    type: rawType = 'EMAIL',
     verificationToken,
     purpose = '',
     checkoutSessionId = '',
     serviceType: rawServiceType = ''
   }) {
-    const type = String(rawType || '').toUpperCase();
+    const type = String(rawType || 'EMAIL').toUpperCase();
     const target = this._normalizeTarget(rawTarget, type);
     const token = String(verificationToken || '').trim();
     const requestedServiceType = String(rawServiceType || '').trim().toUpperCase();
@@ -615,6 +598,7 @@ class VerificationService {
       target,
       type,
       verificationToken: token,
+      hostedTestSimulated: { $ne: true },
       expiresAt: { $gt: now },
       $or: [
         { status: 'VERIFIED' },
@@ -649,9 +633,6 @@ class VerificationService {
     );
   }
 
-  /**
-   * Confirms whether the caller still exclusively owns its active FINALIZING lock
-   */
   async verifyLockOwnership(lockRecordOrId, ownerTokenOverride = '') {
     const lockId = lockRecordOrId?._id || lockRecordOrId;
     const ownerToken = String(ownerTokenOverride || lockRecordOrId?.finalizingOwnerToken || '').trim();
@@ -664,10 +645,10 @@ class VerificationService {
     return Boolean(current);
   }
 
-  /**
-   * Throws Conflict (409) immediately if caller lost exclusive FINALIZING lock ownership
-   */
-  async assertLockOwnership(lockRecordOrId, message = 'Your checkout verification lock expired or was superseded. Please retry safely.') {
+  async assertLockOwnership(
+    lockRecordOrId,
+    message = 'Your checkout verification lock expired or was superseded. Please retry safely.'
+  ) {
     const stillOwned = await this.verifyLockOwnership(lockRecordOrId);
     if (!stillOwned) {
       throw ApiError.conflict(message);
@@ -675,9 +656,6 @@ class VerificationService {
     return true;
   }
 
-  /**
-   * Releases an in-flight finalization lock (FINALIZING -> VERIFIED) strictly for the owning attempt
-   */
   async releaseVerificationTokenLock(lockRecordOrId) {
     const lockId = lockRecordOrId?._id || lockRecordOrId;
     if (!lockId) return false;
@@ -693,13 +671,10 @@ class VerificationService {
     return Boolean(released);
   }
 
-  /**
-   * Finalizes a verification token (FINALIZING/VERIFIED -> CONSUMED) strictly verifying lock owner
-   */
   async commitVerificationTokenLock({
     lockRecord = null,
     target: rawTarget = '',
-    type: rawType = 'PHONE',
+    type: rawType = 'EMAIL',
     verificationToken = '',
     purpose = '',
     checkoutSessionId = ''
@@ -717,10 +692,9 @@ class VerificationService {
         { $set: { status: 'CONSUMED', finalizingAt: null, finalizingOwnerToken: '' } },
         { new: true }
       );
-      if (committed) return true;
-      return false;
+      return Boolean(committed);
     }
-    const type = String(rawType || '').toUpperCase();
+    const type = String(rawType || 'EMAIL').toUpperCase();
     const target = this._normalizeTarget(rawTarget, type);
     const token = String(verificationToken || '').trim();
     if (!target || !token) return false;
@@ -743,12 +717,9 @@ class VerificationService {
     return Boolean(committed);
   }
 
-  /**
-   * Atomically consumes a verification token upon successful submission to prevent replay attacks
-   */
   async consumeVerificationToken({
     target: rawTarget,
-    type: rawType,
+    type: rawType = 'EMAIL',
     verificationToken,
     purpose = '',
     checkoutSessionId = '',
@@ -766,18 +737,15 @@ class VerificationService {
     return await this.commitVerificationTokenLock({ lockRecord: lock });
   }
 
-  /**
-   * Checks whether the matching verification token has already been consumed for idempotent checkout retries
-   */
   async hasConsumedVerificationToken({
     target: rawTarget,
-    type: rawType = 'PHONE',
+    type: rawType = 'EMAIL',
     verificationToken = '',
     purpose = '',
     checkoutSessionId = '',
     serviceType = ''
   }) {
-    const type = String(rawType || '').toUpperCase();
+    const type = String(rawType || 'EMAIL').toUpperCase();
     const target = this._normalizeTarget(rawTarget, type);
     const token = String(verificationToken || '').trim();
     if (!target || !token) return false;
@@ -802,11 +770,8 @@ class VerificationService {
     return Boolean(existing);
   }
 
-  /**
-   * Invalidates any active/pending OTPs for a target (e.g. when mobile number is edited)
-   */
-  async invalidateOtp({ target: rawTarget, type: rawType }) {
-    const type = String(rawType || '').toUpperCase();
+  async invalidateOtp({ target: rawTarget, type: rawType = 'EMAIL' }) {
+    const type = String(rawType || 'EMAIL').toUpperCase();
     const target = this._normalizeTarget(rawTarget, type);
     if (!target) return;
 

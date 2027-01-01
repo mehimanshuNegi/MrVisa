@@ -63,7 +63,7 @@ const verificationCodeSchema = new mongoose.Schema(
     },
     purpose: {
       type: String,
-      enum: ['GENERAL', 'CHECKOUT_OTP', 'LOGIN_OTP', 'PROFILE_VERIFY'],
+      enum: ['GENERAL', 'REGISTER_OTP', 'LOGIN_OTP', 'CHECKOUT_OTP', 'EMAIL_CHANGE_OTP', 'EMAIL_CHANGE_CURRENT_OTP', 'PROFILE_VERIFY', 'CLAIM_OTP'],
       default: 'GENERAL',
       index: true
     },

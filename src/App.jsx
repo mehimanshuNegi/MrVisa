@@ -74,7 +74,6 @@ const RegisterPage = lazyWithRetry(() => import('./pages/auth/RegisterPage'));
 const ForgotPasswordPage = lazyWithRetry(() => import('./pages/auth/ForgotPasswordPage'));
 const ResetPasswordPage = lazyWithRetry(() => import('./pages/auth/ResetPasswordPage'));
 const VerifyEmailPage = lazyWithRetry(() => import('./pages/auth/VerifyEmailPage'));
-const HostedTestingAccessPage = lazyWithRetry(() => import('./pages/auth/HostedTestingAccessPage'));
 
 const AdminLayout = lazyWithRetry(() => import('./pages/admin/AdminLayout'));
 const AdminApplicationsPage = lazyWithRetry(() => import('./pages/admin/AdminApplicationsPage'));
@@ -139,7 +138,6 @@ function AppContent() {
               <Route path="/forgot-password" element={<ForgotPasswordPage />} />
               <Route path="/reset-password" element={<ResetPasswordPage />} />
               <Route path="/verify-email" element={<VerifyEmailPage />} />
-              <Route path="/testing-access" element={<HostedTestingAccessPage />} />
               <Route path="/account" element={<AccountPage defaultTab="overview" />} />
               <Route path="/account/profile" element={<AccountPage defaultTab="profile" />} />
               <Route path="/account/applications" element={<AccountPage defaultTab="visas" />} />

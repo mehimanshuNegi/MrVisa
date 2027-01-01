@@ -11,7 +11,6 @@ import {
 } from '../controllers/document.controller.js';
 import { processPassportOcr, ocrPreUploadAdmissionMiddleware } from '../controllers/application.controller.js';
 import { authenticate, optionalAuthenticate, authorize } from '../middleware/auth.middleware.js';
-import { requireHostedTestAccessIfEnabled } from '../middleware/hostedTesting.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
 import { flexibleUploadMiddleware, passportUploadMiddleware } from '../middleware/upload.middleware.js';
 import { uploadLimiter } from '../middleware/rateLimiter.middleware.js';
@@ -21,14 +20,14 @@ import { ROLES } from '../constants/roles.js';
 const router = Router();
 
 // Temporary upload session initialization
-router.post('/session', uploadLimiter, optionalAuthenticate, requireHostedTestAccessIfEnabled, createUploadSession);
+router.post('/session', uploadLimiter, optionalAuthenticate, createUploadSession);
 
 // Passport-first OCR endpoint (Admission-gated BEFORE buffering)
-router.post('/passport-ocr', uploadLimiter, optionalAuthenticate, requireHostedTestAccessIfEnabled, ocrPreUploadAdmissionMiddleware, passportUploadMiddleware, processPassportOcr);
+router.post('/passport-ocr', uploadLimiter, optionalAuthenticate, ocrPreUploadAdmissionMiddleware, passportUploadMiddleware, processPassportOcr);
 
 // 1. Upload document (Attached to application or staged for pre-submission application flow)
-router.post('/', uploadLimiter, optionalAuthenticate, requireHostedTestAccessIfEnabled, flexibleUploadMiddleware, uploadDocument);
-router.post('/upload', uploadLimiter, optionalAuthenticate, requireHostedTestAccessIfEnabled, flexibleUploadMiddleware, uploadDocument);
+router.post('/', uploadLimiter, optionalAuthenticate, flexibleUploadMiddleware, uploadDocument);
+router.post('/upload', uploadLimiter, optionalAuthenticate, flexibleUploadMiddleware, uploadDocument);
 
 // 2. Get document metadata (Secured)
 router.get('/:id', authenticate, getDocumentById);

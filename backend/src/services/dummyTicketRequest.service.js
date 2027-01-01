@@ -269,41 +269,48 @@ class DummyTicketRequestService {
 
     await siteSettingsService.assertCommercialLegalReadiness();
 
-    // Verify & lock CHECKOUT_OTP scoped to DUMMY_TICKET service & checkoutSessionId
+    // Verify & lock EMAIL CHECKOUT_OTP scoped to DUMMY_TICKET service & checkoutSessionId
+    const checkoutEmail = String(normalizedEmail || user?.email || '').trim().toLowerCase();
+    if (!checkoutEmail) {
+      throw ApiError.badRequest('A verified email address is required to place your flight reservation order.');
+    }
+    if (user?.email && String(user.email).trim().toLowerCase() !== checkoutEmail) {
+      throw ApiError.badRequest('Checkout verification email must match your signed-in account email address.');
+    }
     let verificationToken = String(data.verificationToken || '').trim();
     const otpCode = String(data.otpCode || '').trim();
     const leadPassengerName = `${normalizedTravellers[0].firstName} ${normalizedTravellers[0].lastName}`.trim();
 
     if (otpCode) {
       const verifyRes = await verificationService.verifyOtp({
-        target: canonicalPhone,
-        type: 'PHONE',
+        target: checkoutEmail,
+        type: 'EMAIL',
         code: otpCode,
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId,
         serviceType: 'DUMMY_TICKET',
         applicantName: leadPassengerName,
         contactName: leadPassengerName,
-        applicantEmail: normalizedEmail,
+        applicantPhone: canonicalPhone,
         currentUser: user,
         req
       });
       if (!verifyRes?.isVerified || !verifyRes?.verificationToken) {
-        throw ApiError.badRequest('Invalid or expired mobile verification code.');
+        throw ApiError.badRequest('Invalid or expired email verification code.');
       }
       verificationToken = verifyRes.verificationToken;
     }
 
     const otpLockRecord = await verificationService.acquireVerificationTokenLock({
-      target: canonicalPhone,
-      type: 'PHONE',
+      target: checkoutEmail,
+      type: 'EMAIL',
       verificationToken,
       purpose: 'CHECKOUT_OTP',
       checkoutSessionId,
       serviceType: 'DUMMY_TICKET'
     });
     if (!otpLockRecord) {
-      throw ApiError.badRequest('Mobile verification is invalid, expired, or bound to a different service/checkout session.');
+      throw ApiError.badRequest('Email verification is invalid, expired, or bound to a different email or checkout session.');
     }
 
     const isZeroFee = quote.totalAmount === 0;

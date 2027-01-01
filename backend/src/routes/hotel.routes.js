@@ -12,7 +12,6 @@ import {
   getAllHotelRequests
 } from '../controllers/hotel.controller.js';
 import { authenticate, authorize } from '../middleware/auth.middleware.js';
-import { requireHostedTestAccessIfEnabled } from '../middleware/hostedTesting.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
 import { ROLES } from '../constants/roles.js';
 
@@ -40,7 +39,7 @@ const hotelServiceWriteSchema = Joi.object({
 }).options({ stripUnknown: true });
 
 router.post('/requests/quote', quoteHotelRequest);
-router.post('/requests', authenticate, requireHostedTestAccessIfEnabled, createHotelRequest);
+router.post('/requests', authenticate, createHotelRequest);
 router.get('/requests/my', authenticate, getMyHotelRequests);
 router.get('/requests', authenticate, authorize(ROLES.ADMIN), getAllHotelRequests);
 

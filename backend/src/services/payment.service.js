@@ -98,6 +98,26 @@ class PaymentService {
     );
   }
 
+  _isRazorpayLiveConfigured() {
+    return (
+      Boolean(env.RAZORPAY_KEY_ID) &&
+      Boolean(env.RAZORPAY_KEY_SECRET) &&
+      Boolean(env.RAZORPAY_WEBHOOK_SECRET) &&
+      !env.RAZORPAY_KEY_ID.includes('REPLACE_WITH_') &&
+      !env.RAZORPAY_KEY_SECRET.includes('REPLACE_WITH_') &&
+      !env.RAZORPAY_WEBHOOK_SECRET.includes('REPLACE_WITH_') &&
+      env.RAZORPAY_KEY_ID.startsWith('rzp_live_')
+    );
+  }
+
+  _assertProductionLivePaymentsReady() {
+    if (env.NODE_ENV === 'production' && !this._isRazorpayLiveConfigured()) {
+      throw ApiError.serviceUnavailable(
+        'Online payment is temporarily unavailable. Please try again shortly or contact support@nimufly.com.'
+      );
+    }
+  }
+
   async _findResourceDoc(Model, idOrRef) {
     if (!idOrRef) return null;
     if (mongoose.Types.ObjectId.isValid(idOrRef)) {
@@ -175,6 +195,7 @@ class PaymentService {
     }
 
     const snapshot = record.pricingSnapshot;
+    this._assertProductionLivePaymentsReady();
     const isRazorpayConfigured = this._isRazorpayConfigured();
     const expectedProvider = isRazorpayConfigured ? PAYMENT_PROVIDER.RAZORPAY : PAYMENT_PROVIDER.MOCK;
     const activeCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -771,6 +792,8 @@ class PaymentService {
       throw ApiError.badRequest('Minimum online payment amount is ₹1 (100 paise).');
     }
 
+    this._assertProductionLivePaymentsReady();
+
     const isRazorpayConfigured =
       Boolean(env.RAZORPAY_KEY_ID) &&
       Boolean(env.RAZORPAY_KEY_SECRET) &&
@@ -1140,6 +1163,11 @@ class PaymentService {
     if (env.NODE_ENV === 'production' && (payment.paymentProvider === PAYMENT_PROVIDER.MOCK || String(orderId).startsWith('order_mock_'))) {
       throw ApiError.badRequest('Mock payments are not supported in production');
     }
+    if (env.NODE_ENV === 'production' && !this._isRazorpayLiveConfigured()) {
+      throw ApiError.serviceUnavailable(
+        'Online payment verification is unavailable until live payment processing is enabled. Please contact support@nimufly.com.'
+      );
+    }
 
     if (payment.paymentProvider === PAYMENT_PROVIDER.RAZORPAY) {
       const isValid = this._verifyRazorpaySignature({ orderId, paymentId, signature });
@@ -1245,7 +1273,12 @@ class PaymentService {
         : cfg.resourceType === PAYMENT_RESOURCE_TYPE.DUMMY_TICKET_REQUEST
           ? 'DUMMY_TICKET'
           : 'HOTEL';
-      if (serviceType !== 'HOTEL') {
+      const isCommercialLivePayment =
+        effectivePayment.paymentProvider === PAYMENT_PROVIDER.RAZORPAY &&
+        !String(orderId || '').startsWith('order_mock_') &&
+        (env.NODE_ENV !== 'production' || this._isRazorpayLiveConfigured()) &&
+        !customerUser?.isHostedTestAccount;
+      if (serviceType !== 'HOTEL' && isCommercialLivePayment) {
         notificationService.dispatchEventSafely({
           event: NOTIFICATION_EVENTS.PAYMENT_SUCCESSFUL,
           serviceType,
@@ -1447,6 +1480,11 @@ class PaymentService {
     if (env.NODE_ENV === 'production' && (payment.paymentProvider === PAYMENT_PROVIDER.MOCK || String(orderId).startsWith('order_mock_'))) {
       throw ApiError.badRequest('Mock payments are not supported in production');
     }
+    if (env.NODE_ENV === 'production' && !this._isRazorpayLiveConfigured()) {
+      throw ApiError.serviceUnavailable(
+        'Online payment verification is unavailable until live payment processing is enabled. Please contact support@nimufly.com.'
+      );
+    }
 
     // 4. Verify signature & Gateway direct status confirmation (Fix 1)
     if (payment.paymentProvider === PAYMENT_PROVIDER.RAZORPAY) {
@@ -1619,7 +1657,13 @@ class PaymentService {
         req
       });
 
-      if (isFirstTimePaymentSuccess) {
+      const isCommercialLiveVisaPayment =
+        isFirstTimePaymentSuccess &&
+        effectivePayment.paymentProvider === PAYMENT_PROVIDER.RAZORPAY &&
+        !String(orderId || '').startsWith('order_mock_') &&
+        (env.NODE_ENV !== 'production' || this._isRazorpayLiveConfigured()) &&
+        !customerUser?.isHostedTestAccount;
+      if (isCommercialLiveVisaPayment) {
         notificationService.dispatchEventSafely({
           event: NOTIFICATION_EVENTS.PAYMENT_SUCCESSFUL,
           serviceType: 'VISA',
@@ -1697,6 +1741,16 @@ class PaymentService {
       if (!payment) {
         logger.warn(`Payment not found for webhook order ID: ${orderId}`);
         return { received: true };
+      }
+
+      if (
+        env.NODE_ENV === 'production' &&
+        (!this._isRazorpayLiveConfigured() ||
+          payment.paymentProvider === PAYMENT_PROVIDER.MOCK ||
+          String(orderId).startsWith('order_mock_'))
+      ) {
+        logger.warn(`Ignoring webhook for non-live/mock payment order in production: ${orderId}`);
+        return { received: true, ignored: true, reason: 'Live Razorpay processing not active or mock order ignored' };
       }
 
       if (webhookEventId && Array.isArray(payment.metadata?.processedWebhookEventIds) && payment.metadata.processedWebhookEventIds.includes(webhookEventId)) {
@@ -1958,8 +2012,12 @@ class PaymentService {
       throw ApiError.forbidden('Only authorized administrators can run payment gateway reconciliation.');
     }
 
-    if ((orderId || resourceId) && !this._isRazorpayConfigured()) {
-      throw ApiError.badRequest('Gateway reconciliation requires configured Razorpay credentials.');
+    if ((orderId || resourceId) && (env.NODE_ENV === 'production' ? !this._isRazorpayLiveConfigured() : !this._isRazorpayConfigured())) {
+      throw ApiError.serviceUnavailable(
+        env.NODE_ENV === 'production'
+          ? 'Payment gateway reconciliation requires active Razorpay Live credentials in production.'
+          : 'Gateway reconciliation requires configured Razorpay credentials.'
+      );
     }
 
     const cleanType = String(resourceType || PAYMENT_RESOURCE_TYPE.APPLICATION).toUpperCase();

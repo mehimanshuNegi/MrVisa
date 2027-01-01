@@ -2,10 +2,7 @@
  * Translates structured photograph upload errors into safe, customer-friendly messages
  * without exposing storage keys, stack traces, or internal server details.
  */
-export function getSafePhotoUploadErrorMessage(
-  err,
-  { hostedTestingEnabled = false, hostedTestingUnlocked = false } = {}
-) {
+export function getSafePhotoUploadErrorMessage(err) {
   const status = typeof err?.status === 'number' ? err.status : null;
   const rawMsg = String(err?.data?.message || err?.response?.data?.message || err?.message || '').trim();
 
@@ -28,14 +25,6 @@ export function getSafePhotoUploadErrorMessage(
   }
 
   if (status === 403) {
-    if (
-      /restricted.*testing|testing mode|hosted test/i.test(rawMsg) ||
-      (hostedTestingEnabled &&
-        !hostedTestingUnlocked &&
-        !/upload session|checkout context|different checkout|replace|staged document|expired for/i.test(rawMsg))
-    ) {
-      return 'Uploads are currently restricted to authorized testing sessions. Please unlock testing access and try again.';
-    }
     if (/upload session|checkout context|different checkout|replace|staged document|expired for|another session/i.test(rawMsg)) {
       return 'Your upload session expired or no longer matches this application tab. Please refresh the page and retry.';
     }

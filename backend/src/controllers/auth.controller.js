@@ -3,7 +3,6 @@ import { verificationService } from '../services/verification.service.js';
 import { ApiResponse } from '../utils/apiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { env } from '../config/environment.js';
-import { hostedTestingService } from '../services/hostedTesting.service.js';
 
 /**
  * Production Cookie Options Helper
@@ -218,6 +217,22 @@ export const resetPassword = asyncHandler(async (req, res) => {
   return ApiResponse.success(res, result, 'Password reset successfully');
 });
 
+export const changeEmail = asyncHandler(async (req, res) => {
+  const result = await authService.changeEmail({
+    userId: req.user._id,
+    newEmail: req.body.newEmail,
+    verificationToken: req.body.verificationToken,
+    password: req.body.password,
+    currentEmailVerificationToken: req.body.currentEmailVerificationToken,
+    googleIdToken: req.body.googleIdToken,
+    req
+  });
+  if (result.tokens?.refreshToken) {
+    res.cookie(CUSTOMER_REFRESH_COOKIE, result.tokens.refreshToken, getCookieOptions());
+  }
+  return ApiResponse.success(res, sanitizeAuthResponse(result), 'Email address updated and verified successfully');
+});
+
 export const sendVerificationOtp = asyncHandler(async (req, res) => {
   const { target, type, purpose, checkoutSessionId, serviceType } = req.body;
   const result = await verificationService.sendOtp({
@@ -226,9 +241,7 @@ export const sendVerificationOtp = asyncHandler(async (req, res) => {
     purpose,
     checkoutSessionId,
     serviceType,
-    ip: req.ip || req.socket?.remoteAddress || req.connection?.remoteAddress || '',
-    remoteAddress: req.socket?.remoteAddress || req.connection?.remoteAddress || '',
-    hostedTestAuthorized: hostedTestingService.isRequestAuthorized(req)
+    currentUser: req.user || null
   });
   return ApiResponse.success(res, result, result.message);
 });
@@ -243,6 +256,7 @@ export const verifyOtp = asyncHandler(async (req, res) => {
     serviceType,
     applicantName,
     contactName,
+    applicantPhone,
     applicantEmail,
     isThirdPartyBooking
   } = req.body;
@@ -256,10 +270,10 @@ export const verifyOtp = asyncHandler(async (req, res) => {
     serviceType,
     applicantName,
     contactName,
+    applicantPhone,
     applicantEmail,
     isThirdPartyBooking,
     currentUser: req.user || null,
-    hostedTestAuthorized: hostedTestingService.isRequestAuthorized(req),
     req
   });
 
@@ -320,5 +334,6 @@ export default {
   resetPassword,
   sendVerificationOtp,
   verifyOtp,
-  checkVerificationStatus
+  checkVerificationStatus,
+  changeEmail
 };

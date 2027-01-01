@@ -7,26 +7,7 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(() => customerTokenStore.getUser());
   const [isAuthenticated, setIsAuthenticated] = useState(() => authService.isAuthenticated());
   const [isLoading, setIsLoading] = useState(true);
-  const [hostedTestingStatus, setHostedTestingStatus] = useState({
-    hostedTestingEnabled: false,
-    configured: false,
-    unlocked: false
-  });
   const initPromiseRef = useRef(null);
-
-  const refreshHostedTestingStatus = useCallback(async () => {
-    try {
-      const status = await authService.getHostedTestingStatus();
-      setHostedTestingStatus({
-        hostedTestingEnabled: Boolean(status?.hostedTestingEnabled),
-        configured: Boolean(status?.configured),
-        unlocked: Boolean(status?.unlocked)
-      });
-      return status;
-    } catch {
-      return { hostedTestingEnabled: false, configured: false, unlocked: false };
-    }
-  }, []);
 
   // Initialize session on app load using secure HttpOnly cookie
   const initializeAuth = useCallback(async ({ manageLoading = true } = {}) => {
@@ -74,19 +55,16 @@ export function AuthProvider({ children }) {
 
   useEffect(() => {
     let active = true;
-    const bootAuthAndTesting = async () => {
+    const bootAuth = async () => {
       try {
-        await Promise.allSettled([
-          initializeAuth({ manageLoading: false }),
-          refreshHostedTestingStatus()
-        ]);
+        await initializeAuth({ manageLoading: false });
       } finally {
         if (active) {
           setIsLoading(false);
         }
       }
     };
-    bootAuthAndTesting();
+    bootAuth();
 
     // Listen to 401 session expiration & automatic OTP session updates
     const handleAuthExpired = () => {
@@ -123,7 +101,7 @@ export function AuthProvider({ children }) {
       window.removeEventListener('auth:session-updated', handleSessionUpdated);
       window.removeEventListener('storage', handleStorageSync);
     };
-  }, [initializeAuth, refreshHostedTestingStatus]);
+  }, [initializeAuth]);
 
   const login = async ({ email, password }) => {
     const res = await authService.login({ email, password });
@@ -182,12 +160,12 @@ export function AuthProvider({ children }) {
     return authService.claimApplication({ referenceNumber, verificationKey });
   };
 
-  const requestLoginOtp = async (phone) => {
-    return authService.requestLoginOtp(phone);
+  const requestLoginOtp = async (email) => {
+    return authService.requestLoginOtp(email);
   };
 
-  const verifyLoginOtp = async ({ phone, code }) => {
-    const res = await authService.verifyLoginOtp({ phone, code });
+  const verifyLoginOtp = async ({ email, code }) => {
+    const res = await authService.verifyLoginOtp({ email, code });
     const loggedUser = res?.user || customerTokenStore.getUser();
     if (loggedUser) {
       setUser(loggedUser);
@@ -208,9 +186,7 @@ export function AuthProvider({ children }) {
     refreshProfile,
     claimApplication,
     requestLoginOtp,
-    verifyLoginOtp,
-    hostedTestingStatus,
-    refreshHostedTestingStatus
+    verifyLoginOtp
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

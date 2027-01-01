@@ -776,7 +776,9 @@ export default function AdminDocumentationPage() {
                         <td className="py-3 px-3.5 font-bold text-[#082B61]">{ord.serviceTitle}</td>
                         <td className="py-3 px-3.5">
                           <div className="font-bold text-[#082B61]">{ord.applicant?.name}</div>
-                          <div className="text-[11px] text-slate-500">{ord.applicant?.phone} {ord.applicant?.email ? `• ${ord.applicant.email}` : ''}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {ord.applicant?.email || '—'}{ord.applicant?.phone ? ` • ${ord.applicant.phone}` : ''}
+                          </div>
                         </td>
                         <td className="py-3 px-3.5">
                           <div className="font-bold text-[#082B61]">₹{Number(total).toLocaleString('en-IN')}</div>
@@ -1868,7 +1870,7 @@ export default function AdminDocumentationPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
               <div><span className="text-[10px] text-slate-400 block">Applicant</span><strong>{selectedOrder.applicant?.name}</strong></div>
-              <div><span className="text-[10px] text-slate-400 block">Phone / Email</span><strong>{selectedOrder.applicant?.phone} {selectedOrder.applicant?.email ? `• ${selectedOrder.applicant.email}` : ''}</strong></div>
+              <div><span className="text-[10px] text-slate-400 block">Email / Contact Phone</span><strong>{selectedOrder.applicant?.email || '—'}{selectedOrder.applicant?.phone ? ` • ${selectedOrder.applicant.phone}` : ''}</strong></div>
               <div>
                 <span className="text-[10px] text-slate-400 block">Payment / Config Snapshot</span>
                 <strong>{selectedOrder.paymentStatus || 'LEGACY'} • v{selectedOrder.configVersionSnapshot || 1}</strong>

@@ -20,7 +20,6 @@ import {
   uploadDocumentationDeliverable
 } from '../controllers/documentationRequest.controller.js';
 import { authenticate, authorize } from '../middleware/auth.middleware.js';
-import { requireHostedTestAccessIfEnabled } from '../middleware/hostedTesting.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
 import { flexibleUploadMiddleware } from '../middleware/upload.middleware.js';
 import { uploadLimiter } from '../middleware/rateLimiter.middleware.js';
@@ -43,12 +42,12 @@ const router = Router();
 // (Must precede /:idOrSlug route!)
 // ==========================================
 router.post('/requests/quote', validate(documentationQuoteSchema), quoteDocumentationRequest);
-router.post('/requests', authenticate, requireHostedTestAccessIfEnabled, validate(createDocumentationRequestSchema), createDocumentationRequest);
+router.post('/requests', authenticate, validate(createDocumentationRequestSchema), createDocumentationRequest);
 router.get('/requests/my', authenticate, getMyDocumentationRequests);
 router.get('/requests', authenticate, authorize(ROLES.ADMIN), getAllDocumentationRequests);
 router.get('/requests/:id', authenticate, getDocumentationRequestById);
 router.get('/requests/:id/documents', authenticate, getDocumentationRequestDocuments);
-router.post('/requests/:id/corrections', authenticate, requireHostedTestAccessIfEnabled, validate(submitDocumentationCorrectionSchema), submitDocumentationCorrection);
+router.post('/requests/:id/corrections', authenticate, validate(submitDocumentationCorrectionSchema), submitDocumentationCorrection);
 router.patch('/requests/:id/corrections', authenticate, authorize(ROLES.ADMIN), validate(documentationCorrectionRequestSchema), requestDocumentationCorrections);
 router.patch('/requests/:id/status', authenticate, authorize(ROLES.ADMIN), validate(updateDocumentationRequestStatusSchema), updateDocumentationRequestStatus);
 router.post('/requests/:id/deliverable', authenticate, authorize(ROLES.ADMIN), uploadLimiter, flexibleUploadMiddleware, uploadDocumentationDeliverable);

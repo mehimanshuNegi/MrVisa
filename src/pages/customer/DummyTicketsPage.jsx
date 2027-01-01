@@ -483,7 +483,10 @@ export default function DummyTicketsPage() {
       errors.phone = phoneCheck.error || 'Please enter a valid mobile number';
     }
 
-    if (contact.email?.trim()) {
+    if (!contact.email?.trim()) {
+      errors.email = 'Email address is required for verification and itinerary updates';
+      setEmailValid(false);
+    } else {
       const emailCheck = validateEmail(contact.email);
       if (!emailCheck.isValid) {
         errors.email = emailCheck.error;
@@ -684,11 +687,17 @@ export default function DummyTicketsPage() {
 
   const handleSendOtp = async () => {
     setOtpError('');
+    const targetEmail = contact.email.trim().toLowerCase();
+    const emailCheck = validateEmail(targetEmail);
+    if (!emailCheck.isValid) {
+      setOtpError(emailCheck.error || 'Please enter a valid email address.');
+      return;
+    }
     setOtpLoading(true);
     try {
       await authService.sendVerificationOtp({
-        target: fullPhoneTarget,
-        type: 'PHONE',
+        target: targetEmail,
+        type: 'EMAIL',
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId,
         serviceType: 'DUMMY_TICKET'
@@ -710,22 +719,24 @@ export default function DummyTicketsPage() {
       return;
     }
     setOtpLoading(true);
+    const targetEmail = contact.email.trim().toLowerCase();
     try {
       const leadName = `${travellers[0]?.firstName || ''} ${travellers[0]?.lastName || ''}`.trim();
       const verifyRes = await authService.verifyOtp({
-        target: fullPhoneTarget,
-        type: 'PHONE',
+        target: targetEmail,
+        type: 'EMAIL',
         code: otpCode.trim(),
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId,
         serviceType: 'DUMMY_TICKET',
         applicantName: leadName,
         contactName: leadName,
-        applicantEmail: contact.email.trim()
+        applicantPhone: fullPhoneTarget,
+        applicantEmail: targetEmail
       });
       const token = verifyRes?.verificationToken;
       if (!token) throw new Error('Verification proof was not returned.');
-      setVerifiedTokenState({ phone: fullPhoneTarget, token });
+      setVerifiedTokenState({ email: targetEmail, token });
       setOtpModalOpen(false);
       await refreshProfile?.();
       await applicationService.claimApplicationDraft({
@@ -756,7 +767,7 @@ export default function DummyTicketsPage() {
       return;
     }
 
-    if (createdOrder || (verifiedTokenState.token && verifiedTokenState.phone === fullPhoneTarget)) {
+    if (createdOrder || (verifiedTokenState.token && verifiedTokenState.email === contact.email.trim().toLowerCase())) {
       await finalizeBookingAndPay(verifiedTokenState.token);
       return;
     }
@@ -1746,15 +1757,15 @@ export default function DummyTicketsPage() {
         </form>
       </div>
 
-      {/* Mobile OTP Verification Modal */}
+      {/* Email OTP Verification Modal */}
       {otpModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs px-4">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-xl border border-slate-200 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-lg font-extrabold text-[#082B61]">Verify Your Mobile Number</h3>
+                <h3 className="text-lg font-extrabold text-[#082B61]">Verify Your Email Address</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Enter the 6-digit verification code sent to <strong className="text-[#082B61]">{fullPhoneTarget}</strong>
+                  Enter the 6-digit verification code sent to <strong className="text-[#082B61]">{contact.email}</strong>
                 </p>
               </div>
               <button
@@ -1779,12 +1790,12 @@ export default function DummyTicketsPage() {
                 maxLength={6}
                 value={otpCode}
                 onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="Enter 6-digit OTP"
+                placeholder="Enter 6-digit code"
                 className="w-full px-4 py-3 rounded-xl border border-slate-300 text-center text-lg tracking-[0.4em] font-mono font-bold text-[#082B61] focus:outline-none focus:border-[#2563EB]"
               />
 
               <p className="text-[11px] text-slate-500 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200/70">
-                Your verified mobile number will be used to securely access your NimuFly account and manage your applications. If you don't have an account, we'll create one automatically.
+                Your verified email address will be used to securely access your NimuFly account and receive booking updates. If you don't have an account, we'll create one automatically.
               </p>
 
               <div className="flex items-center justify-between text-xs">
@@ -1794,7 +1805,7 @@ export default function DummyTicketsPage() {
                   onClick={handleSendOtp}
                   className="font-bold text-[#2563EB] hover:underline disabled:text-slate-400 cursor-pointer"
                 >
-                  {otpCooldown > 0 ? `Resend in ${otpCooldown}s` : (otpSent ? 'Resend OTP' : 'Send OTP')}
+                  {otpCooldown > 0 ? `Resend in ${otpCooldown}s` : (otpSent ? 'Resend Code' : 'Send Code')}
                 </button>
                 <button
                   type="submit"

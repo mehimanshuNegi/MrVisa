@@ -73,18 +73,18 @@ export const FORBIDDEN_PLACEHOLDER_PATTERNS = [
 
 export const MANDATORY_SECURITY_COMMS = Object.freeze([
   {
-    key: 'LOGIN_CHECKOUT_OTP',
-    label: 'Login & Checkout OTP Verification',
-    channels: ['SMS'],
-    managedBy: 'auth.service.js / sms.service.js',
-    note: 'Always enforced for authentication and checkout ownership verification. Cannot be disabled from Notifications.'
+    key: 'EMAIL_OTP_AUTH_CHECKOUT',
+    label: 'Email OTP Verification (Registration, Login, Checkout & Email Change)',
+    channels: ['EMAIL'],
+    managedBy: 'auth.service.js / verification.service.js / email.service.js',
+    note: 'Always enforced via Resend for account security, checkout ownership, and verified email changes. Cannot be disabled.'
   },
   {
     key: 'EMAIL_VERIFICATION',
     label: 'Account Email Verification Link',
     channels: ['EMAIL'],
     managedBy: 'auth.service.js / email.service.js',
-    note: 'Always enforced when verifying customer email addresses.'
+    note: 'Available for email address verification links and resends.'
   },
   {
     key: 'PASSWORD_RESET',
@@ -101,7 +101,7 @@ export const EVENT_METADATA = Object.freeze({
     description: 'Sent when a visa, documentation, or flight reservation order is created.',
     services: ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET'],
     defaultEmail: true,
-    defaultSms: true
+    defaultSms: false
   },
   [NOTIFICATION_EVENTS.PAYMENT_SUCCESSFUL]: {
     label: 'Payment Successful',
@@ -112,9 +112,9 @@ export const EVENT_METADATA = Object.freeze({
   },
   [NOTIFICATION_EVENTS.DOCUMENTS_UNDER_REVIEW]: {
     label: 'Documents Under Review',
-    description: 'Sent when submitted documents enter specialist verification.',
+    description: 'Optional status update when submitted documents enter specialist verification (disabled by default to conserve email quota).',
     services: ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET'],
-    defaultEmail: true,
+    defaultEmail: false,
     defaultSms: false
   },
   [NOTIFICATION_EVENTS.DOCUMENT_REUPLOAD_REQUIRED]: {
@@ -122,20 +122,20 @@ export const EVENT_METADATA = Object.freeze({
     description: 'Sent when a supporting document is marked as needing replacement.',
     services: ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET'],
     defaultEmail: true,
-    defaultSms: true
+    defaultSms: false
   },
   [NOTIFICATION_EVENTS.ADDITIONAL_INFO_REQUIRED]: {
     label: 'Additional Information Required',
     description: 'Sent when a correction or clarification is requested on an application.',
     services: ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET'],
     defaultEmail: true,
-    defaultSms: true
+    defaultSms: false
   },
   [NOTIFICATION_EVENTS.APPLICATION_PROCESSING_STARTED]: {
     label: 'Application Processing Started',
-    description: 'Sent when processing begins after verification.',
+    description: 'Optional status update when processing begins (disabled by default to conserve email quota).',
     services: ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET'],
-    defaultEmail: true,
+    defaultEmail: false,
     defaultSms: false
   },
   [NOTIFICATION_EVENTS.VISA_APPROVED]: {
@@ -143,27 +143,27 @@ export const EVENT_METADATA = Object.freeze({
     description: 'Sent when a visa application status moves to APPROVED.',
     services: ['VISA'],
     defaultEmail: true,
-    defaultSms: true
+    defaultSms: false
   },
   [NOTIFICATION_EVENTS.VISA_REJECTED]: {
     label: 'Visa Rejected',
     description: 'Sent with neutral wording directing the customer to their account (never includes sensitive rejection reasons).',
     services: ['VISA'],
     defaultEmail: true,
-    defaultSms: true
+    defaultSms: false
   },
   [NOTIFICATION_EVENTS.VISA_ISSUED]: {
     label: 'Visa Issued',
     description: 'Sent strictly after existing official issuance requirements are satisfied.',
     services: ['VISA'],
     defaultEmail: true,
-    defaultSms: true
+    defaultSms: false
   },
   [NOTIFICATION_EVENTS.APPLICATION_COMPLETED]: {
     label: 'Application Completed',
-    description: 'Sent when an application or service order is marked completed.',
+    description: 'Optional completion notice (disabled by default to conserve email quota).',
     services: ['VISA', 'DOCUMENTATION', 'DUMMY_TICKET'],
-    defaultEmail: true,
+    defaultEmail: false,
     defaultSms: false
   },
   [NOTIFICATION_EVENTS.SERVICE_DELIVERABLE_AVAILABLE]: {
@@ -171,7 +171,7 @@ export const EVENT_METADATA = Object.freeze({
     description: 'Sent when a final documentation PDF or flight itinerary PDF is ready inside the customer account.',
     services: ['DOCUMENTATION', 'DUMMY_TICKET'],
     defaultEmail: true,
-    defaultSms: true
+    defaultSms: false
   }
 });
 
@@ -297,7 +297,7 @@ export function renderBrandedEmailHtml({ heading, bodyHtml, variables = {}, acco
           </tr>
           <tr>
             <td style="background:#F8FAFC;border-top:1px solid #E2E8F0;padding:16px 28px;font-size:11px;color:#64748B;">
-              NimuFly — On time, every time. &bull; Automated service notification. Please do not reply with sensitive documents or payment details.
+              NimuFly — On time, every time. &bull; Automated service notification. Need help? Contact <a href="mailto:support@nimufly.com" style="color:#2563EB;text-decoration:none;">support@nimufly.com</a>.
             </td>
           </tr>
         </table>

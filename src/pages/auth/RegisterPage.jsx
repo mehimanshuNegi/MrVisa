@@ -36,8 +36,8 @@ export default function RegisterPage() {
     nationality: 'Indian'
   });
   const [emailValid, setEmailValid] = useState(false);
-  const [isPhoneVerified, setIsPhoneVerified] = useState(false);
-  const [phoneToken, setPhoneToken] = useState('');
+  const [isEmailVerified, setIsEmailVerified] = useState(false);
+  const [emailVerificationToken, setEmailVerificationToken] = useState('');
 
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
@@ -106,10 +106,8 @@ export default function RegisterPage() {
     }
     if (field === 'email') {
       setEmailValid(false);
-    }
-    if (field === 'phone') {
-      setIsPhoneVerified(false);
-      setPhoneToken('');
+      setIsEmailVerified(false);
+      setEmailVerificationToken('');
     }
     if (error) setError('');
     if (fieldErrors[field] && field !== 'name') {
@@ -153,6 +151,9 @@ export default function RegisterPage() {
       setEmailValid(false);
     } else {
       setEmailValid(true);
+      if (!isEmailVerified || !emailVerificationToken) {
+        errors.email = 'Please click Verify next to your email address and enter the 6-digit code.';
+      }
     }
     if (!formData.password || formData.password.length < 8) {
       errors.password = 'Password must be at least 8 characters long';
@@ -183,6 +184,7 @@ export default function RegisterPage() {
         phone: formData.phone.trim(),
         password: formData.password,
         confirmPassword: formData.confirmPassword,
+        verificationToken: emailVerificationToken,
         nationality: formData.nationality
       });
       navigate('/account', { replace: true });
@@ -262,6 +264,28 @@ export default function RegisterPage() {
               <label className="block text-xs font-bold text-[#082B61]">
                 Email Address
               </label>
+              {formData.email && (
+                <VerifiedFieldBadge
+                  target={formData.email}
+                  type="EMAIL"
+                  purpose="REGISTER_OTP"
+                  isVerified={isEmailVerified}
+                  onVerified={({ verificationToken }) => {
+                    setIsEmailVerified(true);
+                    setEmailVerificationToken(verificationToken);
+                    setEmailValid(true);
+                    setFieldErrors((prev) => {
+                      const next = { ...prev };
+                      delete next.email;
+                      return next;
+                    });
+                  }}
+                  onInvalidate={() => {
+                    setIsEmailVerified(false);
+                    setEmailVerificationToken('');
+                  }}
+                />
+              )}
             </div>
             <div className="relative">
               <input
@@ -275,43 +299,32 @@ export default function RegisterPage() {
                 className={`w-full pl-10 pr-9 py-2.5 rounded-xl border text-xs sm:text-sm font-medium transition-all outline-none ${
                   fieldErrors.email
                     ? 'border-red-400 bg-red-50/15 focus:ring-2 focus:ring-red-100'
-                    : emailValid
+                    : isEmailVerified || emailValid
                     ? 'border-emerald-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100'
                     : 'border-slate-200 hover:border-slate-300 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15'
                 }`}
               />
               <Mail size={16} className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              {emailValid && !fieldErrors.email ? (
+              {(isEmailVerified || emailValid) && !fieldErrors.email ? (
                 <CheckCircle2 size={16} className="text-emerald-500 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               ) : fieldErrors.email ? (
                 <AlertCircle size={16} className="text-red-500 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               ) : null}
             </div>
-            {fieldErrors.email && (
+            {fieldErrors.email ? (
               <span className="text-[11px] font-bold text-red-600 mt-1 block">{fieldErrors.email}</span>
-            )}
+            ) : !isEmailVerified ? (
+              <span className="text-[11px] text-slate-400 font-medium mt-1 block">
+                Enter your email and click Verify to receive a 6-digit code.
+              </span>
+            ) : null}
           </div>
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="block text-xs font-bold text-[#082B61]">
-                Phone Number <span className="text-slate-400 font-normal">(Optional)</span>
+                Phone Number <span className="text-slate-400 font-normal">(Contact only, optional)</span>
               </label>
-              {formData.phone && (
-                <VerifiedFieldBadge
-                  target={formData.phone}
-                  type="PHONE"
-                  isVerified={isPhoneVerified}
-                  onVerified={({ verificationToken }) => {
-                    setIsPhoneVerified(true);
-                    setPhoneToken(verificationToken);
-                  }}
-                  onInvalidate={() => {
-                    setIsPhoneVerified(false);
-                    setPhoneToken('');
-                  }}
-                />
-              )}
             </div>
             <div className="relative">
               <input
@@ -320,11 +333,7 @@ export default function RegisterPage() {
                 value={formData.phone}
                 onChange={(e) => handleChange('phone', e.target.value)}
                 placeholder="+91 98765 43210"
-                className={`w-full pl-10 pr-3.5 py-2.5 rounded-xl border outline-none text-xs sm:text-sm font-medium transition-all ${
-                  isPhoneVerified
-                    ? 'border-emerald-400 focus:border-emerald-600'
-                    : 'border-slate-200 hover:border-slate-300 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15'
-                }`}
+                className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 hover:border-slate-300 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15 outline-none text-xs sm:text-sm font-medium transition-all"
               />
               <Phone size={16} className="text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             </div>

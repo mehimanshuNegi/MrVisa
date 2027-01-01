@@ -21,7 +21,6 @@ import {
   deleteDummyTicketRequest
 } from '../controllers/dummyTicketRequest.controller.js';
 import { authenticate, authorize } from '../middleware/auth.middleware.js';
-import { requireHostedTestAccessIfEnabled } from '../middleware/hostedTesting.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
 import { flexibleUploadMiddleware } from '../middleware/upload.middleware.js';
 import { uploadLimiter } from '../middleware/rateLimiter.middleware.js';
@@ -44,12 +43,12 @@ const router = Router();
 // (Must precede /:idOrSlug route!)
 // ==========================================
 router.post('/requests/quote', validate(dummyTicketQuoteSchema), quoteDummyTicketRequest);
-router.post('/requests', authenticate, requireHostedTestAccessIfEnabled, validate(createDummyTicketRequestSchema), createDummyTicketRequest);
+router.post('/requests', authenticate, validate(createDummyTicketRequestSchema), createDummyTicketRequest);
 router.get('/requests/my', authenticate, getMyDummyTicketRequests);
 router.get('/requests', authenticate, authorize(ROLES.ADMIN), getAllDummyTicketRequests);
 router.get('/requests/:id', authenticate, getDummyTicketRequestById);
 router.get('/requests/:id/documents', authenticate, getDummyTicketRequestDocuments);
-router.post('/requests/:id/corrections', authenticate, requireHostedTestAccessIfEnabled, validate(submitDummyTicketCorrectionSchema), submitDummyTicketCorrection);
+router.post('/requests/:id/corrections', authenticate, validate(submitDummyTicketCorrectionSchema), submitDummyTicketCorrection);
 router.patch('/requests/:id/corrections', authenticate, authorize(ROLES.ADMIN), validate(dummyTicketCorrectionRequestSchema), requestDummyTicketCorrections);
 router.patch('/requests/:id/status', authenticate, authorize(ROLES.ADMIN), validate(updateDummyTicketStatusSchema), updateDummyTicketRequestStatus);
 router.post('/requests/:id/deliverable', authenticate, authorize(ROLES.ADMIN), uploadLimiter, flexibleUploadMiddleware, uploadDummyTicketDeliverable);

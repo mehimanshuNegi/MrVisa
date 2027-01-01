@@ -4,7 +4,8 @@ import { authService } from '../../services';
 
 export default function VerifiedFieldBadge({
   target = '',
-  type = 'EMAIL', // 'EMAIL' | 'PHONE'
+  type = 'EMAIL',
+  purpose = 'PROFILE_VERIFY',
   isVerified = false,
   onVerified,
   onInvalidate,
@@ -58,7 +59,8 @@ export default function VerifiedFieldBadge({
     try {
       const res = await authService.sendVerificationOtp({
         target: target.trim(),
-        type
+        type,
+        purpose
       });
       setSuccessMsg(res.message || 'Verification code sent!');
       setCooldown(res.cooldownSeconds || 60);
@@ -90,6 +92,7 @@ export default function VerifiedFieldBadge({
       const res = await authService.verifyOtp({
         target: target.trim(),
         type,
+        purpose,
         code: otp.trim()
       });
 

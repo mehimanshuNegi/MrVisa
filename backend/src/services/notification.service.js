@@ -6,8 +6,11 @@ import { NotificationLog } from '../models/NotificationLog.js';
 import { Application } from '../models/Application.js';
 import { DocumentationRequest } from '../models/DocumentationRequest.js';
 import { DummyTicketRequest } from '../models/DummyTicketRequest.js';
+import { Payment } from '../models/Payment.js';
+import { User } from '../models/User.js';
 import { auditService } from './audit.service.js';
 import { emailService } from './email.service.js';
+import { emailQuotaService } from './emailQuota.service.js';
 import { smsService } from './sms.service.js';
 import { env } from '../config/environment.js';
 import { logger } from '../utils/logger.js';
@@ -197,14 +200,19 @@ class Msg91SmsAdapter {
 class ResendEmailAdapter {
   getConfigStatus() {
     const hasApiKey = Boolean(String(process.env.RESEND_API_KEY || '').trim());
-    const hasFrom = Boolean(String(process.env.EMAIL_FROM || '').trim());
+    const fromAddr = String(process.env.EMAIL_FROM || env.EMAIL_FROM || 'NimuFly <notifications@updates.nimufly.com>').trim();
+    const replyToAddr = String(process.env.EMAIL_REPLY_TO || env.EMAIL_REPLY_TO || 'support@nimufly.com').trim();
     return {
       provider: 'RESEND',
       configured: hasApiKey,
-      fromConfigured: hasFrom,
+      fromConfigured: Boolean(String(process.env.EMAIL_FROM || '').trim()),
+      from: fromAddr,
+      replyTo: replyToAddr,
+      dailyLimit: env.EMAIL_DAILY_LIMIT,
+      monthlyLimit: env.EMAIL_MONTHLY_LIMIT,
+      authReserveDaily: env.EMAIL_AUTH_RESERVE_DAILY,
       missingEnvVars: [
-        ...(!hasApiKey ? ['RESEND_API_KEY'] : []),
-        ...(!hasFrom ? ['EMAIL_FROM (optional default)'] : [])
+        ...(!hasApiKey ? ['RESEND_API_KEY'] : [])
       ]
     };
   }
@@ -229,8 +237,19 @@ class ResendEmailAdapter {
       };
     }
 
+    const quota = await emailQuotaService.reserve({ priority: 'notification' });
+    if (!quota.allowed) {
+      return {
+        status: NOTIFICATION_DELIVERY_STATUS.SKIPPED,
+        isRetryable: false,
+        provider: 'RESEND',
+        failureReason: quota.reason || 'Notification email quota reached.'
+      };
+    }
+
+    let res;
     try {
-      const res = await fetch('https://api.resend.com/emails', {
+      res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -238,7 +257,8 @@ class ResendEmailAdapter {
           ...(idempotencyKey ? { 'Idempotency-Key': String(idempotencyKey).slice(0, 128) } : {})
         },
         body: JSON.stringify({
-          from: String(process.env.EMAIL_FROM || 'NimuFly <noreply@nimufly.com>').trim(),
+          from: status.from,
+          reply_to: status.replyTo,
           to: [cleanTo],
           subject,
           html,
@@ -249,6 +269,7 @@ class ResendEmailAdapter {
 
       const data = await res.json().catch(() => ({}));
       if (res.status === 429) {
+        await emailQuotaService.release(quota.reservation);
         return {
           status: NOTIFICATION_DELIVERY_STATUS.FAILED,
           isRetryable: true,
@@ -257,7 +278,7 @@ class ResendEmailAdapter {
         };
       }
       if (res.status >= 500) {
-        // Conservative fail-closed: treat ambiguous 5xx as UNCERTAIN unless provider guarantees delivery state
+        // Keep quota slot consumed on ambiguous 5xx outcomes where Resend may have sent the message
         return {
           status: NOTIFICATION_DELIVERY_STATUS.UNCERTAIN,
           isRetryable: false,
@@ -268,6 +289,7 @@ class ResendEmailAdapter {
         };
       }
       if (!res.ok) {
+        await emailQuotaService.release(quota.reservation);
         return {
           status: NOTIFICATION_DELIVERY_STATUS.FAILED,
           isRetryable: false,
@@ -283,6 +305,9 @@ class ResendEmailAdapter {
       };
     } catch (err) {
       const uncertain = isTimeoutOrAmbiguousError(err);
+      if (!uncertain) {
+        await emailQuotaService.release(quota.reservation);
+      }
       return {
         status: uncertain ? NOTIFICATION_DELIVERY_STATUS.UNCERTAIN : NOTIFICATION_DELIVERY_STATUS.FAILED,
         isRetryable: !uncertain,
@@ -309,23 +334,29 @@ class NotificationService {
   }
 
   isLiveEnvironmentAuthorized() {
-    return env.NOTIFICATION_ALLOW_LIVE_DELIVERY === true && !env.HOSTED_TEST_MODE;
+    return env.NOTIFICATION_ALLOW_LIVE_DELIVERY === true;
+  }
+
+  async getEmailQuotaUsage(now = new Date()) {
+    return emailQuotaService.getUsage(now);
   }
 
   getProviderStatus() {
     const sms = this.smsAdapter.getConfigStatus();
     const email = this.emailAdapter.getConfigStatus();
-    const envMode = String(env.NOTIFICATION_DELIVERY_MODE || 'SIMULATION').toUpperCase();
-    const hostedTestModeBlocked = Boolean(env.HOSTED_TEST_MODE);
+    const envMode = String(env.NOTIFICATION_DELIVERY_MODE || 'LIVE').toUpperCase();
     const liveEnvAuthorized = Boolean(env.NOTIFICATION_ALLOW_LIVE_DELIVERY);
+    const smsEnabled = Boolean(env.SMS_ENABLED);
     return {
       envDefaultMode: envMode === 'LIVE' ? 'LIVE' : 'SIMULATION',
       liveEnvAuthorized,
-      hostedTestModeBlocked,
-      liveDeliveryPermitted: liveEnvAuthorized && !hostedTestModeBlocked,
+      liveDeliveryPermitted: liveEnvAuthorized,
+      smsEnabled,
       sms: {
         ...sms,
-        otpProviderActive: Boolean(smsService.isConfigured())
+        enabled: smsEnabled,
+        futureScope: true,
+        otpProviderActive: Boolean(smsEnabled && smsService.isConfigured())
       },
       email: {
         ...email,
@@ -337,11 +368,11 @@ class NotificationService {
   async _getSettingsDoc() {
     const fallback = {
       key: 'default',
-      deliveryMode: String(env.NOTIFICATION_DELIVERY_MODE || 'SIMULATION').toUpperCase() === 'LIVE' ? 'LIVE' : 'SIMULATION',
+      deliveryMode: this.isLiveEnvironmentAuthorized() ? 'LIVE' : 'SIMULATION',
       automationRules: DEFAULT_AUTOMATION_RULES.map((r) => ({
         event: r.event,
         emailEnabled: r.emailEnabled,
-        smsEnabled: r.smsEnabled
+        smsEnabled: false
       }))
     };
 
@@ -358,7 +389,7 @@ class NotificationService {
           return {
             event: def.event,
             emailEnabled: saved ? Boolean(saved.emailEnabled) : def.emailEnabled,
-            smsEnabled: saved ? Boolean(saved.smsEnabled) : def.smsEnabled
+            smsEnabled: env.SMS_ENABLED ? (saved ? Boolean(saved.smsEnabled) : def.smsEnabled) : false
           };
         })
       };
@@ -414,6 +445,7 @@ class NotificationService {
     }
 
     if (channel === NOTIFICATION_CHANNELS.EMAIL) {
+      // Atomic slot reservation & reserve-buffer enforcement happen inside emailAdapter.send() via EmailQuotaService.
       const subject = renderSafeTemplateText(template.emailSubject, safeVars);
       const html = renderBrandedEmailHtml({
         heading: template.emailHeading || EVENT_METADATA[event]?.label || 'NimuFly Update',
@@ -462,6 +494,74 @@ class NotificationService {
     return new Date(Date.now() + RETRY_BACKOFF_MS[idx]);
   }
 
+  /**
+   * Central choke-point guard ensuring historical hosted-test accounts and orders tied solely
+   * to MOCK/synthetic test payments can NEVER trigger live customer notifications via ANY event
+   * or admin action in production, while leaving all historical records completely intact.
+   */
+  async _isHistoricalTestOrMockResource({ resourceType = '', resourceId = '' }) {
+    if (!isDbConnected() || !resourceId || !mongoose.Types.ObjectId.isValid(resourceId)) {
+      return { blocked: false, reason: '' };
+    }
+    const cleanType = String(resourceType || '').toUpperCase();
+    try {
+      let customerId = null;
+      let linkField = '';
+      if (cleanType === 'APPLICATION') {
+        const doc = await Application.findById(resourceId).select('customer').lean();
+        customerId = doc?.customer || null;
+        linkField = 'application';
+      } else if (cleanType === 'DOCUMENTATION_REQUEST') {
+        const doc = await DocumentationRequest.findById(resourceId).select('customer').lean();
+        customerId = doc?.customer || null;
+        linkField = 'documentationRequest';
+      } else if (cleanType === 'DUMMY_TICKET_REQUEST') {
+        const doc = await DummyTicketRequest.findById(resourceId).select('customer').lean();
+        customerId = doc?.customer || null;
+        linkField = 'dummyTicketRequest';
+      }
+
+      if (customerId) {
+        const owner = await User.findById(customerId).select('isHostedTestAccount').lean();
+        if (owner?.isHostedTestAccount === true) {
+          return {
+            blocked: true,
+            reason: 'Historical hosted-testing account order; real notifications suppressed.'
+          };
+        }
+      }
+
+      if (env.NODE_ENV === 'production' && linkField) {
+        const [hasMockPayment, hasLiveRazorpayPayment] = await Promise.all([
+          Payment.exists({
+            [linkField]: resourceId,
+            $or: [
+              { paymentProvider: 'MOCK' },
+              { providerOrderId: /^order_mock_/ },
+              { 'metadata.isTestPayment': true }
+            ]
+          }),
+          Payment.exists({
+            [linkField]: resourceId,
+            paymentProvider: 'RAZORPAY',
+            status: 'SUCCESS',
+            providerOrderId: { $not: /^order_mock_/ },
+            'metadata.isTestPayment': { $ne: true }
+          })
+        ]);
+        if (hasMockPayment && !hasLiveRazorpayPayment) {
+          return {
+            blocked: true,
+            reason: 'Order associated with historical MOCK/test payment; real notifications suppressed.'
+          };
+        }
+      }
+    } catch (err) {
+      logger.warn('[NotificationService] Historical test-resource guard check notice:', err?.message);
+    }
+    return { blocked: false, reason: '' };
+  }
+
   async _deliverSingleChannel({
     event,
     serviceType,
@@ -474,6 +574,17 @@ class NotificationService {
     contextKey = '',
     existingLog = null
   }) {
+    // Hard-disable active SMS notification dispatch while SMS_ENABLED is false (future scope)
+    if (channel === NOTIFICATION_CHANNELS.SMS && !env.SMS_ENABLED) {
+      return { skipped: true, reason: 'SMS delivery is disabled (retained for future scope).' };
+    }
+
+    // Block real notifications for historical hosted-testing accounts or MOCK/test-payment orders across ALL events & admin actions
+    const testGuard = await this._isHistoricalTestOrMockResource({ resourceType, resourceId });
+    if (testGuard.blocked) {
+      return { skipped: true, reason: testGuard.reason };
+    }
+
     const settings = await this._getSettingsDoc();
     const rule = settings.automationRules.find((r) => r.event === event);
     const channelEnabled = channel === NOTIFICATION_CHANNELS.EMAIL
@@ -875,17 +986,21 @@ class NotificationService {
       }
     }
 
-    const approvedSmsTemplates = isDbConnected()
-      ? await NotificationTemplate.countDocuments({
-          channel: NOTIFICATION_CHANNELS.SMS,
-          dltApprovalStatus: DLT_APPROVAL_STATUS.APPROVED
-        }).catch(() => 0)
-      : 0;
+    const [approvedSmsTemplates, emailQuota] = await Promise.all([
+      isDbConnected()
+        ? NotificationTemplate.countDocuments({
+            channel: NOTIFICATION_CHANNELS.SMS,
+            dltApprovalStatus: DLT_APPROVAL_STATUS.APPROVED
+          }).catch(() => 0)
+        : 0,
+      this.getEmailQuotaUsage()
+    ]);
 
     return {
       deliveryMode: settings.deliveryMode,
       providers,
       stats,
+      emailQuota,
       approvedSmsTemplates,
       totalSupportedEvents: Object.keys(NOTIFICATION_EVENTS).length,
       allowlistedVariables: ALLOWLISTED_TEMPLATE_VARS,
@@ -1151,22 +1266,17 @@ class NotificationService {
   }
 
   async updateAutomationRules({ deliveryMode, automationRules }, adminUser, req = null) {
-    // Fail closed if admin requests LIVE delivery while env auth missing, HOSTED_TEST_MODE active, or providers unconfigured
+    // Fail closed if admin requests LIVE delivery while env auth missing or Resend unconfigured
     if (deliveryMode === 'LIVE') {
-      if (env.HOSTED_TEST_MODE) {
-        throw ApiError.badRequest(
-          'Cannot enable LIVE delivery mode while HOSTED_TEST_MODE is active. Hosted testing must never send real notifications.'
-        );
-      }
       if (!env.NOTIFICATION_ALLOW_LIVE_DELIVERY) {
         throw ApiError.badRequest(
           'Cannot enable LIVE delivery mode: explicit backend authorization (NOTIFICATION_ALLOW_LIVE_DELIVERY=true) is not set.'
         );
       }
       const p = this.getProviderStatus();
-      if (!p.email.configured && !p.sms.configured) {
+      if (!p.email.configured && !(p.smsEnabled && p.sms.configured)) {
         throw ApiError.badRequest(
-          'Cannot enable LIVE delivery mode: configure RESEND_API_KEY and/or MSG91_AUTH_KEY + MSG91_SENDER_ID on the backend first.'
+          'Cannot enable LIVE delivery mode: configure RESEND_API_KEY on the backend first.'
         );
       }
     }

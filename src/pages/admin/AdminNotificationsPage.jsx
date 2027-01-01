@@ -268,19 +268,23 @@ export default function AdminNotificationsPage() {
             <span>Notifications</span>
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Manage MSG91 SMS drafts, DLT approvals, Resend email templates, automation rules, and delivery logs.
+            Manage Resend email templates, delivery quota, automation rules, and delivery logs. SMS/DLT adapters remain preserved for future activation.
           </p>
         </div>
         <div className="flex items-center gap-2">
           <span
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-extrabold border ${
-              (overview?.deliveryMode || 'SIMULATION') === 'LIVE'
+              overview?.providers?.email?.configured && overview?.providers?.liveEnvAuthorized
                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                : 'bg-blue-50 text-[#2563EB] border-blue-200'
+                : 'bg-amber-50 text-amber-800 border-amber-200'
             }`}
           >
             <ShieldCheck size={14} />
-            <span>{(overview?.deliveryMode || 'SIMULATION') === 'LIVE' ? 'LIVE MODE' : 'SIMULATION MODE'}</span>
+            <span>
+              {overview?.providers?.email?.configured && overview?.providers?.liveEnvAuthorized
+                ? 'RESEND LIVE'
+                : 'DELIVERY PAUSED'}
+            </span>
           </span>
           <button
             type="button"
@@ -335,39 +339,7 @@ export default function AdminNotificationsPage() {
       {activeTab === 'overview' && overview && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* SMS Provider Card */}
-            <div className="bg-white border border-slate-200 rounded-3xl p-6 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-2xl bg-blue-50 text-[#2563EB] flex items-center justify-center">
-                    <MessageSquare size={18} />
-                  </div>
-                  <div>
-                    <h2 className="text-sm font-black text-[#082B61]">SMS Provider — MSG91</h2>
-                    <p className="text-xs text-slate-500">Requires DLT approval for live sends</p>
-                  </div>
-                </div>
-                <span
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${
-                    overview.providers?.sms?.configured
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : 'bg-amber-50 text-amber-800 border-amber-200'
-                  }`}
-                >
-                  {overview.providers?.sms?.configured ? 'Configured' : 'Not Connected'}
-                </span>
-              </div>
-              {overview.providers?.sms?.missingEnvVars?.length > 0 && (
-                <p className="text-xs text-slate-600 bg-slate-50 rounded-xl p-3 border border-slate-200/70">
-                  Missing backend env vars: <span className="font-mono font-bold">{overview.providers.sms.missingEnvVars.join(', ')}</span>
-                </p>
-              )}
-              <p className="text-xs text-slate-500">
-                Approved DLT templates: <strong className="text-[#082B61]">{overview.approvedSmsTemplates}</strong> / {overview.totalSupportedEvents}
-              </p>
-            </div>
-
-            {/* Email Provider Card */}
+            {/* Email Provider Card (Active Primary Channel) */}
             <div className="bg-white border border-slate-200 rounded-3xl p-6 space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
@@ -375,8 +347,8 @@ export default function AdminNotificationsPage() {
                     <Mail size={18} />
                   </div>
                   <div>
-                    <h2 className="text-sm font-black text-[#082B61]">Email Provider — Resend</h2>
-                    <p className="text-xs text-slate-500">Reuses existing Resend adapter configuration</p>
+                    <h2 className="text-sm font-black text-[#082B61]">Email Provider — Resend (Primary)</h2>
+                    <p className="text-xs text-slate-500">Sender: {overview.providers?.email?.from || 'NimuFly <notifications@updates.nimufly.com>'}</p>
                   </div>
                 </div>
                 <span
@@ -386,27 +358,57 @@ export default function AdminNotificationsPage() {
                       : 'bg-amber-50 text-amber-800 border-amber-200'
                   }`}
                 >
-                  {overview.providers?.email?.configured ? 'Configured' : 'Not Connected'}
+                  {overview.providers?.email?.configured ? 'Connected' : 'Not Connected'}
                 </span>
               </div>
               {overview.providers?.email?.missingEnvVars?.length > 0 && (
                 <p className="text-xs text-slate-600 bg-slate-50 rounded-xl p-3 border border-slate-200/70">
-                  Pending backend env vars: <span className="font-mono font-bold">{overview.providers.email.missingEnvVars.join(', ')}</span>
+                  Missing backend env vars: <span className="font-mono font-bold">{overview.providers.email.missingEnvVars.join(', ')}</span>
                 </p>
               )}
               <p className="text-xs text-slate-500">
-                Mode: <strong className="text-[#082B61]">{overview.deliveryMode}</strong> (never exposes API keys to the browser).
+                Reply-To: <strong className="text-[#082B61]">{overview.providers?.email?.replyTo || 'support@nimufly.com'}</strong>
               </p>
-              {overview.providers?.hostedTestModeBlocked && (
-                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5 font-semibold">
-                  HOSTED_TEST_MODE is active — live notification delivery is strictly locked off.
+              {!overview.providers?.liveEnvAuthorized && (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5 font-medium">
+                  Automated notification emails are paused by backend kill switch (<span className="font-mono font-bold">NOTIFICATION_ALLOW_LIVE_DELIVERY=false</span>).
                 </p>
               )}
-              {!overview.providers?.hostedTestModeBlocked && !overview.providers?.liveEnvAuthorized && (
-                <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-2.5">
-                  Requires backend env authorization <span className="font-mono font-bold">NOTIFICATION_ALLOW_LIVE_DELIVERY=true</span> before LIVE mode can be activated.
-                </p>
-              )}
+            </div>
+
+            {/* Resend Quota & Usage Card */}
+            <div className="bg-white border border-slate-200 rounded-3xl p-6 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-sm font-black text-[#082B61]">Email Usage &amp; Quota Protection</h2>
+                  <p className="text-xs text-slate-500">Reserves daily capacity for authentication &amp; checkout OTPs</p>
+                </div>
+                {(overview.emailQuota?.dailyNearLimit || overview.emailQuota?.monthlyNearLimit) && (
+                  <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                    Near Limit
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3">
+                  <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Sent Today</span>
+                  <span className="text-lg font-black text-[#082B61] mt-0.5 block">
+                    {overview.emailQuota?.sentToday ?? 0} / {overview.emailQuota?.notificationDailyBudget ?? 70}
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    +{overview.emailQuota?.authReserveDaily ?? 30} reserved for OTP (limit {overview.emailQuota?.dailyLimit ?? 100})
+                  </span>
+                </div>
+                <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3">
+                  <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Sent This Month</span>
+                  <span className="text-lg font-black text-[#082B61] mt-0.5 block">
+                    {overview.emailQuota?.sentThisMonth ?? 0} / {overview.emailQuota?.monthlyLimit ?? 3000}
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    {overview.emailQuota?.monthlyRemaining ?? 3000} remaining
+                  </span>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -415,16 +417,36 @@ export default function AdminNotificationsPage() {
             {[
               { label: 'Total Logs', value: overview.stats?.total || 0, color: 'text-[#082B61]' },
               { label: 'Sent (Live)', value: overview.stats?.sent || 0, color: 'text-emerald-700' },
-              { label: 'Simulated', value: overview.stats?.simulated || 0, color: 'text-[#2563EB]' },
               { label: 'Failed', value: overview.stats?.failed || 0, color: 'text-red-700' },
               { label: 'Uncertain', value: overview.stats?.uncertain || 0, color: 'text-amber-700' },
-              { label: 'Retry Eligible', value: overview.stats?.retryableFailed || 0, color: 'text-slate-700' }
+              { label: 'Retry Eligible', value: overview.stats?.retryableFailed || 0, color: 'text-slate-700' },
+              { label: 'Historical Simulated', value: overview.stats?.simulated || 0, color: 'text-slate-500' }
             ].map((card) => (
               <div key={card.label} className="bg-white border border-slate-200 rounded-2xl p-4">
                 <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">{card.label}</span>
                 <span className={`text-2xl font-black mt-1 block ${card.color}`}>{card.value}</span>
               </div>
             ))}
+          </div>
+
+          {/* Inactive SMS Future Scope Card */}
+          <div className="bg-slate-50 border border-slate-200 rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-2xl bg-white border border-slate-200 text-slate-400 flex items-center justify-center shrink-0">
+                <MessageSquare size={17} />
+              </div>
+              <div>
+                <h2 className="text-xs font-black text-[#082B61] uppercase tracking-wider">
+                  SMS Infrastructure (Inactive — Future Scope)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  MSG91, Fast2SMS, and Twilio adapters plus {overview.approvedSmsTemplates || 0} approved / {overview.totalSupportedEvents || 11} draft DLT templates are preserved disabled while email-first communication is active. Enable later with <span className="font-mono font-semibold">SMS_ENABLED=true</span>.
+                </p>
+              </div>
+            </div>
+            <span className="px-3 py-1 rounded-full text-[11px] font-bold bg-white text-slate-500 border border-slate-200 shrink-0 self-start sm:self-center">
+              Disabled
+            </span>
           </div>
         </div>
       )}
@@ -712,21 +734,12 @@ export default function AdminNotificationsPage() {
           <div className="bg-white border border-slate-200 rounded-3xl p-6 space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
-                <h2 className="text-base font-black text-[#082B61]">Delivery Mode &amp; Channel Automation</h2>
+                <h2 className="text-base font-black text-[#082B61]">Email Event Automation Rules</h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Configure Email and SMS channels independently per event. Live delivery stays blocked until provider credentials exist.
+                  Control which customer lifecycle emails are sent via Resend. Routine status updates default off to preserve email quota; SMS remains disabled (future scope).
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                <select
-                  aria-label="Global notification delivery mode"
-                  value={automation.deliveryMode}
-                  onChange={(e) => setAutomation((p) => ({ ...p, deliveryMode: e.target.value }))}
-                  className="px-3.5 py-2 rounded-full border border-slate-200 text-xs font-bold text-[#082B61] bg-white"
-                >
-                  <option value="SIMULATION">SIMULATION (Default)</option>
-                  <option value="LIVE">LIVE (Requires Provider Config)</option>
-                </select>
                 <button
                   type="button"
                   onClick={handleSaveAutomation}
@@ -745,7 +758,7 @@ export default function AdminNotificationsPage() {
                   <tr className="text-slate-400 uppercase tracking-wider border-b border-slate-100">
                     <th className="py-2.5 pr-4">Event</th>
                     <th className="py-2.5 px-3 text-center">Email</th>
-                    <th className="py-2.5 px-3 text-center">SMS</th>
+                    <th className="py-2.5 px-3 text-center">SMS (Future Scope)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -772,7 +785,8 @@ export default function AdminNotificationsPage() {
                         <input
                           type="checkbox"
                           aria-label={`Enable SMS for ${rule.label}`}
-                          checked={Boolean(rule.smsEnabled)}
+                          disabled={!overview?.providers?.smsEnabled}
+                          checked={Boolean(overview?.providers?.smsEnabled && rule.smsEnabled)}
                           onChange={(e) => {
                             const next = [...automation.automationRules];
                             next[idx] = { ...rule, smsEnabled: e.target.checked };
@@ -836,10 +850,11 @@ export default function AdminNotificationsPage() {
             >
               <option value="">All Statuses</option>
               <option value="SENT">SENT</option>
-              <option value="SIMULATED">SIMULATED</option>
               <option value="FAILED">FAILED</option>
+              <option value="SKIPPED">SKIPPED (Quota/Rule)</option>
               <option value="UNCERTAIN">UNCERTAIN</option>
               <option value="PENDING">PENDING</option>
+              <option value="SIMULATED">SIMULATED (Historical)</option>
             </select>
             <button
               type="button"

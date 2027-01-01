@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { User } from '../models/User.js';
 import { RefreshToken } from '../models/RefreshToken.js';
+import { VerificationCode } from '../models/VerificationCode.js';
 import { ApiError } from '../utils/apiError.js';
 import { env } from '../config/environment.js';
 import { ROLES } from '../constants/roles.js';
@@ -56,24 +57,46 @@ class AuthService {
   }
 
   /**
-   * Register a new customer
-   * Normalizes email, hashes password, assigns CUSTOMER role server-side,
-   * generates email verification token, and issues initial authentication session.
+   * Register a new customer (Email-First with required REGISTER_OTP proof from Resend)
+   * Normalizes email, consumes verified email OTP atomically, hashes password,
+   * assigns CUSTOMER role server-side, marks email verified, and issues session.
    */
-  async register({ name, email, phone, password, nationality, req = null }) {
+  async register({ name, email, phone, password, verificationToken, nationality, req = null }) {
     const cleanEmail = email.toLowerCase().trim();
+    const cleanToken = String(verificationToken || '').trim();
+    if (!cleanToken) {
+      throw ApiError.badRequest(
+        'Please verify your email address with the 6-digit verification code before creating an account.'
+      );
+    }
+
     const existing = await User.findOne({ email: cleanEmail });
     if (existing) {
       throw ApiError.conflict('An account with this email address already exists');
     }
 
-    // Generate single-use email verification token
-    const verificationToken = crypto.randomBytes(32).toString('hex');
-    const emailVerificationTokenHash = crypto
-      .createHash('sha256')
-      .update(verificationToken)
-      .digest('hex');
-    const emailVerificationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
+    const now = new Date();
+    const ownerToken = crypto.randomBytes(16).toString('hex');
+    const otpLock = await VerificationCode.findOneAndUpdate(
+      {
+        target: cleanEmail,
+        type: 'EMAIL',
+        purpose: 'REGISTER_OTP',
+        verificationToken: cleanToken,
+        hostedTestSimulated: { $ne: true },
+        status: 'VERIFIED',
+        expiresAt: { $gt: now }
+      },
+      {
+        $set: { status: 'FINALIZING', finalizingAt: now, finalizingOwnerToken: ownerToken }
+      },
+      { new: true }
+    );
+    if (!otpLock) {
+      throw ApiError.badRequest(
+        'Email verification code is invalid, expired, or has already been used. Please verify your email again.'
+      );
+    }
 
     let cleanPhone;
     if (phone && String(phone).trim()) {
@@ -81,24 +104,33 @@ class AuthService {
       cleanPhone = pCheck.isValid && pCheck.normalized ? pCheck.normalized : String(phone).trim();
     }
 
-    const user = await User.create({
-      name: name.trim(),
-      email: cleanEmail,
-      ...(cleanPhone ? { phone: cleanPhone } : {}),
-      passwordHash: password,
-      role: ROLES.CUSTOMER,
-      nationality: nationality || 'Indian',
-      isEmailVerified: false,
-      isPhoneVerified: false,
-      emailVerificationTokenHash,
-      emailVerificationExpiresAt
-    });
+    let user;
+    try {
+      user = await User.create({
+        name: name.trim(),
+        email: cleanEmail,
+        ...(cleanPhone ? { phone: cleanPhone } : {}),
+        passwordHash: password,
+        role: ROLES.CUSTOMER,
+        nationality: nationality || 'Indian',
+        authProvider: 'local',
+        accountOrigin: 'SELF_REGISTERED',
+        isEmailVerified: true,
+        emailVerifiedAt: now,
+        isPhoneVerified: false
+      });
 
-    // Send verification email via provider or log in simulated environment
-    await emailService.sendVerificationEmail({
-      user,
-      verificationToken
-    });
+      await VerificationCode.findOneAndUpdate(
+        { _id: otpLock._id, finalizingOwnerToken: ownerToken },
+        { $set: { status: 'CONSUMED', finalizingAt: null, finalizingOwnerToken: '' } }
+      );
+    } catch (err) {
+      await VerificationCode.findOneAndUpdate(
+        { _id: otpLock._id, finalizingOwnerToken: ownerToken },
+        { $set: { status: 'VERIFIED', finalizingAt: null, finalizingOwnerToken: '' } }
+      ).catch(() => {});
+      throw err;
+    }
 
     const { accessToken, refreshTokenValue, refreshExpiresAt, purpose } = this._generateTokens(user, { purpose: 'CUSTOMER' });
 
@@ -127,7 +159,7 @@ class AuthService {
         refreshToken: refreshTokenValue,
         expiresIn: env.JWT_ACCESS_EXPIRY
       },
-      verificationSent: true
+      emailVerified: true
     };
   }
 
@@ -408,7 +440,332 @@ class AuthService {
   }
 
   /**
-   * Finds eligible verified-phone customer account or provisions a passwordless customer account on checkout OTP
+   * Finds eligible email customer account or provisions a passwordless customer account on EMAIL CHECKOUT_OTP
+   */
+  async authenticateOrRegisterEmailCustomer({
+    email,
+    purpose = 'CHECKOUT_OTP',
+    applicantName = '',
+    contactName = '',
+    applicantPhone = '',
+    isThirdPartyBooking = false,
+    req = null
+  }) {
+    const emailCheck = validateEmail(email);
+    if (!emailCheck.isValid || !emailCheck.normalized) {
+      throw ApiError.badRequest(emailCheck.error || 'A valid email address is required.');
+    }
+    const normalizedEmail = emailCheck.normalized;
+
+    const existingUser = await User.findOne({ email: normalizedEmail });
+    if (existingUser) {
+      if (existingUser.role === ROLES.ADMIN || existingUser.role === ROLES.SUPER_ADMIN) {
+        throw ApiError.forbidden('Administrative accounts must sign in with email and password.');
+      }
+      if (!existingUser.isActive) {
+        throw ApiError.forbidden('Your account has been deactivated. Please contact customer support.');
+      }
+      if (!existingUser.isEmailVerified) {
+        existingUser.isEmailVerified = true;
+        existingUser.emailVerifiedAt = new Date();
+        await existingUser.save();
+      }
+      return this.issueSessionForUser(existingUser, {
+        isNewUser: false,
+        action: AUDIT_ACTIONS.LOGIN,
+        req
+      });
+    }
+
+    if (purpose === 'LOGIN_OTP') {
+      throw ApiError.notFound(
+        'No NimuFly account with this email address was found. Please create an account first.'
+      );
+    }
+
+    let resolvedName = '';
+    const candidateName = String(contactName || (!isThirdPartyBooking ? applicantName : '')).trim();
+    if (candidateName) {
+      const nameCheck = validateName(candidateName);
+      if (nameCheck.isValid && nameCheck.normalized) {
+        resolvedName = nameCheck.normalized;
+      }
+    }
+    const hasConfirmedName = Boolean(resolvedName);
+    if (!resolvedName) {
+      resolvedName = 'NimuFly Customer';
+    }
+
+    let normalizedPhone;
+    if (applicantPhone && String(applicantPhone).trim()) {
+      const pCheck = validatePhone(applicantPhone);
+      if (pCheck.isValid && pCheck.normalized) {
+        normalizedPhone = pCheck.normalized;
+      }
+    }
+
+    const createPayload = {
+      name: resolvedName,
+      email: normalizedEmail,
+      ...(normalizedPhone ? { phone: normalizedPhone } : {}),
+      role: ROLES.CUSTOMER,
+      authProvider: 'local',
+      accountOrigin: 'CHECKOUT_OTP',
+      isHostedTestAccount: false,
+      isEmailVerified: true,
+      emailVerifiedAt: new Date(),
+      isPhoneVerified: false,
+      isActive: true,
+      isProfileComplete: hasConfirmedName,
+      lastLoginAt: new Date()
+    };
+
+    let createdUser = null;
+    let isNewUser = true;
+    try {
+      createdUser = await User.create(createPayload);
+    } catch (err) {
+      if (err?.code === 11000) {
+        const concurrentUser = await User.findOne({ email: normalizedEmail });
+        if (concurrentUser) {
+          if (concurrentUser.role === ROLES.ADMIN || concurrentUser.role === ROLES.SUPER_ADMIN) {
+            throw ApiError.forbidden('Administrative accounts must sign in with email and password.');
+          }
+          if (!concurrentUser.isActive) {
+            throw ApiError.forbidden('Your account has been deactivated. Please contact customer support.');
+          }
+          createdUser = concurrentUser;
+          isNewUser = false;
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    return this.issueSessionForUser(createdUser, {
+      isNewUser,
+      action: isNewUser ? AUDIT_ACTIONS.CREATE : AUDIT_ACTIONS.LOGIN,
+      req
+    });
+  }
+
+  /**
+   * Verified email address change requiring:
+   * 1. Active authenticated session.
+   * 2. Recent reauthentication proof of the CURRENT account identity for ALL account types:
+   *    - Local password account: current password (or matching linked Google ID token).
+   *    - Google-only / passwordless OTP account: fresh verified `EMAIL_CHANGE_CURRENT_OTP` proof
+   *      bound to current account email OR fresh Google ID token matching `user.googleId` & `user.email`.
+   * 3. Unconsumed `EMAIL_CHANGE_OTP` proof bound to the NEW email address.
+   * 4. Revokes all prior refresh tokens, rotates `tokensInvalidatedAt`, issues a fresh session for
+   *    the caller, and sends a best-effort security alert to the previous email address.
+   */
+  async changeEmail({
+    userId,
+    newEmail,
+    verificationToken,
+    password = '',
+    currentEmailVerificationToken = '',
+    googleIdToken = '',
+    req = null
+  }) {
+    const emailCheck = validateEmail(newEmail);
+    if (!emailCheck.isValid || !emailCheck.normalized) {
+      throw ApiError.badRequest(emailCheck.error || 'Please provide a valid email address.');
+    }
+    const cleanNewEmail = emailCheck.normalized;
+    const cleanToken = String(verificationToken || '').trim();
+    const cleanCurrentToken = String(currentEmailVerificationToken || '').trim();
+    const cleanGoogleToken = String(googleIdToken || '').trim();
+    if (!cleanToken) {
+      throw ApiError.badRequest('Please verify your new email address with the 6-digit code first.');
+    }
+
+    const user = await User.findById(userId).select('+passwordHash');
+    if (!user || !user.isActive) {
+      throw ApiError.unauthorized('User account not found or deactivated.');
+    }
+    if (user.role === ROLES.ADMIN || user.role === ROLES.SUPER_ADMIN) {
+      throw ApiError.forbidden('Administrative email addresses cannot be changed from this endpoint.');
+    }
+    const previousEmail = String(user.email || '').trim().toLowerCase();
+    if (previousEmail === cleanNewEmail) {
+      throw ApiError.badRequest('New email address must be different from your current email address.');
+    }
+
+    // 1. Mandatory recent reauthentication of CURRENT identity across ALL account types
+    let reauthenticated = false;
+    let currentOtpLock = null;
+    const now = new Date();
+    const ownerTokenCurrent = crypto.randomBytes(16).toString('hex');
+
+    if (user.passwordHash && password) {
+      const passwordOk = await user.comparePassword(password);
+      if (!passwordOk) {
+        throw ApiError.unauthorized('Current password is incorrect.');
+      }
+      reauthenticated = true;
+    } else if (user.googleId && cleanGoogleToken) {
+      const googleProfile = await googleAuthService.verifyIdToken(cleanGoogleToken);
+      const gSub = String(googleProfile?.sub || '').trim();
+      const gEmail = String(googleProfile?.email || '').trim().toLowerCase();
+      if (!gSub || gSub !== user.googleId || (previousEmail && gEmail !== previousEmail)) {
+        throw ApiError.unauthorized('Google reauthentication did not match your current account.');
+      }
+      reauthenticated = true;
+    } else if (previousEmail && cleanCurrentToken) {
+      currentOtpLock = await VerificationCode.findOneAndUpdate(
+        {
+          target: previousEmail,
+          type: 'EMAIL',
+          purpose: 'EMAIL_CHANGE_CURRENT_OTP',
+          verificationToken: cleanCurrentToken,
+          hostedTestSimulated: { $ne: true },
+          status: 'VERIFIED',
+          expiresAt: { $gt: now }
+        },
+        {
+          $set: { status: 'FINALIZING', finalizingAt: now, finalizingOwnerToken: ownerTokenCurrent }
+        },
+        { new: true }
+      );
+      if (!currentOtpLock) {
+        throw ApiError.unauthorized('Current email verification code is invalid, expired, or already used.');
+      }
+      reauthenticated = true;
+    }
+
+    if (!reauthenticated) {
+      if (user.passwordHash) {
+        throw ApiError.badRequest('Please enter your current password to confirm this email change.');
+      }
+      throw ApiError.badRequest(
+        'Recent reauthentication is required to change your email. Please verify the 6-digit code sent to your current email address (or reauthenticate with Google).'
+      );
+    }
+
+    const owner = await User.findOne({ email: cleanNewEmail });
+    if (owner && owner._id.toString() !== user._id.toString()) {
+      if (currentOtpLock) {
+        await VerificationCode.findOneAndUpdate(
+          { _id: currentOtpLock._id, finalizingOwnerToken: ownerTokenCurrent },
+          { $set: { status: 'VERIFIED', finalizingAt: null, finalizingOwnerToken: '' } }
+        ).catch(() => {});
+      }
+      throw ApiError.conflict('This email address is already registered to another NimuFly account.');
+    }
+
+    const ownerToken = crypto.randomBytes(16).toString('hex');
+    const otpLock = await VerificationCode.findOneAndUpdate(
+      {
+        target: cleanNewEmail,
+        type: 'EMAIL',
+        purpose: 'EMAIL_CHANGE_OTP',
+        verificationToken: cleanToken,
+        hostedTestSimulated: { $ne: true },
+        status: 'VERIFIED',
+        expiresAt: { $gt: now }
+      },
+      {
+        $set: { status: 'FINALIZING', finalizingAt: now, finalizingOwnerToken: ownerToken }
+      },
+      { new: true }
+    );
+    if (!otpLock) {
+      if (currentOtpLock) {
+        await VerificationCode.findOneAndUpdate(
+          { _id: currentOtpLock._id, finalizingOwnerToken: ownerTokenCurrent },
+          { $set: { status: 'VERIFIED', finalizingAt: null, finalizingOwnerToken: '' } }
+        ).catch(() => {});
+      }
+      throw ApiError.badRequest('New email verification code is invalid, expired, or already used.');
+    }
+
+    try {
+      user.email = cleanNewEmail;
+      user.isEmailVerified = true;
+      user.emailVerifiedAt = now;
+      user.tokensInvalidatedAt = now;
+      await user.save();
+
+      await Promise.all([
+        VerificationCode.findOneAndUpdate(
+          { _id: otpLock._id, finalizingOwnerToken: ownerToken },
+          { $set: { status: 'CONSUMED', finalizingAt: null, finalizingOwnerToken: '' } }
+        ),
+        ...(currentOtpLock
+          ? [
+              VerificationCode.findOneAndUpdate(
+                { _id: currentOtpLock._id, finalizingOwnerToken: ownerTokenCurrent },
+                { $set: { status: 'CONSUMED', finalizingAt: null, finalizingOwnerToken: '' } }
+              )
+            ]
+          : []),
+        RefreshToken.updateMany(
+          { user: user._id, revokedAt: null },
+          { $set: { revokedAt: now } }
+        )
+      ]);
+    } catch (err) {
+      await Promise.all([
+        VerificationCode.findOneAndUpdate(
+          { _id: otpLock._id, finalizingOwnerToken: ownerToken },
+          { $set: { status: 'VERIFIED', finalizingAt: null, finalizingOwnerToken: '' } }
+        ).catch(() => {}),
+        ...(currentOtpLock
+          ? [
+              VerificationCode.findOneAndUpdate(
+                { _id: currentOtpLock._id, finalizingOwnerToken: ownerTokenCurrent },
+                { $set: { status: 'VERIFIED', finalizingAt: null, finalizingOwnerToken: '' } }
+              ).catch(() => {})
+            ]
+          : [])
+      ]);
+      if (err?.code === 11000) {
+        throw ApiError.conflict('This email address is already registered to another NimuFly account.');
+      }
+      throw err;
+    }
+
+    // Issue fresh session credentials for the reauthenticated owner while invalidating any older sessions
+    const freshSession = await this.issueSessionForUser(user, {
+      isNewUser: false,
+      action: AUDIT_ACTIONS.UPDATE,
+      req
+    });
+
+    await auditService.log({
+      actor: user._id,
+      actorEmail: cleanNewEmail,
+      actorRole: user.role,
+      action: AUDIT_ACTIONS.UPDATE,
+      entity: AUDIT_ENTITIES.USER,
+      entityId: user._id,
+      previousValues: { email: previousEmail },
+      newValues: { email: cleanNewEmail, isEmailVerified: true, reauthenticated: true },
+      req
+    });
+
+    if (previousEmail) {
+      const [local, dom] = cleanNewEmail.split('@');
+      const masked = dom ? `${(local || '')[0] || '*'}***@${dom}` : 'a new email address';
+      emailService
+        .sendEmailChangedSecurityNotice({ oldEmail: previousEmail, newEmailMasked: masked, userName: user.name })
+        .catch(() => {});
+    }
+
+    return {
+      user: freshSession.user,
+      tokens: freshSession.tokens,
+      emailChanged: true
+    };
+  }
+
+  /**
+   * Legacy phone OTP lookup retained inactive behind SMS_ENABLED for future scope.
+   * Rejects all requests while SMS is disabled.
    */
   async authenticateOrRegisterPhoneCustomer({
     phone,
@@ -417,9 +774,11 @@ class AuthService {
     contactName = '',
     applicantEmail = '',
     isThirdPartyBooking = false,
-    hostedTestSimulation = false,
     req = null
   }) {
+    if (!env.SMS_ENABLED) {
+      throw ApiError.badRequest('Mobile SMS authentication is currently disabled. Please sign in using your email address.');
+    }
     const phoneCheck = validatePhone(phone);
     if (!phoneCheck.isValid || !phoneCheck.normalized) {
       throw ApiError.badRequest(phoneCheck.error || 'A valid mobile number is required.');
@@ -447,9 +806,6 @@ class AuthService {
       const existingUser = verifiedMatches[0];
       if (existingUser.role === ROLES.ADMIN || existingUser.role === ROLES.SUPER_ADMIN) {
         throw ApiError.forbidden('Administrative accounts cannot be authenticated via customer mobile OTP.');
-      }
-      if (hostedTestSimulation && !existingUser.isHostedTestAccount) {
-        throw ApiError.forbidden('Hosted testing OTP simulation cannot authenticate existing non-test customer accounts.');
       }
       if (!existingUser.isActive) {
         throw ApiError.forbidden('Your account has been deactivated. Please contact customer support.');
@@ -515,7 +871,7 @@ class AuthService {
       role: ROLES.CUSTOMER,
       authProvider: 'phone',
       accountOrigin: 'CHECKOUT_OTP',
-      isHostedTestAccount: Boolean(hostedTestSimulation),
+      isHostedTestAccount: false,
       isPhoneVerified: true,
       phoneVerifiedAt: new Date(),
       isActive: true,

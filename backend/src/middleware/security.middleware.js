@@ -192,8 +192,7 @@ export function createCorsOptions(config = env) {
       'x-client-version',
       'x-verification-key',
       'x-upload-session-token',
-      'x-checkout-session-id',
-      'X-Hosted-Test-Token'
+      'x-checkout-session-id'
     ]
   };
 }

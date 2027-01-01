@@ -36,6 +36,10 @@ export const registerSchema = Joi.object({
   confirmPassword: Joi.string().valid(Joi.ref('password')).optional().messages({
     'any.only': 'Passwords do not match'
   }),
+  verificationToken: Joi.string().trim().required().messages({
+    'any.required': 'Please verify your email address with the 6-digit code before creating an account.',
+    'string.empty': 'Please verify your email address with the 6-digit code before creating an account.'
+  }),
   nationality: Joi.string().trim().default('Indian')
   // Note: 'role' is intentionally omitted to prevent role escalation on registration
 }).options({ stripUnknown: true });
@@ -108,33 +112,54 @@ export const resetPasswordSchema = Joi.object({
 
 export const sendOtpSchema = Joi.object({
   target: Joi.string().trim().required().messages({
-    'any.required': 'Phone number or email target is required'
+    'any.required': 'Email address is required'
   }),
-  type: Joi.string().trim().uppercase().valid('EMAIL', 'PHONE').required(),
-  purpose: Joi.string().trim().uppercase().valid('GENERAL', 'CHECKOUT_OTP', 'LOGIN_OTP', 'PROFILE_VERIFY').default('GENERAL'),
+  type: Joi.string().trim().uppercase().valid('EMAIL', 'PHONE').default('EMAIL'),
+  purpose: Joi.string()
+    .trim()
+    .uppercase()
+    .valid('GENERAL', 'REGISTER_OTP', 'LOGIN_OTP', 'CHECKOUT_OTP', 'EMAIL_CHANGE_OTP', 'EMAIL_CHANGE_CURRENT_OTP', 'PROFILE_VERIFY', 'CLAIM_OTP')
+    .default('GENERAL'),
   checkoutSessionId: Joi.string().trim().max(128).allow('').optional(),
   serviceType: Joi.string().trim().uppercase().valid('', 'VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL').default('').optional()
 }).options({ stripUnknown: true });
 
 export const verifyOtpSchema = Joi.object({
   target: Joi.string().trim().required(),
-  type: Joi.string().trim().uppercase().valid('EMAIL', 'PHONE').required(),
+  type: Joi.string().trim().uppercase().valid('EMAIL', 'PHONE').default('EMAIL'),
   code: Joi.string().trim().pattern(/^\d{6}$/).required().messages({
     'string.pattern.base': 'Verification code must be a 6-digit number'
   }),
-  purpose: Joi.string().trim().uppercase().valid('GENERAL', 'CHECKOUT_OTP', 'LOGIN_OTP', 'PROFILE_VERIFY').default('GENERAL'),
+  purpose: Joi.string()
+    .trim()
+    .uppercase()
+    .valid('GENERAL', 'REGISTER_OTP', 'LOGIN_OTP', 'CHECKOUT_OTP', 'EMAIL_CHANGE_OTP', 'EMAIL_CHANGE_CURRENT_OTP', 'PROFILE_VERIFY', 'CLAIM_OTP')
+    .default('GENERAL'),
   checkoutSessionId: Joi.string().trim().max(128).allow('').optional(),
   serviceType: Joi.string().trim().uppercase().valid('', 'VISA', 'DOCUMENTATION', 'DUMMY_TICKET', 'HOTEL').default('').optional(),
   applicantName: Joi.string().trim().max(100).allow('').optional(),
   contactName: Joi.string().trim().max(100).allow('').optional(),
+  applicantPhone: Joi.string().trim().max(32).allow('').optional(),
   applicantEmail: Joi.string().trim().max(150).allow('').optional(),
   isThirdPartyBooking: Joi.boolean().optional()
 }).options({ stripUnknown: true });
 
 export const verificationStatusSchema = Joi.object({
   target: Joi.string().trim().required(),
-  type: Joi.string().trim().uppercase().valid('EMAIL', 'PHONE').required(),
+  type: Joi.string().trim().uppercase().valid('EMAIL', 'PHONE').default('EMAIL'),
   verificationToken: Joi.string().trim().required()
+}).options({ stripUnknown: true });
+
+export const changeEmailSchema = Joi.object({
+  newEmail: Joi.string().trim().custom(emailValidatorCustom).required().messages({
+    'any.required': 'New email address is required'
+  }),
+  verificationToken: Joi.string().trim().required().messages({
+    'any.required': 'Please verify your new email address with the 6-digit code first.'
+  }),
+  password: Joi.string().allow('').optional(),
+  currentEmailVerificationToken: Joi.string().trim().allow('').optional(),
+  googleIdToken: Joi.string().trim().allow('').optional()
 }).options({ stripUnknown: true });
 
 export default {
@@ -149,5 +174,6 @@ export default {
   resetPasswordSchema,
   sendOtpSchema,
   verifyOtpSchema,
-  verificationStatusSchema
+  verificationStatusSchema,
+  changeEmailSchema
 };

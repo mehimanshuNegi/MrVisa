@@ -441,22 +441,24 @@ class ApplicationService {
           : (existingByCheckout.travellers || []);
         const retryPrimary = retryTravellers[0] || {};
         const retryItems = this._collectSubmissionDocumentItems(data, retryPrimary, retryTravellers);
-        const retryPhone = retryPrimary?.phone || data.applicantPhone || customerUser?.phone || '';
+        const retryEmail = String(
+          retryPrimary?.email || data.applicantEmail || customerUser?.email || ''
+        ).trim().toLowerCase();
         const retryToken = data.verificationToken ? String(data.verificationToken).trim() : '';
 
         let retryLockRecord = null;
-        if (retryPhone && retryToken) {
+        if (retryEmail && retryToken) {
           const alreadyConsumed = await verificationService.hasConsumedVerificationToken({
-            target: retryPhone,
-            type: 'PHONE',
+            target: retryEmail,
+            type: 'EMAIL',
             verificationToken: retryToken,
             purpose: 'CHECKOUT_OTP',
             checkoutSessionId
           });
           if (!alreadyConsumed) {
             retryLockRecord = await verificationService.acquireVerificationTokenLock({
-              target: retryPhone,
-              type: 'PHONE',
+              target: retryEmail,
+              type: 'EMAIL',
               verificationToken: retryToken,
               purpose: 'CHECKOUT_OTP',
               checkoutSessionId
@@ -824,32 +826,40 @@ class ApplicationService {
       }
     }
 
-    // 5.2 Verify raw OTP if supplied, then acquire exclusive FINALIZING lock (released on transient error before app commit)
+    // 5.2 Verify raw Email OTP if supplied, then acquire exclusive FINALIZING lock (released on transient error before app commit)
+    const checkoutEmail = String(applicantEmail || customerUser?.email || '').trim().toLowerCase();
+    if (!checkoutEmail) {
+      throw ApiError.badRequest('A verified email address is required to submit your application.');
+    }
+    if (customerUser?.email && String(customerUser.email).trim().toLowerCase() !== checkoutEmail) {
+      throw ApiError.badRequest('Checkout verification email must match your signed-in account email address.');
+    }
     if (otpCode) {
       const verifyResult = await verificationService.verifyOtp({
-        target: applicantPhone,
-        type: 'PHONE',
+        target: checkoutEmail,
+        type: 'EMAIL',
         code: otpCode,
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId,
+        applicantPhone,
         currentUser: customerUser,
         req
       });
       if (!verifyResult || !verifyResult.isVerified || !verifyResult.verificationToken) {
-        throw ApiError.badRequest('Invalid or expired mobile verification code.');
+        throw ApiError.badRequest('Invalid or expired email verification code.');
       }
       verificationToken = verifyResult.verificationToken;
     }
 
     const otpLockRecord = await verificationService.acquireVerificationTokenLock({
-      target: applicantPhone,
-      type: 'PHONE',
+      target: checkoutEmail,
+      type: 'EMAIL',
       verificationToken,
       purpose: 'CHECKOUT_OTP',
       checkoutSessionId
     });
     if (!otpLockRecord) {
-      throw ApiError.badRequest('Mobile verification is invalid, expired, or bound to a different mobile number or checkout session.');
+      throw ApiError.badRequest('Email verification is invalid, expired, or bound to a different email address or checkout session.');
     }
 
     let persistedNewApplication = false;

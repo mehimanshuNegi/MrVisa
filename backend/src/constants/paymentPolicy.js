@@ -182,11 +182,17 @@ export function doesPaymentRecordMatchResource(paymentRecord, resourceType, reso
   if (expectedPaise > 0) {
     const orderId = String(paymentRecord.providerOrderId || '').trim();
     if (!orderId) return false;
+    const provider = String(paymentRecord.paymentProvider || 'RAZORPAY').toUpperCase();
+    // In production, historical MOCK or synthetic test orders can NEVER satisfy commercial fulfillment checks.
+    if (process.env.NODE_ENV === 'production') {
+      if (provider === 'MOCK' || orderId.startsWith('order_mock_') || paymentRecord.metadata?.isTestPayment === true) {
+        return false;
+      }
+    }
     const lockOrderId = resourceDoc.paymentLocks?.[effectiveStage]?.orderId;
     if (lockOrderId && String(lockOrderId).trim() !== orderId) {
       return false;
     }
-    const provider = String(paymentRecord.paymentProvider || 'RAZORPAY').toUpperCase();
     if (provider === 'RAZORPAY' && !String(paymentRecord.providerPaymentId || '').trim()) {
       return false;
     }

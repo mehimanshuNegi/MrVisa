@@ -214,34 +214,6 @@ export const tokenStore = {
   }
 };
 
-// Strictly in-memory scoped hosted testing token (zero localStorage/sessionStorage/URL persistence)
-let hostedTestSessionToken = null;
-let hostedTestingHydrationPromise = null;
-let hostedTestingHydrator = null;
-let hostedTestingHydrationAttempted = false;
-
-export function setHostedTestingHydrationPromise(promise) {
-  hostedTestingHydrationPromise = promise || null;
-}
-
-export function markHostedTestingHydrated(attempted = true) {
-  hostedTestingHydrationAttempted = Boolean(attempted);
-}
-
-export function registerHostedTestingHydrator(fn) {
-  hostedTestingHydrator = typeof fn === 'function' ? fn : null;
-}
-
-export const hostedTestTokenStore = {
-  getToken: () => hostedTestSessionToken,
-  setToken: (token) => {
-    hostedTestSessionToken = token ? String(token).trim() : null;
-  },
-  clearToken: () => {
-    hostedTestSessionToken = null;
-  }
-};
-
 let isRefreshing = false;
 let refreshQueue = [];
 
@@ -488,68 +460,6 @@ function isConfiguredBackendOrigin(targetUrl = '') {
 }
 
 /**
- * Attaches X-Hosted-Test-Token only to protected/mutating routes guarded by
- * requireHostedTestAccessIfEnabled and draft persistence endpoints on NimuFly's own API origin.
- * Public read-only catalogue endpoints remain completely independent of hosted testing.
- */
-export function shouldAttachHostedTestToken(endpoint = '', method = 'GET', effectiveContext = AUTH_CONTEXTS.AUTO, targetUrl = '') {
-  if (targetUrl && !isConfiguredBackendOrigin(targetUrl)) {
-    return false;
-  }
-  if (effectiveContext === AUTH_CONTEXTS.ADMIN) {
-    return false;
-  }
-
-  const rawPath = String(endpoint || '').split('?')[0].trim();
-  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
-  const upperMethod = String(method || 'GET').toUpperCase();
-
-  if (
-    path === '/admin' ||
-    path.startsWith('/admin/') ||
-    path.startsWith('/auth/admin/') ||
-    path === '/auth/testing' ||
-    path.startsWith('/auth/testing/')
-  ) {
-    return false;
-  }
-
-  if (path === '/applications/draft' || path.startsWith('/applications/draft/')) {
-    return true;
-  }
-
-  if (upperMethod !== 'GET') {
-    if ((path === '/applications' || path.startsWith('/applications/')) && !path.endsWith('/feedback')) {
-      return true;
-    }
-    if (path === '/documents' || path.startsWith('/documents/')) {
-      return true;
-    }
-    if (
-      /^\/documentation-services\/requests(?!\/quote)(\/|$)/.test(path) ||
-      /^\/dummy-tickets\/requests(?!\/quote)(\/|$)/.test(path) ||
-      /^\/(hotels|hotel-services)\/requests(?!\/quote)(\/|$)/.test(path)
-    ) {
-      return true;
-    }
-  }
-
-  if (upperMethod === 'POST') {
-    if (
-      path === '/auth/register' ||
-      path === '/auth/google' ||
-      path === '/auth/verification/send-otp' ||
-      path === '/auth/verification/verify-otp' ||
-      /^\/payments\/(initialize|create-order|verify)$/.test(path)
-    ) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-/**
  * Performs a normalized HTTP request to the backend API with explicit auth-context isolation
  * and automatic 401 token refresh for customer sessions.
  */
@@ -582,35 +492,12 @@ export async function apiClient(
         ? customerTokenStore.getToken()
         : null;
 
-  // Hydrate & attach hosted testing token ONLY for endpoints requiring hosted testing authorization
-  const needsHostedTestHeader = shouldAttachHostedTestToken(endpoint, method, effectiveContext, url);
-  if (needsHostedTestHeader && !hostedTestTokenStore.getToken()) {
-    let waitPromise = hostedTestingHydrationPromise;
-    if (!waitPromise && !hostedTestingHydrationAttempted && hostedTestingHydrator && typeof window !== 'undefined') {
-      hostedTestingHydrationAttempted = true;
-      try {
-        waitPromise = hostedTestingHydrator();
-      } catch {
-        waitPromise = null;
-      }
-    }
-    if (waitPromise) {
-      try {
-        await waitPromise;
-      } catch {
-        // Ignore hydration failure so normal request handling continues
-      }
-    }
-  }
-
   const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
-  const hostedTestToken = needsHostedTestHeader ? hostedTestTokenStore.getToken() : null;
   const requestHeaders = {
     ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     Accept: 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...(hostedTestToken ? { 'X-Hosted-Test-Token': hostedTestToken } : {}),
     ...headers
   };
 

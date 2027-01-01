@@ -1021,8 +1021,8 @@ export default function AdminApplicationsPage() {
                       <span className="font-medium text-slate-700 truncate block">{selectedApp.customer.email || '—'}</span>
                     </div>
                     <div>
-                      <span className="text-[10px] font-bold text-slate-400 uppercase block">Verified Mobile</span>
-                      <span className="font-medium text-slate-700">{selectedApp.customer.canonicalPhone || selectedApp.customer.phone || '—'}</span>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase block">Contact Mobile</span>
+                      <span className="font-medium text-slate-700">{selectedApp.customer.phone || selectedApp.customer.canonicalPhone || '—'}</span>
                     </div>
                   </div>
                 )}

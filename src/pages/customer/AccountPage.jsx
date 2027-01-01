@@ -97,6 +97,29 @@ export default function AccountPage({ defaultTab = 'overview' }) {
   const [claimSuccess, setClaimSuccess] = useState('');
   const [isClaiming, setIsClaiming] = useState(false);
 
+  // Verified Email Change State
+  const [showChangeEmailModal, setShowChangeEmailModal] = useState(false);
+  const [newEmailInput, setNewEmailInput] = useState('');
+  const [emailChangePassword, setEmailChangePassword] = useState('');
+  const [emailChangeCurrentOtp, setEmailChangeCurrentOtp] = useState('');
+  const [emailChangeCurrentOtpSent, setEmailChangeCurrentOtpSent] = useState(false);
+  const [emailChangeCurrentCooldown, setEmailChangeCurrentCooldown] = useState(0);
+  const [emailChangeOtp, setEmailChangeOtp] = useState('');
+  const [emailChangeOtpSent, setEmailChangeOtpSent] = useState(false);
+  const [emailChangeCooldown, setEmailChangeCooldown] = useState(0);
+  const [emailChangeBusy, setEmailChangeBusy] = useState(false);
+  const [emailChangeError, setEmailChangeError] = useState('');
+  const [emailChangeSuccess, setEmailChangeSuccess] = useState('');
+
+  useEffect(() => {
+    if (emailChangeCooldown <= 0 && emailChangeCurrentCooldown <= 0) return undefined;
+    const t = setInterval(() => {
+      setEmailChangeCooldown((c) => (c > 0 ? c - 1 : 0));
+      setEmailChangeCurrentCooldown((c) => (c > 0 ? c - 1 : 0));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [emailChangeCooldown, emailChangeCurrentCooldown]);
+
   // Two-Stage Payment State (Service Fee)
   const [serviceFeePayingId, setServiceFeePayingId] = useState(null);
   const [serviceFeePaymentError, setServiceFeePaymentError] = useState(null);
@@ -1309,10 +1332,29 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                   </label>
                   <div className="flex items-center gap-1.5">
                     {profile.isEmailVerified ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-extrabold border border-emerald-200">
-                        <Check size={10} strokeWidth={3} />
-                        <span>Verified</span>
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-extrabold border border-emerald-200">
+                          <Check size={10} strokeWidth={3} />
+                          <span>Verified</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowChangeEmailModal(true);
+                            setNewEmailInput('');
+                            setEmailChangePassword('');
+                            setEmailChangeCurrentOtp('');
+                            setEmailChangeCurrentOtpSent(false);
+                            setEmailChangeOtp('');
+                            setEmailChangeOtpSent(false);
+                            setEmailChangeError('');
+                            setEmailChangeSuccess('');
+                          }}
+                          className="text-[10px] font-bold text-[#2563EB] hover:underline cursor-pointer"
+                        >
+                          Change Email
+                        </button>
+                      </div>
                     ) : (
                       <div className="flex items-center gap-1.5">
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 text-[10px] font-extrabold border border-amber-200">
@@ -3191,6 +3233,215 @@ export default function AccountPage({ defaultTab = 'overview' }) {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Verified Email Change Modal */}
+      {showChangeEmailModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div role="dialog" aria-modal="true" className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-black text-[#082B61]">Change Email Address</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  We will send a 6-digit verification code to confirm your new email address.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowChangeEmailModal(false)}
+                className="text-xs font-bold text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            {emailChangeError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                {emailChangeError}
+              </div>
+            )}
+            {emailChangeSuccess && (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+                {emailChangeSuccess}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-[#082B61] mb-1">New Email Address</label>
+                <div className="flex gap-2">
+                  <input
+                    type="email"
+                    value={newEmailInput}
+                    onChange={(e) => {
+                      setNewEmailInput(e.target.value);
+                      setEmailChangeOtpSent(false);
+                      setEmailChangeError('');
+                    }}
+                    placeholder="new-email@example.com"
+                    className="flex-1 px-3.5 py-2 rounded-xl border border-slate-200 text-xs sm:text-sm outline-none focus:border-[#2563EB]"
+                  />
+                  <button
+                    type="button"
+                    disabled={emailChangeBusy || emailChangeCooldown > 0 || !newEmailInput.trim()}
+                    onClick={async () => {
+                      setEmailChangeError('');
+                      setEmailChangeSuccess('');
+                      setEmailChangeBusy(true);
+                      try {
+                        await authService.sendVerificationOtp({
+                          target: newEmailInput.trim().toLowerCase(),
+                          type: 'EMAIL',
+                          purpose: 'EMAIL_CHANGE_OTP'
+                        });
+                        setEmailChangeOtpSent(true);
+                        setEmailChangeCooldown(60);
+                        setEmailChangeSuccess('Verification code sent to your new email address.');
+                      } catch (err) {
+                        setEmailChangeError(err?.message || 'Unable to send verification code.');
+                      } finally {
+                        setEmailChangeBusy(false);
+                      }
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-blue-50 text-[#2563EB] border border-blue-200 text-xs font-bold hover:bg-blue-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {emailChangeCooldown > 0 ? `${emailChangeCooldown}s` : emailChangeOtpSent ? 'Resend' : 'Send Code'}
+                  </button>
+                </div>
+              </div>
+
+              {emailChangeOtpSent && (
+                <>
+                  <div>
+                    <label className="block text-xs font-bold text-[#082B61] mb-1">6-Digit Verification Code</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={emailChangeOtp}
+                      onChange={(e) => setEmailChangeOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="123456"
+                      className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-center font-mono font-bold tracking-[0.4em] text-sm outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-[#082B61] mb-1">
+                      Confirm Current Account Identity
+                    </label>
+                    <p className="text-[11px] text-slate-500 mb-1.5">
+                      Enter your current password, OR verify a 6-digit code sent to <strong className="text-[#082B61]">{profile.email}</strong> (for Google / passwordless accounts).
+                    </p>
+                    <input
+                      type="password"
+                      value={emailChangePassword}
+                      onChange={(e) => setEmailChangePassword(e.target.value)}
+                      placeholder="Current password (if you have one)"
+                      className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs sm:text-sm outline-none focus:border-[#2563EB] mb-2"
+                    />
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={emailChangeCurrentOtp}
+                        onChange={(e) => setEmailChangeCurrentOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="Current email 6-digit code"
+                        className="flex-1 px-3.5 py-2 rounded-xl border border-slate-200 text-center font-mono font-bold tracking-[0.25em] text-xs outline-none focus:border-[#2563EB]"
+                      />
+                      <button
+                        type="button"
+                        disabled={emailChangeBusy || emailChangeCurrentCooldown > 0 || !profile.email}
+                        onClick={async () => {
+                          setEmailChangeError('');
+                          setEmailChangeSuccess('');
+                          setEmailChangeBusy(true);
+                          try {
+                            await authService.sendVerificationOtp({
+                              target: String(profile.email).trim().toLowerCase(),
+                              type: 'EMAIL',
+                              purpose: 'EMAIL_CHANGE_CURRENT_OTP'
+                            });
+                            setEmailChangeCurrentOtpSent(true);
+                            setEmailChangeCurrentCooldown(60);
+                            setEmailChangeSuccess('Verification code sent to your current email address.');
+                          } catch (err) {
+                            setEmailChangeError(err?.message || 'Unable to send code to current email.');
+                          } finally {
+                            setEmailChangeBusy(false);
+                          }
+                        }}
+                        className="px-3 py-2 rounded-xl bg-slate-100 text-[#082B61] border border-slate-200 text-[11px] font-bold hover:bg-slate-200 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        {emailChangeCurrentCooldown > 0 ? `${emailChangeCurrentCooldown}s` : emailChangeCurrentOtpSent ? 'Resend' : 'Verify Current'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowChangeEmailModal(false)}
+                      className="px-4 py-2 rounded-full border border-slate-200 text-xs font-bold text-slate-600 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        emailChangeBusy ||
+                        emailChangeOtp.length !== 6 ||
+                        (!emailChangePassword && emailChangeCurrentOtp.length !== 6)
+                      }
+                      onClick={async () => {
+                        setEmailChangeError('');
+                        setEmailChangeBusy(true);
+                        const targetEmail = newEmailInput.trim().toLowerCase();
+                        try {
+                          let currentEmailVerificationToken = '';
+                          if (!emailChangePassword && emailChangeCurrentOtp.length === 6) {
+                            const currRes = await authService.verifyOtp({
+                              target: String(profile.email).trim().toLowerCase(),
+                              type: 'EMAIL',
+                              code: emailChangeCurrentOtp,
+                              purpose: 'EMAIL_CHANGE_CURRENT_OTP'
+                            });
+                            currentEmailVerificationToken = currRes?.verificationToken || '';
+                            if (!currentEmailVerificationToken) {
+                              throw new Error('Current email verification failed.');
+                            }
+                          }
+                          const vRes = await authService.verifyOtp({
+                            target: targetEmail,
+                            type: 'EMAIL',
+                            code: emailChangeOtp,
+                            purpose: 'EMAIL_CHANGE_OTP'
+                          });
+                          const vToken = vRes?.verificationToken;
+                          if (!vToken) throw new Error('Verification token was not received.');
+                          await authService.changeEmail({
+                            newEmail: targetEmail,
+                            verificationToken: vToken,
+                            password: emailChangePassword,
+                            currentEmailVerificationToken
+                          });
+                          setProfile((prev) => ({ ...prev, email: targetEmail, isEmailVerified: true }));
+                          setFormData((prev) => ({ ...prev, email: targetEmail }));
+                          setShowChangeEmailModal(false);
+                        } catch (err) {
+                          setEmailChangeError(err?.message || 'Unable to update email address.');
+                        } finally {
+                          setEmailChangeBusy(false);
+                        }
+                      }}
+                      className="px-5 py-2 rounded-full bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      {emailChangeBusy ? 'Updating...' : 'Confirm Email Change'}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}

@@ -110,7 +110,7 @@ const createEmptyTravellerOcrState = () => ({
 export default function VisaApplicationPage() {
   const { country: countryParam, visaId: visaParam } = useParams();
   const location = useLocation();
-  const { isLoading: isAuthLoading, isAuthenticated, hostedTestingStatus } = useAuth();
+  const { isLoading: isAuthLoading, isAuthenticated } = useAuth();
   const checkoutStorageKey = `nimufly_checkout_session_${String(visaParam || countryParam || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`;
   const [checkoutSessionId, setCheckoutSessionId] = useState(() => {
     try {
@@ -271,21 +271,20 @@ export default function VisaApplicationPage() {
   const [draftNotice, setDraftNotice] = useState('');
   const [restoredFromDraft, setRestoredFromDraft] = useState(false);
 
-  // Stage C & D: Final Confirmation Mobile OTP states
+  // Stage C & D: Final Confirmation Email OTP states
   const [showOtpModal, setShowOtpModal] = useState(false);
   const [otpValue, setOtpValue] = useState('');
   const [otpError, setOtpError] = useState('');
   const [otpSuccessMsg, setOtpSuccessMsg] = useState('');
-  const [otpDeliverySimulated, setOtpDeliverySimulated] = useState(false);
   const [otpCooldown, setOtpCooldown] = useState(0);
   const [otpAttempts, setOtpAttempts] = useState(0);
   const [isSendingOtp, setIsSendingOtp] = useState(false);
   const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
-  const [otpSessionPhone, setOtpSessionPhone] = useState('');
-  const [phoneVerificationToken, setPhoneVerificationToken] = useState('');
-  const [isPhoneVerified, setIsPhoneVerified] = useState(false);
+  const [otpSessionEmail, setOtpSessionEmail] = useState('');
+  const [emailVerificationToken, setEmailVerificationToken] = useState('');
+  const [isEmailVerified, setIsEmailVerified] = useState(false);
 
-  // Mobile OTP Resend Cooldown Timer
+  // Email OTP Resend Cooldown Timer
   useEffect(() => {
     let timer = null;
     if (otpCooldown > 0) {
@@ -853,9 +852,6 @@ export default function VisaApplicationPage() {
     if (!draftInitializedRef.current || !destination || createdAppRefStore.current || createdApplicationRef || isSubmitted) {
       return;
     }
-    if (hostedTestingStatus?.hostedTestingEnabled && !hostedTestingStatus?.unlocked) {
-      return;
-    }
     if (currentStep === 'passport_processing' || currentStep === 'passport_back_processing') {
       return;
     }
@@ -913,7 +909,6 @@ export default function VisaApplicationPage() {
     destination,
     createdApplicationRef,
     isSubmitted,
-    hostedTestingStatus,
     currentStep,
     buildSanitizedDraftPayload
   ]);
@@ -2284,10 +2279,7 @@ export default function VisaApplicationPage() {
         return;
       }
       console.warn('Passport photo upload notice:', { status: err?.status, code: err?.code });
-      const safeMessage = getSafePhotoUploadErrorMessage(err, {
-        hostedTestingEnabled: hostedTestingStatus?.hostedTestingEnabled,
-        hostedTestingUnlocked: hostedTestingStatus?.unlocked
-      });
+      const safeMessage = getSafePhotoUploadErrorMessage(err);
       updateTravellerOcrState(targetId, {
         passportPhotoDoc: null,
         passportPhotoValidation: null,
@@ -2924,7 +2916,7 @@ export default function VisaApplicationPage() {
     }
   };
 
-  // Stage C: Initiate Mobile OTP verification only on explicit "Continue to Payment" action after review
+  // Stage C: Initiate Email OTP verification only on explicit "Continue to Payment" action after review
   const handleContinueToPaymentFromReview = async () => {
     const isResumedApp = Boolean(createdAppRefStore.current || createdApplicationRef);
     if (!isResumedApp && !visaConsentAccepted) {
@@ -2935,7 +2927,7 @@ export default function VisaApplicationPage() {
 
     const primaryTraveller = travellers[0] || {};
     const primaryPhone = (primaryTraveller.phone || '').trim();
-    const primaryEmail = (primaryTraveller.email || '').trim();
+    const primaryEmail = (primaryTraveller.email || '').trim().toLowerCase();
 
     // Verify format of primary traveller contact before initiating OTP
     const phoneCheck = validatePhone(primaryPhone, {
@@ -2950,10 +2942,10 @@ export default function VisaApplicationPage() {
       return;
     }
 
-    // If mobile number has ALREADY been verified in this session (or app was resumed) and hasn't changed, advance to payment directly!
+    // If email address has ALREADY been verified in this session (or app was resumed) and hasn't changed, advance to payment directly!
     if (
-      otpSessionPhone === primaryPhone &&
-      ((isPhoneVerified && phoneVerificationToken) ||
+      otpSessionEmail === primaryEmail &&
+      ((isEmailVerified && emailVerificationToken) ||
         createdAppRefStore.current ||
         createdApplicationRef)
     ) {
@@ -2965,8 +2957,8 @@ export default function VisaApplicationPage() {
     setOtpError('');
     setOtpValue('');
 
-    // If OTP was already requested for this phone and cooldown is running, do not re-request immediately
-    if (otpSessionPhone === primaryPhone && otpCooldown > 0) {
+    // If OTP was already requested for this email and cooldown is running, do not re-request immediately
+    if (otpSessionEmail === primaryEmail && otpCooldown > 0) {
       return;
     }
 
@@ -2974,22 +2966,15 @@ export default function VisaApplicationPage() {
     setOtpSuccessMsg('');
     try {
       const res = await authService.sendVerificationOtp({
-        target: primaryPhone,
-        type: 'PHONE',
+        target: primaryEmail,
+        type: 'EMAIL',
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId
       });
-      const isSimulated = Boolean(res?.simulated || res?.deliveryMode === 'SIMULATION');
-      setOtpDeliverySimulated(isSimulated);
-      setOtpSuccessMsg(
-        isSimulated
-          ? (res?.message || 'Verification code generated in simulation mode (no SMS dispatched).')
-          : (res?.message || '')
-      );
+      setOtpSuccessMsg(res?.message || 'A 6-digit verification code has been sent to your email address.');
       setOtpCooldown(res?.cooldownSeconds || 60);
-      setOtpSessionPhone(primaryPhone);
+      setOtpSessionEmail(primaryEmail);
     } catch (err) {
-      setOtpDeliverySimulated(false);
       setOtpSuccessMsg('');
       const msg =
         err?.response?.data?.message ||
@@ -3006,35 +2991,28 @@ export default function VisaApplicationPage() {
   const handleResendOtp = async () => {
     if (otpCooldown > 0 || isSendingOtp) return;
     if (otpAttempts >= 5) {
-      setOtpError('Maximum resend attempts reached. Please return to the form and verify your phone number.');
+      setOtpError('Maximum resend attempts reached. Please return to the form and check your email address.');
       return;
     }
 
     const primaryTraveller = travellers[0] || {};
-    const primaryPhone = (primaryTraveller.phone || '').trim();
+    const primaryEmail = (primaryTraveller.email || '').trim().toLowerCase();
 
     setIsSendingOtp(true);
     setOtpError('');
     setOtpSuccessMsg('');
     try {
       const res = await authService.sendVerificationOtp({
-        target: primaryPhone,
-        type: 'PHONE',
+        target: primaryEmail,
+        type: 'EMAIL',
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId
       });
-      const isSimulated = Boolean(res?.simulated || res?.deliveryMode === 'SIMULATION');
-      setOtpDeliverySimulated(isSimulated);
-      setOtpSuccessMsg(
-        isSimulated
-          ? (res?.message || 'Verification code generated in simulation mode (no SMS dispatched).')
-          : (res?.message || '')
-      );
+      setOtpSuccessMsg(res?.message || 'A new 6-digit verification code has been sent to your email address.');
       setOtpCooldown(res?.cooldownSeconds || 60);
       setOtpAttempts((prev) => prev + 1);
-      setOtpSessionPhone(primaryPhone);
+      setOtpSessionEmail(primaryEmail);
     } catch (err) {
-      setOtpDeliverySimulated(false);
       setOtpSuccessMsg('');
       const msg =
         err?.response?.data?.message ||
@@ -3047,7 +3025,7 @@ export default function VisaApplicationPage() {
     }
   };
 
-  // Stage D: Verify OTP code on the backend and advance to Payment step (do not create application yet)
+  // Stage D: Verify Email OTP code on the backend and advance to Payment step
   const handleVerifyOtpCode = async (e) => {
     if (e) e.preventDefault();
     const cleanOtp = otpValue.replace(/\D/g, '');
@@ -3063,19 +3041,20 @@ export default function VisaApplicationPage() {
       primaryTraveller.name ||
       applicantFullName ||
       '';
-    const primaryEmail = (primaryTraveller.email || '').trim();
+    const primaryEmail = (primaryTraveller.email || '').trim().toLowerCase();
 
     setIsVerifyingOtp(true);
     setOtpError('');
 
     try {
       const res = await authService.verifyOtp({
-        target: primaryPhone,
-        type: 'PHONE',
+        target: primaryEmail,
+        type: 'EMAIL',
         code: cleanOtp,
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId,
         applicantName: primaryFullName,
+        applicantPhone: primaryPhone,
         applicantEmail: primaryEmail
       });
 
@@ -3084,9 +3063,9 @@ export default function VisaApplicationPage() {
         throw new Error('Verification token not received from server.');
       }
 
-      setPhoneVerificationToken(token);
-      setIsPhoneVerified(true);
-      setOtpSessionPhone(primaryPhone);
+      setEmailVerificationToken(token);
+      setIsEmailVerified(true);
+      setOtpSessionEmail(primaryEmail);
       setShowOtpModal(false);
       setOtpError('');
       // Transfer guest draft ownership to newly authenticated customer session before finalizing
@@ -3115,12 +3094,12 @@ export default function VisaApplicationPage() {
     setPaymentErrors({});
 
     const primaryTraveller = travellers[0] || {};
-    const primaryPhone = (primaryTraveller.phone || '').trim();
-    const effectiveToken = tokenOverride || phoneVerificationToken;
+    const primaryEmail = (primaryTraveller.email || '').trim().toLowerCase();
+    const effectiveToken = tokenOverride || emailVerificationToken;
     const existingFinalRef = createdAppRefStore.current || createdApplicationRef;
 
-    // Security check: Ensure mobile OTP has been verified & customer authenticated before submission
-    if (!existingFinalRef && (!effectiveToken || (otpSessionPhone && otpSessionPhone !== primaryPhone))) {
+    // Security check: Ensure email OTP has been verified & customer authenticated before submission
+    if (!existingFinalRef && (!effectiveToken || (otpSessionEmail && otpSessionEmail !== primaryEmail))) {
       setCurrentStep('review');
       handleContinueToPaymentFromReview();
       return;
@@ -3956,19 +3935,7 @@ export default function VisaApplicationPage() {
               </button>
             </div>
 
-            {/* ====================================================
-                HOSTED TESTING RESTRICTION & DRAFT RECOVERY BANNERS
-                ==================================================== */}
-            {hostedTestingStatus?.hostedTestingEnabled && !hostedTestingStatus?.unlocked && (
-              <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-semibold">
-                  <AlertCircle size={15} className="text-amber-600 flex-shrink-0" />
-                  <span>
-                    NimuFly is currently in restricted owner testing mode. Public submissions and payments are temporarily paused.
-                  </span>
-                </div>
-              </div>
-            )}
+            {/* Draft Recovery Banner */}
 
             {draftNotice && (
               <div className="mb-4 p-3 rounded-2xl bg-blue-50 border border-blue-200 text-[#082B61] text-xs flex items-center justify-between gap-3">
@@ -6863,12 +6830,10 @@ export default function VisaApplicationPage() {
             <div className="flex items-start justify-between gap-3">
               <div className="space-y-1">
                 <h3 id="otp-modal-heading" className="text-base sm:text-lg font-black text-[#082B61] leading-snug">
-                  Verify mobile number
+                  Verify email address
                 </h3>
                 <p className="text-xs text-slate-500 font-medium leading-relaxed">
-                  {otpDeliverySimulated
-                    ? (otpSuccessMsg || 'Verification code ready in simulation mode (no SMS dispatched).')
-                    : 'Enter the 6-digit code sent to your mobile number.'}
+                  {otpSuccessMsg || 'Enter the 6-digit verification code sent to your email address.'}
                 </p>
               </div>
               <button
@@ -6884,10 +6849,10 @@ export default function VisaApplicationPage() {
               </button>
             </div>
 
-            {/* 3. Formatted mobile number and Change action on single row */}
-            <div className="flex items-center justify-between bg-slate-50 border border-slate-200/80 rounded-xl px-3.5 py-2">
-              <span className="font-mono font-bold text-xs sm:text-sm text-[#082B61]">
-                +91 {travellers[0]?.phone}
+            {/* 3. Email address and Change action on single row */}
+            <div className="flex items-center justify-between bg-slate-50 border border-slate-200/80 rounded-xl px-3.5 py-2 gap-2">
+              <span className="font-semibold text-xs sm:text-sm text-[#082B61] truncate">
+                {travellers[0]?.email}
               </span>
               <button
                 type="button"

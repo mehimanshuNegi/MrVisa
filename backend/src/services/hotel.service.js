@@ -6,6 +6,7 @@ import { ApiError } from '../utils/apiError.js';
 import { auditService } from './audit.service.js';
 import { pricingService } from './pricing.service.js';
 import { verificationService } from './verification.service.js';
+import { siteSettingsService } from './siteSettings.service.js';
 import { generateSlug } from './country.service.js';
 import { escapeRegex } from '../utils/sanitize.js';
 import { publicCache } from '../utils/publicCache.js';
@@ -287,15 +288,22 @@ class HotelServicesService {
       normalizedEmail = emailCheck.normalized;
     }
 
+    await siteSettingsService.assertCommercialLegalReadiness();
+
+    const checkoutEmail = String(normalizedEmail || user?.email || '').trim().toLowerCase();
+    if (!checkoutEmail) throw ApiError.badRequest('A verified email address is required for checkout.');
+    if (user?.email && String(user.email).trim().toLowerCase() !== checkoutEmail) {
+      throw ApiError.badRequest('Checkout verification email must match your signed-in account email address.');
+    }
     const otpLock = await verificationService.acquireVerificationTokenLock({
-      target: canonicalPhone,
-      type: 'PHONE',
+      target: checkoutEmail,
+      type: 'EMAIL',
       verificationToken: data.verificationToken,
       purpose: 'CHECKOUT_OTP',
       checkoutSessionId,
       serviceType: 'HOTEL'
     });
-    if (!otpLock) throw ApiError.badRequest('Mobile verification is invalid, expired, or bound to another session.');
+    if (!otpLock) throw ApiError.badRequest('Email verification is invalid, expired, or bound to another session.');
 
     const isZeroFee = quote.totalAmount === 0;
     const year = new Date().getFullYear();

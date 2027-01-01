@@ -48,20 +48,16 @@ if (isProd) {
   }
 }
 
-const isDevSimulationEnabled =
-  nodeEnv === 'development' && String(process.env.ALLOW_SMS_SIMULATION || '').trim().toLowerCase() === 'true';
-const rawDevAuthOtp = String(process.env.DEV_AUTH_OTP_CODE || '').trim();
-const rawDevCheckoutOtp = String(process.env.DEV_CHECKOUT_OTP_CODE || '').trim();
-
-const isHostedTestModeEnabled =
-  String(process.env.HOSTED_TEST_MODE || '').trim().toLowerCase() === 'true';
-const rawHostedTestPhones = String(process.env.HOSTED_TEST_ALLOWED_PHONES || '')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
-const rawHostedTestAccessKey = String(process.env.HOSTED_TEST_ACCESS_KEY || '').trim();
-const rawHostedTestAuthOtp = String(process.env.HOSTED_TEST_AUTH_OTP_CODE || '').trim();
-const rawHostedTestCheckoutOtp = String(process.env.HOSTED_TEST_CHECKOUT_OTP_CODE || '').trim();
+// Log deprecation notice if retired hosted testing variables are still present on host.
+// They are strictly ignored and can never bypass authentication or enable simulation.
+if (
+  String(process.env.HOSTED_TEST_MODE || '').trim().toLowerCase() === 'true' ||
+  String(process.env.HOSTED_TEST_ACCESS_KEY || '').trim()
+) {
+  console.warn(
+    '[SECURITY NOTICE] Retired HOSTED_TEST_* environment variables detected. Hosted testing infrastructure has been removed; these variables are ignored.'
+  );
+}
 
 const rawEnablePassportOcr = process.env.ENABLE_PASSPORT_OCR;
 const hasExplicitEnableOcr =
@@ -104,20 +100,18 @@ export const env = {
   // Google OAuth
   GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || '',
 
-  // Local Development OTP Integrity & Simulation Controls
+  // OTP Cryptographic Integrity
   OTP_HMAC_SECRET: process.env.OTP_HMAC_SECRET || '',
-  ALLOW_SMS_SIMULATION: isDevSimulationEnabled,
-  DEV_AUTH_OTP_CODE: isDevSimulationEnabled && /^\d{6}$/.test(rawDevAuthOtp) ? rawDevAuthOtp : '',
-  DEV_CHECKOUT_OTP_CODE: isDevSimulationEnabled && /^\d{6}$/.test(rawDevCheckoutOtp) ? rawDevCheckoutOtp : '',
 
-  // Restricted Private Hosted Testing Configuration (disabled by default; separate from local dev vars)
-  HOSTED_TEST_MODE: isHostedTestModeEnabled,
-  HOSTED_TEST_ALLOWED_PHONES: isHostedTestModeEnabled ? rawHostedTestPhones : [],
-  HOSTED_TEST_ACCESS_KEY: isHostedTestModeEnabled ? rawHostedTestAccessKey : '',
-  HOSTED_TEST_AUTH_OTP_CODE:
-    isHostedTestModeEnabled && /^\d{6}$/.test(rawHostedTestAuthOtp) ? rawHostedTestAuthOtp : '',
-  HOSTED_TEST_CHECKOUT_OTP_CODE:
-    isHostedTestModeEnabled && /^\d{6}$/.test(rawHostedTestCheckoutOtp) ? rawHostedTestCheckoutOtp : '',
+  // Resend Email & Quota Awareness (Default planning limits aligned with Resend Free Tier)
+  EMAIL_FROM: String(process.env.EMAIL_FROM || 'NimuFly <notifications@updates.nimufly.com>').trim(),
+  EMAIL_REPLY_TO: String(process.env.EMAIL_REPLY_TO || 'support@nimufly.com').trim(),
+  EMAIL_DAILY_LIMIT: Math.max(1, parseInt(process.env.EMAIL_DAILY_LIMIT || '100', 10) || 100),
+  EMAIL_MONTHLY_LIMIT: Math.max(1, parseInt(process.env.EMAIL_MONTHLY_LIMIT || '3000', 10) || 3000),
+  EMAIL_AUTH_RESERVE_DAILY: Math.max(0, parseInt(process.env.EMAIL_AUTH_RESERVE_DAILY || '30', 10) || 30),
+
+  // SMS Infrastructure (Disabled by default; retained for future scope)
+  SMS_ENABLED: String(process.env.SMS_ENABLED || '').trim().toLowerCase() === 'true',
 
   // Rate Limiting
   RATE_LIMIT_WINDOW_MS: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10), // 15 mins
@@ -131,8 +125,8 @@ export const env = {
   OCR_MEMORY_BUDGET_MB: parseInt(process.env.OCR_MEMORY_BUDGET_MB || '512', 10),
   OCR_CHILD_RESERVE_MB: parseInt(process.env.OCR_CHILD_RESERVE_MB || '260', 10),
 
-  // Centralized Notification System (keeps SIMULATION mode by default; live requires explicit env auth + !HOSTED_TEST_MODE)
-  NOTIFICATION_DELIVERY_MODE: String(process.env.NOTIFICATION_DELIVERY_MODE || 'SIMULATION').trim().toUpperCase(),
+  // Centralized Notification System (Live Resend delivery requires explicit NOTIFICATION_ALLOW_LIVE_DELIVERY=true)
+  NOTIFICATION_DELIVERY_MODE: String(process.env.NOTIFICATION_DELIVERY_MODE || 'LIVE').trim().toUpperCase(),
   NOTIFICATION_ALLOW_LIVE_DELIVERY: String(process.env.NOTIFICATION_ALLOW_LIVE_DELIVERY || '').trim().toLowerCase() === 'true',
   MSG91_ROUTE: String(process.env.MSG91_ROUTE || '').trim()
 };

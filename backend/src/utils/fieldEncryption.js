@@ -53,7 +53,7 @@ export function isDedicatedFieldKeyConfigured() {
 }
 
 export function isDedicatedFieldEncryptionRequired() {
-  return env.NODE_ENV === 'production' && !env.HOSTED_TEST_MODE;
+  return env.NODE_ENV === 'production';
 }
 
 function resolvePrimaryEncryptionKey({ allowTestFallback = true } = {}) {
@@ -72,16 +72,15 @@ function resolvePrimaryEncryptionKey({ allowTestFallback = true } = {}) {
   if (!warnedDerivedFallback) {
     warnedDerivedFallback = true;
     console.warn(
-      '[FieldEncryption] Dedicated FIELD_ENCRYPTION_KEY is not set; using deterministic non-commercial fallback key for restricted testing/development.'
+      '[FieldEncryption] Dedicated FIELD_ENCRYPTION_KEY is not set; using deterministic non-production fallback key for local development.'
     );
   }
 
-  // Deterministic fallback ONLY for local dev / restricted HOSTED_TEST_MODE (independent of ephemeral startup randomness)
-  const testSeed =
-    String(process.env.HOSTED_TEST_ACCESS_KEY || '').trim() ||
+  // Deterministic fallback ONLY for local non-production development
+  const devSeed =
     String(process.env.MONGODB_URI || '').trim() ||
-    'nimufly-restricted-testing-key-seed';
-  const fallbackKey = crypto.createHash('sha256').update(`nimufly:field-enc:testing-fallback:${testSeed}`).digest();
+    'nimufly-local-dev-key-seed';
+  const fallbackKey = crypto.createHash('sha256').update(`nimufly:field-enc:testing-fallback:${devSeed}`).digest();
   return { key: fallbackKey, keyId: 'tstfbk01', isDedicated: false };
 }
 
@@ -107,14 +106,13 @@ function resolveCandidateDecryptionKeys() {
     }
   }
 
-  // Allow reading test-mode fallback ciphertexts ONLY when not in unrestricted production
+  // Allow reading local-dev fallback ciphertexts ONLY outside production
   if (!isDedicatedFieldEncryptionRequired()) {
-    const testSeed =
-      String(process.env.HOSTED_TEST_ACCESS_KEY || '').trim() ||
+    const devSeed =
       String(process.env.MONGODB_URI || '').trim() ||
-      'nimufly-restricted-testing-key-seed';
+      'nimufly-local-dev-key-seed';
     keys.push({
-      key: crypto.createHash('sha256').update(`nimufly:field-enc:testing-fallback:${testSeed}`).digest(),
+      key: crypto.createHash('sha256').update(`nimufly:field-enc:testing-fallback:${devSeed}`).digest(),
       keyId: 'tstfbk01'
     });
   }

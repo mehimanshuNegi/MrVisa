@@ -33,7 +33,7 @@ export const DEFAULT_LEGAL_POLICIES = Object.freeze({
       },
       {
         heading: '3. Purposes of Collection and Processing',
-        body: 'Information is used strictly to evaluate application completeness, extract passport bio-data for customer convenience where enabled, prepare requested cover letters or travel/tax/business filings, communicate status or document correction updates, verify identity via mobile OTP, and process authorized service payments.'
+        body: 'Information is used strictly to evaluate application completeness, extract passport bio-data for customer convenience where enabled, prepare requested cover letters or travel/tax/business filings, communicate status or document correction updates, verify identity via email OTP, and process authorized service payments.'
       },
       {
         heading: '4. Sharing with Authorities & Service Providers',
@@ -41,7 +41,7 @@ export const DEFAULT_LEGAL_POLICIES = Object.freeze({
       },
       {
         heading: '5. Payments & Account Authentication',
-        body: 'Payments are processed via Razorpay. NimuFly does not store card numbers, CVV, or UPI PINs on its servers. Customer login and checkout verification use mobile OTP and server-issued HttpOnly session cookies rather than storing access tokens or sensitive documents in browser localStorage.'
+        body: 'Payments are processed via Razorpay. NimuFly does not store card numbers, CVV, or UPI PINs on its servers. Customer login and checkout verification use email OTP and server-issued HttpOnly session cookies rather than storing access tokens or sensitive documents in browser localStorage.'
       },
       {
         heading: '6. Data Security Practices',

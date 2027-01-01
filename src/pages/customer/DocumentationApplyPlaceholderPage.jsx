@@ -596,9 +596,9 @@ export default function DocumentationApplyPlaceholderPage() {
     const appErrs = {};
     const nameCheck = validateName(applicant.name);
     if (!nameCheck.isValid) appErrs.name = nameCheck.error || 'Please enter your full name.';
-    if (isApplicantEmailRequired && !applicant.email.trim()) {
-      appErrs.email = 'Email address is required for this service.';
-    } else if (applicant.email.trim()) {
+    if (!applicant.email.trim()) {
+      appErrs.email = 'Email address is required for verification and updates.';
+    } else {
       const emailCheck = validateEmail(applicant.email);
       if (!emailCheck.isValid) appErrs.email = emailCheck.error || 'Please enter a valid email address.';
     }
@@ -867,16 +867,16 @@ export default function DocumentationApplyPlaceholderPage() {
 
   const handleSendCheckoutOtp = async () => {
     setOtpError('');
-    const phoneCheck = validatePhone(applicant.phone);
-    if (!phoneCheck.isValid) {
-      setOtpError(phoneCheck.error || 'Please enter a valid 10-digit mobile number.');
+    const emailCheck = validateEmail(applicant.email);
+    if (!emailCheck.isValid) {
+      setOtpError(emailCheck.error || 'Please enter a valid email address.');
       return;
     }
     setOtpLoading(true);
     try {
       await authService.sendVerificationOtp({
-        target: applicant.phone.trim(),
-        type: 'PHONE',
+        target: applicant.email.trim().toLowerCase(),
+        type: 'EMAIL',
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId,
         serviceType: 'DOCUMENTATION'
@@ -898,21 +898,23 @@ export default function DocumentationApplyPlaceholderPage() {
       return;
     }
     setOtpLoading(true);
+    const targetEmail = applicant.email.trim().toLowerCase();
     try {
       const verifyRes = await authService.verifyOtp({
-        target: applicant.phone.trim(),
-        type: 'PHONE',
+        target: targetEmail,
+        type: 'EMAIL',
         code: otpCode.trim(),
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId,
         serviceType: 'DOCUMENTATION',
         applicantName: applicant.name.trim(),
         contactName: applicant.name.trim(),
-        applicantEmail: applicant.email.trim()
+        applicantPhone: applicant.phone.trim(),
+        applicantEmail: targetEmail
       });
       const token = verifyRes?.verificationToken;
       if (!token) throw new Error('Verification token was not returned.');
-      setVerifiedTokenState({ phone: applicant.phone.trim(), token });
+      setVerifiedTokenState({ email: targetEmail, token });
       setOtpModalOpen(false);
       await refreshProfile?.();
       await applicationService.claimApplicationDraft({
@@ -944,7 +946,7 @@ export default function DocumentationApplyPlaceholderPage() {
       return;
     }
 
-    if (verifiedTokenState.token && verifiedTokenState.phone === applicant.phone.trim()) {
+    if (verifiedTokenState.token && verifiedTokenState.email === applicant.email.trim().toLowerCase()) {
       await finalizeOrderAndPay(verifiedTokenState.token);
       return;
     }
@@ -1235,7 +1237,7 @@ export default function DocumentationApplyPlaceholderPage() {
 
                 <div>
                   <label htmlFor="doc-app-phone" className="block text-[13.5px] font-bold text-[#082B61] mb-1.5">
-                    Mobile Number (for OTP & Updates) <span className="text-red-500">*</span>
+                    Contact Mobile Number <span className="text-red-500">*</span>
                   </label>
                   <input
                     id="doc-app-phone"
@@ -1450,15 +1452,15 @@ export default function DocumentationApplyPlaceholderPage() {
         </div>
       </div>
 
-      {/* Mobile OTP Modal */}
+      {/* Email OTP Modal */}
       {otpModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs px-4">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-xl border border-slate-200 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-lg font-extrabold text-[#082B61]">Verify Your Mobile Number</h3>
+                <h3 className="text-lg font-extrabold text-[#082B61]">Verify Your Email Address</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Enter the 6-digit code sent to <strong className="text-[#082B61]">{applicant.phone}</strong>
+                  Enter the 6-digit code sent to <strong className="text-[#082B61]">{applicant.email}</strong>
                 </p>
               </div>
               <button
@@ -1483,11 +1485,11 @@ export default function DocumentationApplyPlaceholderPage() {
                 maxLength={6}
                 value={otpCode}
                 onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="Enter 6-digit OTP"
+                placeholder="Enter 6-digit code"
                 className="w-full px-4 py-3 rounded-xl border border-slate-300 text-center text-lg tracking-[0.4em] font-mono font-bold text-[#082B61] focus:outline-none focus:border-[#2563EB]"
               />
               <p className="text-[11px] text-slate-500 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200/70">
-                Your verified mobile number associates this order securely with your NimuFly customer account.
+                Your verified email address associates this order securely with your NimuFly customer account and delivers order updates.
               </p>
               <div className="flex items-center justify-between text-xs">
                 <button
@@ -1496,7 +1498,7 @@ export default function DocumentationApplyPlaceholderPage() {
                   onClick={handleSendCheckoutOtp}
                   className="font-bold text-[#2563EB] hover:underline disabled:text-slate-400 cursor-pointer"
                 >
-                  {otpCooldown > 0 ? `Resend in ${otpCooldown}s` : otpSent ? 'Resend OTP' : 'Send OTP'}
+                  {otpCooldown > 0 ? `Resend in ${otpCooldown}s` : otpSent ? 'Resend Code' : 'Send Code'}
                 </button>
                 <button
                   type="submit"

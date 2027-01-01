@@ -287,15 +287,15 @@ class SiteSettingsService {
   }
 
   /**
-   * Blocks unrestricted commercial production checkout when mandatory legal policies or business disclosures
-   * remain unpublished/incomplete, while preserving restricted owner testing (`HOSTED_TEST_MODE=true`) and development.
+   * Blocks public commercial production checkout when mandatory legal policies or business disclosures
+   * remain unpublished/incomplete.
    */
   async assertCommercialLegalReadiness() {
     const policyInfo = await this.getAuthoritativePolicyVersions();
-    const isUnrestrictedProduction = env.NODE_ENV === 'production' && !env.HOSTED_TEST_MODE;
+    const isUnrestrictedProduction = env.NODE_ENV === 'production';
     if (isUnrestrictedProduction && !policyInfo.commercialReady) {
       throw ApiError.serviceUnavailable(
-        'Public checkout is temporarily disabled while legal policies and business disclosures are awaiting final publication.',
+        'Public checkout is temporarily unavailable while legal policies and business disclosures are being finalized.',
         [
           {
             code: 'LEGAL_POLICIES_UNPUBLISHED',

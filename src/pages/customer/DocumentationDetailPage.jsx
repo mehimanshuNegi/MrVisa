@@ -308,7 +308,7 @@ export default function DocumentationDetailPage() {
               <div className="hidden sm:flex lg:hidden bg-white rounded-2xl border border-slate-200 p-5 items-center justify-between gap-4">
                 <div>
                   <h3 className="text-base font-black text-[#082B61]">Ready to start your {service.title} request?</h3>
-                  <p className="text-xs text-slate-500 mt-0.5">Complete details, upload documents, and verify via mobile OTP at checkout.</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Complete details, upload documents, and verify via email OTP at checkout.</p>
                 </div>
                 <span className="text-lg font-black text-[#2563EB] shrink-0">
                   ₹{totalFee.toLocaleString('en-IN')}
@@ -384,7 +384,7 @@ export default function DocumentationDetailPage() {
 
                 <div className="flex items-center justify-center gap-1.5 text-[11px] font-semibold text-slate-500 text-center">
                   <Lock size={12} className="text-slate-400 shrink-0" />
-                  <span>Encrypted uploads • Mobile OTP at checkout</span>
+                  <span>Encrypted uploads • Email OTP at checkout</span>
                 </div>
               </div>
             </aside>

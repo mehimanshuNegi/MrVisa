@@ -242,8 +242,7 @@ class DocumentationRequestService {
       throw ApiError.badRequest('Explicit acceptance of Terms & Conditions, Privacy Policy, and Refund Policy is required.');
     }
 
-    // Legal publication readiness gate: blocks unrestricted commercial production when mandatory policies are drafts,
-    // while keeping restricted owner testing (HOSTED_TEST_MODE=true) and development functional.
+    // Legal publication readiness gate: blocks public commercial production checkout when mandatory policies are drafts.
     const legalPolicyState = await siteSettingsService.assertCommercialLegalReadiness();
     if (legalPolicyState.isUnrestrictedProduction && !data.legalConsent?.accepted) {
       throw ApiError.badRequest(
@@ -283,40 +282,47 @@ class DocumentationRequestService {
       aadContext: `documentation:${checkoutSessionId}`
     });
 
-    // 5. Verify & lock CHECKOUT_OTP bound to DOCUMENTATION service & checkoutSessionId
+    // 5. Verify & lock EMAIL CHECKOUT_OTP bound to DOCUMENTATION service & checkoutSessionId
+    const checkoutEmail = String(normalizedEmail || user?.email || '').trim().toLowerCase();
+    if (!checkoutEmail) {
+      throw ApiError.badRequest('A verified email address is required to place your documentation order.');
+    }
+    if (user?.email && String(user.email).trim().toLowerCase() !== checkoutEmail) {
+      throw ApiError.badRequest('Checkout verification email must match your signed-in account email address.');
+    }
     let verificationToken = String(data.verificationToken || '').trim();
     const otpCode = String(data.otpCode || '').trim();
 
     if (otpCode) {
       const verifyRes = await verificationService.verifyOtp({
-        target: canonicalPhone,
-        type: 'PHONE',
+        target: checkoutEmail,
+        type: 'EMAIL',
         code: otpCode,
         purpose: 'CHECKOUT_OTP',
         checkoutSessionId,
         serviceType: 'DOCUMENTATION',
         applicantName: nameCheck.normalized,
         contactName: nameCheck.normalized,
-        applicantEmail: normalizedEmail,
+        applicantPhone: canonicalPhone,
         currentUser: user,
         req
       });
       if (!verifyRes?.isVerified || !verifyRes?.verificationToken) {
-        throw ApiError.badRequest('Invalid or expired mobile verification code.');
+        throw ApiError.badRequest('Invalid or expired email verification code.');
       }
       verificationToken = verifyRes.verificationToken;
     }
 
     const otpLockRecord = await verificationService.acquireVerificationTokenLock({
-      target: canonicalPhone,
-      type: 'PHONE',
+      target: checkoutEmail,
+      type: 'EMAIL',
       verificationToken,
       purpose: 'CHECKOUT_OTP',
       checkoutSessionId,
       serviceType: 'DOCUMENTATION'
     });
     if (!otpLockRecord) {
-      throw ApiError.badRequest('Mobile verification is invalid, expired, or bound to a different service/checkout session.');
+      throw ApiError.badRequest('Email verification is invalid, expired, or bound to a different email or checkout session.');
     }
 
     const uploadSessionToken = String(data.uploadSessionToken || resolveUploadSessionToken(req) || '').trim();

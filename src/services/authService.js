@@ -2,11 +2,7 @@ import {
   apiClient,
   customerTokenStore,
   AUTH_CONTEXTS,
-  restoreCustomerSessionToken,
-  hostedTestTokenStore,
-  setHostedTestingHydrationPromise,
-  markHostedTestingHydrated,
-  registerHostedTestingHydrator
+  restoreCustomerSessionToken
 } from './apiClient.js';
 import { isMockMode } from './apiConfig.js';
 
@@ -14,7 +10,7 @@ class AuthService {
   /**
    * Register a new customer account
    */
-  async register({ name, email, phone, password, confirmPassword, nationality = 'Indian' }) {
+  async register({ name, email, phone, password, confirmPassword, verificationToken, nationality = 'Indian' }) {
     if (isMockMode()) {
       const mockUser = {
         id: `usr_${Date.now()}`,
@@ -275,7 +271,7 @@ class AuthService {
    */
   async forgotPassword({ email }) {
     if (isMockMode()) {
-      return { message: 'Password reset link simulated.' };
+      return { message: 'Password reset instructions have been prepared.' };
     }
 
     const res = await apiClient('/auth/forgot-password', {
@@ -290,7 +286,7 @@ class AuthService {
    */
   async resetPassword({ token, newPassword, confirmPassword }) {
     if (isMockMode()) {
-      return { message: 'Password reset simulated.' };
+      return { message: 'Password reset completed.' };
     }
 
     const res = await apiClient('/auth/reset-password', {
@@ -320,7 +316,7 @@ class AuthService {
    */
   async resendVerification({ email }) {
     if (isMockMode()) {
-      return { message: 'Verification email simulated.' };
+      return { message: 'Verification email sent.' };
     }
 
     const res = await apiClient('/auth/resend-verification', {
@@ -331,9 +327,9 @@ class AuthService {
   }
 
   /**
-   * Send Email or Phone Verification OTP Code
+   * Send Email Verification OTP Code
    */
-  async sendVerificationOtp({ target, type, purpose = 'GENERAL', checkoutSessionId = '', serviceType = '' }) {
+  async sendVerificationOtp({ target, type = 'EMAIL', purpose = 'GENERAL', checkoutSessionId = '', serviceType = '' }) {
     const res = await apiClient('/auth/verification/send-otp', {
       method: 'POST',
       body: {
@@ -348,18 +344,19 @@ class AuthService {
   }
 
   /**
-   * Verify Email or Phone OTP Code
+   * Verify Email OTP Code
    * Automatically stores established customer session credentials when returned
    */
   async verifyOtp({
     target,
-    type,
+    type = 'EMAIL',
     code,
     purpose = 'GENERAL',
     checkoutSessionId = '',
     serviceType = '',
     applicantName = '',
     contactName = '',
+    applicantPhone = '',
     applicantEmail = '',
     isThirdPartyBooking = false
   }) {
@@ -374,6 +371,7 @@ class AuthService {
         ...(serviceType ? { serviceType } : {}),
         ...(applicantName ? { applicantName } : {}),
         ...(contactName ? { contactName } : {}),
+        ...(applicantPhone ? { applicantPhone } : {}),
         ...(applicantEmail ? { applicantEmail } : {}),
         ...(isThirdPartyBooking ? { isThirdPartyBooking } : {})
       }
@@ -394,32 +392,60 @@ class AuthService {
   }
 
   /**
-   * Request Mobile OTP for customer passwordless sign-in
+   * Request Email OTP for customer passwordless sign-in
    */
-  async requestLoginOtp(phone) {
+  async requestLoginOtp(email) {
     return this.sendVerificationOtp({
-      target: phone,
-      type: 'PHONE',
+      target: email,
+      type: 'EMAIL',
       purpose: 'LOGIN_OTP'
     });
   }
 
   /**
-   * Verify Mobile OTP for customer passwordless sign-in and establish session
+   * Verify Email OTP for customer passwordless sign-in and establish session
    */
-  async verifyLoginOtp({ phone, code }) {
+  async verifyLoginOtp({ email, code }) {
     return this.verifyOtp({
-      target: phone,
-      type: 'PHONE',
+      target: email,
+      type: 'EMAIL',
       code,
       purpose: 'LOGIN_OTP'
     });
   }
 
   /**
-   * Check verification status of an email or phone number
+   * Change authenticated customer's email address with EMAIL_CHANGE_OTP proof
+   * and mandatory current-identity reauthentication (password, EMAIL_CHANGE_CURRENT_OTP, or Google ID token).
    */
-  async checkVerificationStatus({ target, type, verificationToken = '' }) {
+  async changeEmail({ newEmail, verificationToken, password = '', currentEmailVerificationToken = '', googleIdToken = '' }) {
+    const res = await apiClient('/auth/email/change', {
+      method: 'POST',
+      body: {
+        newEmail,
+        verificationToken,
+        ...(password ? { password } : {}),
+        ...(currentEmailVerificationToken ? { currentEmailVerificationToken } : {}),
+        ...(googleIdToken ? { googleIdToken } : {})
+      }
+    });
+    const data = res.data || res;
+    const accessToken = data?.tokens?.accessToken || data?.accessToken;
+    if (accessToken && data?.user) {
+      customerTokenStore.setAuth({ accessToken, user: data.user });
+    } else if (data?.user) {
+      customerTokenStore.setUser(data.user);
+    }
+    if (data?.user && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('auth:session-updated', { detail: { user: data.user } }));
+    }
+    return data;
+  }
+
+  /**
+   * Check verification status of an email address
+   */
+  async checkVerificationStatus({ target, type = 'EMAIL', verificationToken = '' }) {
     try {
       const res = await apiClient('/auth/verification/status', {
         method: 'POST',
@@ -440,65 +466,6 @@ class AuthService {
       body: { referenceNumber, verificationKey }
     });
     return res.data || res;
-  }
-
-  async getHostedTestingStatus() {
-    if (isMockMode()) {
-      markHostedTestingHydrated(true);
-      return { hostedTestingEnabled: false, configured: false, unlocked: false, scopedTestToken: '' };
-    }
-    if (this._pendingHostedTestingStatus) {
-      return this._pendingHostedTestingStatus;
-    }
-    markHostedTestingHydrated(true);
-    const statusPromise = (async () => {
-      try {
-        const res = await apiClient('/auth/testing/status', {
-          authContext: AUTH_CONTEXTS.NONE
-        });
-        const data = res?.data || res || {};
-        if (data.unlocked && data.scopedTestToken) {
-          hostedTestTokenStore.setToken(data.scopedTestToken);
-        } else if (!data.unlocked) {
-          hostedTestTokenStore.clearToken();
-        }
-        return data;
-      } finally {
-        this._pendingHostedTestingStatus = null;
-        setHostedTestingHydrationPromise(null);
-      }
-    })();
-    this._pendingHostedTestingStatus = statusPromise;
-    setHostedTestingHydrationPromise(statusPromise);
-    return statusPromise;
-  }
-
-  async unlockHostedTesting(accessKey) {
-    markHostedTestingHydrated(true);
-    const res = await apiClient('/auth/testing/unlock', {
-      method: 'POST',
-      body: { accessKey },
-      authContext: AUTH_CONTEXTS.NONE
-    });
-    const data = res?.data || res || {};
-    if (data.unlocked && data.scopedTestToken) {
-      hostedTestTokenStore.setToken(data.scopedTestToken);
-    }
-    return data;
-  }
-
-  async lockHostedTesting() {
-    markHostedTestingHydrated(true);
-    try {
-      const res = await apiClient('/auth/testing/lock', {
-        method: 'POST',
-        body: {},
-        authContext: AUTH_CONTEXTS.NONE
-      });
-      return res?.data || res || {};
-    } finally {
-      hostedTestTokenStore.clearToken();
-    }
   }
 
   /**
@@ -547,5 +514,4 @@ class AuthService {
 }
 
 export const authService = new AuthService();
-registerHostedTestingHydrator(() => authService.getHostedTestingStatus());
 export default authService;
